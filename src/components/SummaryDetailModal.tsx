@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { SummaryItem, CurrentUser, SchoolConfig, StudentDownloadInfo } from '../types';
-import { downloadSummaryDocument, downloadSummaryText, downloadStampedImage } from '../utils/fileExport';
+import { downloadSummaryDocument, downloadSummaryText, downloadStampedImage, resolveUploadedFileBlob } from '../utils/fileExport';
 import { isIdbFileUrl, resolveLocalStoreObjectUrl } from '../utils/localFileStore';
 import { StudentDownloadModal } from './StudentDownloadModal';
 import { 
@@ -56,33 +56,42 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
   const [pendingDownloadType, setPendingDownloadType] = useState<'document' | 'text'>('document');
   const [isDownloading, setIsDownloading] = useState(false);
+  const [isOpeningExternal, setIsOpeningExternal] = useState(false);
 
   React.useEffect(() => {
     setImageLoadFailed(false);
     setUseFallbackData(false);
     setVideoFallbackStage(0);
     setIsDownloading(false);
+    setIsOpeningExternal(false);
   }, [summary?.id]);
 
-  // Safely generate a Blob ObjectURL for embedded preview (supporting data: URIs and idb-file:// IndexedDB files)
+  // Safely generate a Blob ObjectURL for embedded preview (supporting data: URIs, idb-file://, and verified server files)
   React.useEffect(() => {
     let cancelled = false;
+    let createdObjectUrl: string | null = null;
     const rawSrc = summary?.attachmentData || summary?.attachmentUrl;
-    if (!rawSrc) {
+    if (!rawSrc && !summary?.attachmentName) {
       setBlobPreviewUrl(null);
       return;
     }
     if (isIdbFileUrl(rawSrc)) {
-      resolveLocalStoreObjectUrl(rawSrc).then((objUrl) => {
+      resolveLocalStoreObjectUrl(rawSrc!).then((objUrl) => {
         if (!cancelled) {
+          createdObjectUrl = objUrl;
           setBlobPreviewUrl(objUrl);
+        } else if (objUrl && objUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(objUrl);
         }
       });
       return () => {
         cancelled = true;
+        if (createdObjectUrl && createdObjectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(createdObjectUrl);
+        }
       };
     }
-    if (rawSrc.startsWith('data:')) {
+    if (rawSrc && rawSrc.startsWith('data:')) {
       try {
         const parts = rawSrc.split(',');
         const mimeMatch = parts[0].match(/:(.*?);/);
@@ -95,18 +104,38 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
         }
         const blob = new Blob([ab], { type: mime });
         const url = URL.createObjectURL(blob);
+        createdObjectUrl = url;
         setBlobPreviewUrl(url);
         return () => {
+          cancelled = true;
           URL.revokeObjectURL(url);
         };
       } catch (e) {
         console.warn('Could not parse data url for blob:', e);
         setBlobPreviewUrl(rawSrc);
       }
-    } else {
-      setBlobPreviewUrl(rawSrc);
+    } else if (summary) {
+      setBlobPreviewUrl(null);
+      resolveUploadedFileBlob(summary).then((resolved) => {
+        if (cancelled) return;
+        if (resolved && resolved.blob.size > 0) {
+          const url = URL.createObjectURL(resolved.blob);
+          createdObjectUrl = url;
+          setBlobPreviewUrl(url);
+        } else {
+          setBlobPreviewUrl(null);
+        }
+      }).catch(() => {
+        if (!cancelled) setBlobPreviewUrl(null);
+      });
+      return () => {
+        cancelled = true;
+        if (createdObjectUrl && createdObjectUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(createdObjectUrl);
+        }
+      };
     }
-  }, [summary?.attachmentData, summary?.attachmentUrl, summary?.attachmentType]);
+  }, [summary?.id, summary?.attachmentData, summary?.attachmentUrl, summary?.attachmentType, summary?.attachmentName]);
 
   if (!summary) return null;
 
@@ -164,10 +193,7 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
       ? `${effectiveVideoSrc}#t=0.25`
       : effectiveVideoSrc;
   const effectivePdfPreviewUrl =
-    (blobPreviewUrl && !blobPreviewUrl.startsWith('data:') ? blobPreviewUrl : '') ||
-    (nonIdbAttachmentUrl && !nonIdbAttachmentUrl.startsWith('data:') ? nonIdbAttachmentUrl : '') ||
-    serverFileUrl ||
-    fallbackUploadUrl;
+    blobPreviewUrl && blobPreviewUrl.startsWith('blob:') ? blobPreviewUrl : '';
 
   const handleCopyText = async () => {
     try {
@@ -237,28 +263,51 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
     }
   };
 
-  // Opens real uploaded files directly via /uploads/ or /api/summaries/:id/file, or triggers PDF download
-  const handleOpenExternal = () => {
-    if (!summary) return;
-    const directUrl =
-      (summary.attachmentUrl && (summary.attachmentUrl.startsWith('/uploads/') || summary.attachmentUrl.startsWith('http')))
-        ? summary.attachmentUrl
-        : (hasAttachment && serverFileUrl)
-        ? serverFileUrl
-        : (blobPreviewUrl && blobPreviewUrl.startsWith('blob:'))
-        ? blobPreviewUrl
-        : '';
+  // Opens real verified binary blobs directly in a new tab without ever hitting a 404 route;
+  // falls back to generating the formatted PDF download when no remote binary exists (e.g. static hosts).
+  const handleOpenExternal = async () => {
+    if (!summary || isOpeningExternal) return;
+    setIsOpeningExternal(true);
+    try {
+      const openLinkInNewTab = (href: string) => {
+        const link = document.createElement('a');
+        link.href = href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      };
 
-    if (directUrl) {
-      const link = document.createElement('a');
-      link.href = directUrl;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-    } else {
-      void downloadSummaryDocument(summary, config);
+      // 1. If we already have a verified blob: ObjectURL ready, open it immediately
+      if (blobPreviewUrl && blobPreviewUrl.startsWith('blob:')) {
+        openLinkInNewTab(blobPreviewUrl);
+        return;
+      }
+
+      // 2. External third-party HTTP(S) links
+      if (
+        summary.attachmentUrl &&
+        /^https?:\/\//i.test(summary.attachmentUrl) &&
+        !summary.attachmentUrl.startsWith(window.location.origin)
+      ) {
+        openLinkInNewTab(summary.attachmentUrl);
+        return;
+      }
+
+      // 3. Resolve & verify binary blob (IndexedDB idb-file://, data: URI, or non-404 server route)
+      const resolved = await resolveUploadedFileBlob(summary);
+      if (resolved && resolved.blob.size > 0) {
+        const tempUrl = URL.createObjectURL(resolved.blob);
+        setBlobPreviewUrl(tempUrl);
+        openLinkInNewTab(tempUrl);
+        return;
+      }
+
+      // 4. Seamless fallback: generate genuine PDF directly so the student never sees a 404 page
+      await downloadSummaryDocument(summary, config);
+    } finally {
+      setIsOpeningExternal(false);
     }
   };
 
@@ -424,11 +473,12 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                   <button
                     type="button"
                     onClick={handleOpenExternal}
-                    className="px-3.5 py-2.5 bg-white hover:bg-slate-100 text-emerald-800 font-bold text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 border border-emerald-300 shadow-2xs cursor-pointer active:scale-95"
-                    title="فتح في موقع خارجي أو نافذة مستقلة"
+                    disabled={isOpeningExternal}
+                    className="px-3.5 py-2.5 bg-white hover:bg-slate-100 disabled:opacity-60 text-emerald-800 font-bold text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 border border-emerald-300 shadow-2xs cursor-pointer active:scale-95"
+                    title="فتح الملف مباشرة بدون أخطاء"
                   >
                     <ExternalLink className="w-3.5 h-3.5 text-emerald-700" />
-                    <span>فتح مباشر</span>
+                    <span>{isOpeningExternal ? 'جاري الفتح...' : 'فتح مباشر'}</span>
                   </button>
 
                   <button
@@ -500,11 +550,12 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                       <button
                         type="button"
                         onClick={handleOpenExternal}
-                        className="px-2.5 py-1 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-[11px] rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
-                        title="فتح في موقع خارجي / نافذة مستقلة"
+                        disabled={isOpeningExternal}
+                        className="px-2.5 py-1 bg-slate-700 hover:bg-slate-600 disabled:opacity-60 text-slate-200 font-bold text-[11px] rounded-lg transition-colors flex items-center gap-1 cursor-pointer"
+                        title="فتح مباشر في نافذة مستقلة"
                       >
                         <ExternalLink className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">فتح خارجي</span>
+                        <span className="hidden sm:inline">{isOpeningExternal ? 'جاري الفتح...' : 'فتح خارجي'}</span>
                       </button>
 
                       <button

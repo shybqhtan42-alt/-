@@ -300,10 +300,10 @@ export default function App() {
       logoutStudentCompletely();
     };
 
+    // Only resume telemetry when returning to the app; never kick the student out mid-session
+    // just because they opened a file, download, or external link (visibilityState === 'hidden').
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        logoutStudentCompletely();
-      } else {
+      if (document.visibilityState === 'visible') {
         storageService.sendHeartbeat(studentId, getTelemetry());
       }
     };
