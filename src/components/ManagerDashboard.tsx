@@ -43,6 +43,7 @@ import {
   Film
 } from 'lucide-react';
 import { APP_IMAGES } from '../assets/images';
+import { saveBlobToLocalStore } from '../utils/localFileStore';
 
 interface ManagerDashboardProps {
   config: SchoolConfig;
@@ -413,8 +414,30 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
     setIsUploadingFile(true);
     try {
-      const { base64, mimeType } = await compressImageFile(file);
-      setAttachmentBase64(isVid ? '' : base64);
+      let uploadBlob: Blob = file;
+      let mimeType = file.type || (isVid ? 'video/webm' : isImg ? 'image/jpeg' : 'application/pdf');
+      let optionalBase64 = '';
+
+      if (isImg) {
+        const compressed = await compressImageFile(file);
+        mimeType = compressed.mimeType || mimeType;
+        optionalBase64 = compressed.base64;
+        try {
+          const blobRes = await fetch(compressed.base64);
+          uploadBlob = await blobRes.blob();
+        } catch {
+          uploadBlob = file;
+        }
+      } else if (file.size <= 1_500_000) {
+        optionalBase64 = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        });
+      }
+
+      setAttachmentBase64(!isVid && optionalBase64 && optionalBase64.length <= 2_000_000 ? optionalBase64 : '');
 
       if (isVid) {
         setSummaryCategory('الشروحات');
@@ -422,18 +445,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         setSummaryIsImportant(false);
       }
 
-      // Upload file directly to server so it is saved to disk and served via /uploads/
+      // 1. Try streaming raw binary directly to server (/api/upload-raw) — no base64 overhead, supports large files cleanly
       let uploadRes: Response | null = null;
       let isStaticHostWithoutApi = false;
       try {
-        uploadRes = await fetch('/api/upload', {
+        uploadRes = await fetch(`/api/upload-raw?fileName=${encodeURIComponent(file.name)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileName: file.name,
-            fileType: mimeType || (isVid ? 'video/webm' : undefined),
-            fileData: base64,
-          }),
+          headers: {
+            'Content-Type': mimeType || 'application/octet-stream',
+            'x-file-name': encodeURIComponent(file.name),
+          },
+          body: uploadBlob,
         });
         const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
         isStaticHostWithoutApi =
@@ -453,22 +475,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           throw new Error('لم يرجع الخادم رابط الملف.');
         }
       } else if (isStaticHostWithoutApi) {
-        if (base64.length <= 4_500_000) {
-          setAttachmentBase64(base64);
-          setAttachmentUrl(base64);
-          showToast(`تم إرفاق ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} محلياً بنجاح (نشر ثابت بدون خادم).`);
-        } else {
-          throw new Error(
-            'موقع النشر الثابت (Netlify) لا يحتوي على خادم لرفع الملفات الكبيرة؛ استخدم رابط المنصة السحابي الكامل أو ملفاً أقل من 3 ميجابايت.'
-          );
-        }
+        // Static/offline host (e.g. Netlify without backend): store arbitrarily large files directly in browser IndexedDB without 3MB cap
+        const idbUrl = await saveBlobToLocalStore(uploadBlob, file.name, mimeType);
+        setAttachmentBase64('');
+        setAttachmentUrl(idbUrl);
+        showToast(`تم حفظ وإرفاق ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} بنجاح: ${file.name}`);
       } else {
         const errData = uploadRes ? await uploadRes.json().catch(() => ({})) : {};
         throw new Error(errData?.error || 'فشل رفع الملف على الخادم');
       }
     } catch (err: any) {
       console.warn('File upload warning:', err);
-      alert(`تعذر رفع الملف (${file.name}): ${err?.message || 'حجم الملف كبير جداً أو تعذر الاتصال بالخادم'}`);
+      alert(`تعذر رفع الملف (${file.name}): ${err?.message || 'حدث خطأ غير متوقع أثناء معالجة الملف'}`);
       setAttachmentName('');
       setAttachmentUrl('');
       setAttachmentBase64('');

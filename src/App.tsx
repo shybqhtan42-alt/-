@@ -982,7 +982,7 @@ export default function App() {
                   {/* صورة مدرستي في اليمين */}
                   <div className="h-14 sm:h-16 w-24 sm:w-32 shrink-0 bg-white rounded-xl p-1 border border-slate-100 flex items-center justify-center shadow-xs overflow-hidden">
                     <img
-                      src="/assets/aistudio/Screenshot_________________Chrome_f68c47cb.jpg"
+                      src="/images/madrasati_logo.jpg"
                       alt="منصة مدرستي"
                       className="h-full w-full object-contain"
                     />

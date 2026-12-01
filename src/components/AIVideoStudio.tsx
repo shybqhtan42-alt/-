@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { AVAILABLE_GRADES, SchoolConfig } from '../types';
 import { storageService } from '../services/storageService';
+import { saveBlobToLocalStore } from '../utils/localFileStore';
 import {
   Sparkles,
   Video,
@@ -1268,21 +1269,19 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
     setIsPublishingVideo(true);
     setErrorMessage(null);
     try {
-      const dataUrl = await blobToDataUrl(vid.blob);
       const safeName = `${vid.title.replace(/[^\w\u0600-\u06FF-]+/g, '_')}_${vid.durationSeconds}s.${vid.fileExt}`;
 
       let resolvedAttachmentUrl = '';
       let uploadRes: Response | null = null;
       let isStaticMissing = false;
       try {
-        uploadRes = await fetch('/api/upload', {
+        uploadRes = await fetch(`/api/upload-raw?fileName=${encodeURIComponent(safeName)}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            fileName: safeName,
-            fileType: vid.mimeType,
-            fileData: dataUrl,
-          }),
+          headers: {
+            'Content-Type': vid.mimeType || 'video/webm',
+            'x-file-name': encodeURIComponent(safeName),
+          },
+          body: vid.blob,
         });
         const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
         isStaticMissing =
@@ -1299,8 +1298,8 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
           throw new Error('لم يُرجع الخادم رابط الفيديو.');
         }
         resolvedAttachmentUrl = uploadData.url;
-      } else if (isStaticMissing && dataUrl.length <= 4_500_000) {
-        resolvedAttachmentUrl = dataUrl;
+      } else if (isStaticMissing) {
+        resolvedAttachmentUrl = await saveBlobToLocalStore(vid.blob, safeName, vid.mimeType);
       } else {
         const errData = uploadRes ? await uploadRes.json().catch(() => ({})) : {};
         throw new Error(errData?.error || 'تعذر رفع الفيديو إلى الخادم.');
@@ -1317,7 +1316,6 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
         category: 'الشروحات',
         summaryText: explanationText,
         attachmentUrl: resolvedAttachmentUrl,
-        attachmentData: resolvedAttachmentUrl.startsWith('data:') ? resolvedAttachmentUrl : undefined,
         attachmentType: 'video',
         attachmentName: safeName,
         isImportant: publishImportant,

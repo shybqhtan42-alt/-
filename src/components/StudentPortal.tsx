@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { APP_IMAGES } from '../assets/images';
 import { downloadSummaryDocument } from '../utils/fileExport';
+import { isIdbFileUrl, resolveLocalStoreObjectUrl } from '../utils/localFileStore';
 
 interface StudentPortalProps {
   summaries: SummaryItem[];
@@ -151,11 +152,39 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [filterFavoritesOnly, setFilterFavoritesOnly] = useState<boolean>(false);
   const [activeExplanationId, setActiveExplanationId] = useState<string | null>(null);
   const [videoFallbackStage, setVideoFallbackStage] = useState<Record<string, number>>({});
+  const [idbResolvedUrls, setIdbResolvedUrls] = useState<Record<string, string>>({});
+
+  React.useEffect(() => {
+    const idbItems = summaries.filter((s) => isIdbFileUrl(s.attachmentUrl) && !idbResolvedUrls[s.id]);
+    if (idbItems.length === 0) return;
+    let cancelled = false;
+    Promise.all(
+      idbItems.map(async (item) => {
+        const objUrl = await resolveLocalStoreObjectUrl(item.attachmentUrl);
+        return objUrl ? [item.id, objUrl] as const : null;
+      })
+    ).then((entries) => {
+      if (cancelled) return;
+      const updates: Record<string, string> = {};
+      for (const e of entries) {
+        if (e) updates[e[0]] = e[1];
+      }
+      if (Object.keys(updates).length > 0) {
+        setIdbResolvedUrls((prev) => ({ ...prev, ...updates }));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [summaries, idbResolvedUrls]);
 
   const getVideoSourceForItem = (item: SummaryItem, forPreview = false) => {
     const stage = videoFallbackStage[item.id] || 0;
+    const rawAttachmentUrl = isIdbFileUrl(item.attachmentUrl)
+      ? (idbResolvedUrls[item.id] || '')
+      : (item.attachmentUrl || '');
     const candidates = [
-      item.attachmentUrl || '',
+      rawAttachmentUrl,
       item.id ? `/api/summaries/${encodeURIComponent(item.id)}/file` : '',
       item.attachmentData || '',
       item.attachmentName ? `/uploads/${encodeURIComponent(item.attachmentName)}` : '',

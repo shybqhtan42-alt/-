@@ -1,6 +1,5 @@
 import 'dotenv/config';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import { GoogleGenAI, Type } from '@google/genai';
@@ -241,9 +240,9 @@ function saveDatabase() {
 async function startServer() {
   const app = express();
 
-  // Middleware for parsing JSON with generous limit for base64 images/files/videos
-  app.use(express.json({ limit: '60mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '60mb' }));
+  // Middleware for parsing JSON with generous limit for images/files/videos
+  app.use(express.json({ limit: '150mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '150mb' }));
 
   // High-performance file cache to ensure all uploaded images and documents remain available across restarts
   const uploadedFilesCache = new Map<string, { buffer: Buffer; contentType: string }>();
@@ -259,14 +258,9 @@ async function startServer() {
       if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
       fs.writeFileSync(path.join(UPLOADS_DIR, decoded), buffer);
     } catch (_) {}
-    try {
-      const publicUploads = path.resolve(process.cwd(), 'public', 'uploads');
-      if (!fs.existsSync(publicUploads)) fs.mkdirSync(publicUploads, { recursive: true });
-      fs.writeFileSync(path.join(publicUploads, decoded), buffer);
-    } catch (_) {}
   };
 
-  // Helper to store file buffer to memory and all disk locations
+  // Helper to store file buffer in memory cache and UPLOADS_DIR (data/uploads)
   const persistUploadedFile = (fileName: string, mimeType: string, buffer: Buffer): string => {
     const ext =
       path.extname(fileName) ||
@@ -289,29 +283,10 @@ async function startServer() {
 
     // Write to UPLOADS_DIR
     try {
+      if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
       fs.writeFileSync(path.join(UPLOADS_DIR, uniqueName), buffer);
     } catch (e) {
       console.warn('Could not write to UPLOADS_DIR:', e);
-    }
-
-    // Write to public/uploads
-    try {
-      const publicUploads = path.resolve(process.cwd(), 'public', 'uploads');
-      if (!fs.existsSync(publicUploads)) fs.mkdirSync(publicUploads, { recursive: true });
-      fs.writeFileSync(path.join(publicUploads, uniqueName), buffer);
-    } catch (e) {
-      console.warn('Could not write to public/uploads:', e);
-    }
-
-    // Write to dist/uploads if dist exists
-    try {
-      const distUploads = path.resolve(process.cwd(), 'dist', 'uploads');
-      if (fs.existsSync(path.resolve(process.cwd(), 'dist'))) {
-        if (!fs.existsSync(distUploads)) fs.mkdirSync(distUploads, { recursive: true });
-        fs.writeFileSync(path.join(distUploads, uniqueName), buffer);
-      }
-    } catch (e) {
-      console.warn('Could not write to dist/uploads:', e);
     }
 
     return `/uploads/${encodeURIComponent(uniqueName)}`;
@@ -434,7 +409,6 @@ async function startServer() {
       UPLOADS_DIR,
       path.resolve(process.cwd(), 'public', 'uploads'),
       path.resolve(process.cwd(), 'dist', 'uploads'),
-      path.resolve(process.cwd(), 'public', 'assets', 'aistudio'),
     ];
 
     for (const dir of searchDirs) {
@@ -442,8 +416,11 @@ async function startServer() {
       const candidates = [
         path.join(dir, safeRaw),
         path.join(dir, safeDecoded),
+        (safeDecoded.includes('ورقة_عمل_الدراسات_الاجتماعية') || safeDecoded.includes('social_studies'))
+          ? path.join(dir, 'social_studies_worksheet_solved.pdf')
+          : null,
         (safeDecoded.includes('Screenshot') || safeDecoded.includes('٢٢٠٦٥٦') || safeDecoded.includes('الطاقة'))
-          ? path.join(dir, 'Screenshot_________________Chrome_ccc1b384.jpg')
+          ? path.join(dir, 'Screenshot_٢٠٢٦١١٠٨_٢٢٠٦٥٦_Chrome.jpg')
           : null,
       ].filter(Boolean) as string[];
 
@@ -587,6 +564,44 @@ async function startServer() {
   app.use('/uploads', (req, res) => {
     res.status(404).send('File not found');
   });
+
+  // Raw Binary File Upload Endpoint: accepts arbitrarily large files (PDFs, videos, docs) directly without base64 overhead
+  app.post(
+    '/api/upload-raw',
+    express.raw({ type: '*/*', limit: '500mb' }),
+    (req, res) => {
+      try {
+        const rawHeaderName = String(req.headers['x-file-name'] || req.query.fileName || 'uploaded_file.bin');
+        let fileName = rawHeaderName;
+        try {
+          fileName = decodeURIComponent(rawHeaderName);
+        } catch (_) {}
+        const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || '');
+        if (!buffer || buffer.length === 0) {
+          return res.status(400).json({ error: 'Empty file upload payload' });
+        }
+
+        const contentTypeHeader = String(req.headers['content-type'] || req.query.fileType || '');
+        const computedType =
+          (contentTypeHeader && !contentTypeHeader.includes('octet-stream') ? contentTypeHeader.split(';')[0].trim() : '') ||
+          inferMimeFromExt(fileName);
+
+        const fileUrl = persistUploadedFile(fileName, computedType, buffer);
+        console.log(`Saved raw uploaded file: ${fileName} (${buffer.length} bytes) -> ${fileUrl}`);
+
+        res.json({
+          success: true,
+          url: fileUrl,
+          fileName,
+          fileType: computedType,
+          fileSize: buffer.length,
+        });
+      } catch (err: any) {
+        console.error('Error handling upload in /api/upload-raw:', err);
+        res.status(500).json({ error: 'Failed to save file: ' + (err?.message || 'error') });
+      }
+    }
+  );
 
   // File Upload Endpoint: saves file buffer and returns clean URL
   app.post('/api/upload', (req, res) => {
@@ -1774,6 +1789,7 @@ async function startServer() {
     });
   } else {
     console.log('Starting Vite development mode...');
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

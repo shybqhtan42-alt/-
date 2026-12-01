@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { SummaryItem, CurrentUser, SchoolConfig, StudentDownloadInfo } from '../types';
 import { downloadSummaryDocument, downloadSummaryText, downloadStampedImage } from '../utils/fileExport';
+import { isIdbFileUrl, resolveLocalStoreObjectUrl } from '../utils/localFileStore';
 import { StudentDownloadModal } from './StudentDownloadModal';
 import { 
   X, 
@@ -63,12 +64,23 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
     setIsDownloading(false);
   }, [summary?.id]);
 
-  // Safely generate a Blob ObjectURL for embedded preview without triggering top-frame navigation
+  // Safely generate a Blob ObjectURL for embedded preview (supporting data: URIs and idb-file:// IndexedDB files)
   React.useEffect(() => {
+    let cancelled = false;
     const rawSrc = summary?.attachmentData || summary?.attachmentUrl;
     if (!rawSrc) {
       setBlobPreviewUrl(null);
       return;
+    }
+    if (isIdbFileUrl(rawSrc)) {
+      resolveLocalStoreObjectUrl(rawSrc).then((objUrl) => {
+        if (!cancelled) {
+          setBlobPreviewUrl(objUrl);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
     }
     if (rawSrc.startsWith('data:')) {
       try {
@@ -132,13 +144,14 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
 
   const fallbackUploadUrl = summary.attachmentName ? `/uploads/${encodeURIComponent(summary.attachmentName)}` : '';
   const serverFileUrl = summary.id ? `/api/summaries/${encodeURIComponent(summary.id)}/file` : '';
+  const nonIdbAttachmentUrl = summary.attachmentUrl && !isIdbFileUrl(summary.attachmentUrl) ? summary.attachmentUrl : '';
   const effectiveImageSrc = useFallbackData && summary.attachmentData
     ? summary.attachmentData
-    : (summary.attachmentUrl || summary.attachmentData || blobPreviewUrl || serverFileUrl || fallbackUploadUrl || '');
+    : (blobPreviewUrl || nonIdbAttachmentUrl || summary.attachmentData || serverFileUrl || fallbackUploadUrl || '');
   const videoCandidates = [
-    summary.attachmentUrl || '',
-    serverFileUrl,
     blobPreviewUrl || '',
+    nonIdbAttachmentUrl,
+    serverFileUrl,
     summary.attachmentData || '',
     fallbackUploadUrl,
   ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
@@ -151,8 +164,8 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
       ? `${effectiveVideoSrc}#t=0.25`
       : effectiveVideoSrc;
   const effectivePdfPreviewUrl =
-    (summary.attachmentUrl && !summary.attachmentUrl.startsWith('data:') ? summary.attachmentUrl : '') ||
     (blobPreviewUrl && !blobPreviewUrl.startsWith('data:') ? blobPreviewUrl : '') ||
+    (nonIdbAttachmentUrl && !nonIdbAttachmentUrl.startsWith('data:') ? nonIdbAttachmentUrl : '') ||
     serverFileUrl ||
     fallbackUploadUrl;
 

@@ -1,4 +1,5 @@
 import { SummaryItem, SchoolConfig, StudentDownloadInfo } from '../types';
+import { getBlobFromLocalStore, isIdbFileUrl } from './localFileStore';
 
 function sanitizeFilenamePart(str: string, fallback: string = 'ملف'): string {
   const cleaned = (str || fallback).replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, '_').trim();
@@ -119,6 +120,18 @@ export async function resolveUploadedFileBlob(summary: SummaryItem): Promise<{ b
     ? sanitizeFilenamePart(summary.attachmentName, `${safeTitle}${ext}`)
     : `${safeTitle}${ext}`;
 
+  // 0. IndexedDB local store for large browser-stored files
+  if (isIdbFileUrl(summary.attachmentUrl)) {
+    const idbEntry = await getBlobFromLocalStore(summary.attachmentUrl!);
+    if (idbEntry && idbEntry.blob.size > 0) {
+      const finalBlob =
+        isPdf && idbEntry.blob.type !== 'application/pdf'
+          ? new Blob([idbEntry.blob], { type: 'application/pdf' })
+          : idbEntry.blob;
+      return { blob: finalBlob, filename: defaultFilename };
+    }
+  }
+
   // 1. Inline data URI
   if (summary.attachmentData && summary.attachmentData.startsWith('data:')) {
     const blob = dataUriToBlob(summary.attachmentData, isPdf ? 'application/pdf' : undefined);
@@ -166,6 +179,18 @@ export async function resolveUploadedFileBlob(summary: SummaryItem): Promise<{ b
  * so it is guaranteed to embed cleanly into canvas or PDF without network dependencies.
  */
 async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?: string): Promise<string | null> {
+  if (isIdbFileUrl(src)) {
+    const idbEntry = await getBlobFromLocalStore(src!);
+    if (idbEntry) {
+      const b64 = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(idbEntry.blob);
+      });
+      if (b64) return b64;
+    }
+  }
   if (src && src.startsWith('data:image/')) return src;
   if (src && src.startsWith('data:') && !src.startsWith('data:application/pdf')) {
     return src.replace(/^data:[^;]+;base64,/, 'data:image/jpeg;base64,');
@@ -183,7 +208,6 @@ async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?
   }
 
   if (titleHint?.includes('الطاقة') || titleHint?.includes('العلوم') || src?.includes('Screenshot')) {
-    urlsToTry.push('/assets/aistudio/Screenshot_________________Chrome_ccc1b384.jpg');
     urlsToTry.push('/uploads/Screenshot_٢٠٢٦١١٠٨_٢٢٠٦٥٦_Chrome.jpg');
   }
 
