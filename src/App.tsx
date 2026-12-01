@@ -122,6 +122,11 @@ export default function App() {
       const serverState = await storageService.fetchServerState();
       if (serverState && serverState.config) {
         setConfig((prev) => {
+          const prevTs = prev.lastUpdatedTimestamp || 0;
+          const serverTs = serverState.config.lastUpdatedTimestamp || 0;
+          if (serverTs < prevTs && prev.isManagerConfigured) {
+            return prev;
+          }
           if (JSON.stringify(prev) === JSON.stringify(serverState.config)) {
             return prev;
           }
@@ -325,7 +330,6 @@ export default function App() {
 
   const handleUpdateConfig = (newConfig: SchoolConfig) => {
     setConfig(newConfig);
-    storageService.saveConfig(newConfig);
   };
 
   const handleRefreshStudents = async () => {
@@ -333,8 +337,13 @@ export default function App() {
     const live = await storageService.fetchServerState();
     if (live) {
       setStudents(live.students);
-      setSummaries(live.summaries);
-      setConfig(live.config);
+      setSummaries(storageService.deduplicateSummaries(live.summaries));
+      setConfig((prev) => {
+        const prevTs = prev.lastUpdatedTimestamp || 0;
+        const serverTs = live.config.lastUpdatedTimestamp || 0;
+        if (serverTs < prevTs && prev.isManagerConfigured) return prev;
+        return live.config;
+      });
     }
   };
 
@@ -343,8 +352,13 @@ export default function App() {
     const live = await storageService.fetchServerState();
     if (live) {
       setStudents(live.students);
-      setSummaries(live.summaries);
-      setConfig(live.config);
+      setSummaries(storageService.deduplicateSummaries(live.summaries));
+      setConfig((prev) => {
+        const prevTs = prev.lastUpdatedTimestamp || 0;
+        const serverTs = live.config.lastUpdatedTimestamp || 0;
+        if (serverTs < prevTs && prev.isManagerConfigured) return prev;
+        return live.config;
+      });
     }
   };
 

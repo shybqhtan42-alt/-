@@ -51,6 +51,7 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   const [previewTab, setPreviewTab] = useState<'worksheet' | 'pdf'>('worksheet');
   const [imageLoadFailed, setImageLoadFailed] = useState(false);
   const [useFallbackData, setUseFallbackData] = useState(false);
+  const [videoFallbackStage, setVideoFallbackStage] = useState(0);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
   const [pendingDownloadType, setPendingDownloadType] = useState<'document' | 'text'>('document');
   const [isDownloading, setIsDownloading] = useState(false);
@@ -58,6 +59,7 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   React.useEffect(() => {
     setImageLoadFailed(false);
     setUseFallbackData(false);
+    setVideoFallbackStage(0);
     setIsDownloading(false);
   }, [summary?.id]);
 
@@ -133,7 +135,21 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   const effectiveImageSrc = useFallbackData && summary.attachmentData
     ? summary.attachmentData
     : (summary.attachmentUrl || summary.attachmentData || blobPreviewUrl || serverFileUrl || fallbackUploadUrl || '');
-  const effectiveVideoSrc = summary.attachmentUrl || blobPreviewUrl || summary.attachmentData || serverFileUrl || fallbackUploadUrl || '';
+  const videoCandidates = [
+    summary.attachmentUrl || '',
+    serverFileUrl,
+    blobPreviewUrl || '',
+    summary.attachmentData || '',
+    fallbackUploadUrl,
+  ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
+  const effectiveVideoSrc = videoCandidates[videoFallbackStage] || videoCandidates[0] || '';
+  const effectiveVideoPreviewSrc =
+    effectiveVideoSrc &&
+    !effectiveVideoSrc.startsWith('data:') &&
+    !effectiveVideoSrc.startsWith('blob:') &&
+    !effectiveVideoSrc.includes('#t=')
+      ? `${effectiveVideoSrc}#t=0.25`
+      : effectiveVideoSrc;
   const effectivePdfPreviewUrl =
     (summary.attachmentUrl && !summary.attachmentUrl.startsWith('data:') ? summary.attachmentUrl : '') ||
     (blobPreviewUrl && !blobPreviewUrl.startsWith('data:') ? blobPreviewUrl : '') ||
@@ -514,13 +530,28 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                   <div className={`bg-slate-100 p-2 sm:p-3 flex items-center justify-center overflow-y-auto rounded-b-xl ${
                     isFullscreenPreview ? 'flex-1 min-h-[75vh]' : 'min-h-[320px] max-h-[75vh]'
                   }`}>
-                    {isVideoAttachment && effectiveVideoSrc ? (
-                      <div className="w-full flex flex-col items-center justify-center p-2 sm:p-3 bg-slate-950 rounded-xl">
+                    {isVideoAttachment && effectiveVideoPreviewSrc ? (
+                      <div className="w-full flex flex-col items-center justify-center p-2 sm:p-3 bg-slate-900 rounded-xl">
                         <video
-                          src={effectiveVideoSrc}
+                          key={`${summary.id}-inapp-${videoFallbackStage}`}
+                          src={effectiveVideoPreviewSrc}
                           controls
                           playsInline
-                          className="w-full max-h-[65vh] rounded-xl bg-black"
+                          preload="auto"
+                          onLoadedMetadata={(e) => {
+                            const v = e.currentTarget;
+                            if (v.currentTime < 0.05 && (!Number.isFinite(v.duration) || v.duration > 0.3)) {
+                              try {
+                                v.currentTime = 0.25;
+                              } catch (_) {}
+                            }
+                          }}
+                          onError={() => {
+                            if (videoFallbackStage + 1 < videoCandidates.length) {
+                              setVideoFallbackStage((s) => s + 1);
+                            }
+                          }}
+                          className="w-full max-h-[65vh] rounded-xl bg-slate-900"
                         />
                       </div>
                     ) : isImageAttachment ? (
@@ -632,17 +663,29 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                 </div>
               )}
 
-              {/* Embedded auto-playing video player shown immediately when opening a video lesson */}
-              {!isInAppPreviewOpen && isVideoAttachment && effectiveVideoSrc && (
-                <div className="rounded-2xl overflow-hidden border border-emerald-400 bg-black mt-2 shadow-md">
+              {/* Embedded video player shown immediately when opening a video lesson */}
+              {!isInAppPreviewOpen && isVideoAttachment && effectiveVideoPreviewSrc && (
+                <div className="rounded-2xl overflow-hidden border border-emerald-400 bg-slate-900 mt-2 shadow-md">
                   <video
-                    key={summary.id}
-                    src={effectiveVideoSrc}
+                    key={`${summary.id}-${videoFallbackStage}`}
+                    src={effectiveVideoPreviewSrc}
                     controls
-                    autoPlay
                     playsInline
                     preload="auto"
-                    className="w-full max-h-[420px] object-contain bg-black"
+                    onLoadedMetadata={(e) => {
+                      const v = e.currentTarget;
+                      if (v.currentTime < 0.05 && (!Number.isFinite(v.duration) || v.duration > 0.3)) {
+                        try {
+                          v.currentTime = 0.25;
+                        } catch (_) {}
+                      }
+                    }}
+                    onError={() => {
+                      if (videoFallbackStage + 1 < videoCandidates.length) {
+                        setVideoFallbackStage((s) => s + 1);
+                      }
+                    }}
+                    className="w-full max-h-[420px] object-contain bg-slate-900"
                   />
                 </div>
               )}

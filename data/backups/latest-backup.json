@@ -3,13 +3,13 @@
     "platformTitle": "البشير التعليمي",
     "schoolName": "مدرسة عبد الملك بن مروان",
     "authorName": "صهيب القحطاني",
-    "studentSchoolCode": "27274",
+    "studentSchoolCode": "99881",
     "managerSchoolCode": "67890",
     "yearGregorian": "2026",
     "yearHijri": "1448",
-    "studentLoginMode": "full_credentials",
+    "studentLoginMode": "code_only",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796124165571,
+    "lastUpdatedTimestamp": 1796140130349,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -36,6 +36,14 @@
   },
   "students": [
     {
+      "id": "std-verify-test-1",
+      "fullName": "طالب اختبار المؤقت",
+      "username": "test_verify_student",
+      "password": "123",
+      "grade": "ثاني متوسط",
+      "registeredAt": "1448 هـ"
+    },
+    {
       "fullName": "زياد علي عسيري",
       "username": "ziyad",
       "password": "123",
@@ -45,6 +53,18 @@
     }
   ],
   "summaries": [
+    {
+      "id": "sum-verify-test-1",
+      "title": "شرح اختبار مؤقت",
+      "grade": "ثاني متوسط",
+      "subject": "العلوم",
+      "category": "الشروحات",
+      "summaryText": "نص اختبار الشرح",
+      "attachmentUrl": "/uploads/1796140130342-verify_test_video.webm",
+      "attachmentType": "video",
+      "attachmentName": "verify_test_video.webm",
+      "dateAdded": "1448 هـ"
+    },
     {
       "title": "الطاقة 🔋 وتحولاتها - مطوية العلوم",
       "grade": "ثاني متوسط",
@@ -154,8 +174,8 @@
   "deletedStudentIds": [
     "std-1793564992227-1ics"
   ],
-  "version": 24,
-  "lastUpdated": "2026-12-01T11:22:45.571Z",
-  "lastUpdatedTimestamp": 1796124165571,
+  "version": 28,
+  "lastUpdated": "2026-12-01T15:48:50.349Z",
+  "lastUpdatedTimestamp": 1796140130349,
   "isManagerConfigured": true
 }

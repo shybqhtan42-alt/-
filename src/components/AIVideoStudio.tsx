@@ -55,6 +55,7 @@ interface GeneratedVideoItem {
   themeId: ThemeOptionId;
   blob: Blob;
   videoUrl: string;
+  posterUrl?: string;
   mimeType: string;
   fileExt: string;
   sizeBytes: number;
@@ -171,11 +172,13 @@ function getSupportedRecorderMime(): { mimeType: string; ext: string } {
     return { mimeType: 'video/webm', ext: 'webm' };
   }
   const candidates = [
-    { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
     { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
-    { mime: 'video/webm;codecs=vp9', ext: 'webm' },
-    { mime: 'video/webm', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+    { mime: 'video/mp4;codecs=avc1,mp4a', ext: 'mp4' },
     { mime: 'video/mp4', ext: 'mp4' },
+    { mime: 'video/webm', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp9', ext: 'webm' },
   ];
   for (const c of candidates) {
     if (MediaRecorder.isTypeSupported(c.mime)) {
@@ -861,6 +864,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const animFrameRef = useRef<number | null>(null);
+  const drawTimerRef = useRef<number | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const isUnmountedRef = useRef<boolean>(false);
@@ -873,6 +877,10 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
     if (animFrameRef.current !== null) {
       cancelAnimationFrame(animFrameRef.current);
       animFrameRef.current = null;
+    }
+    if (drawTimerRef.current !== null) {
+      window.clearInterval(drawTimerRef.current);
+      drawTimerRef.current = null;
     }
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       try {
@@ -929,6 +937,12 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
     setRenderTargetSec(totalSec);
     setErrorMessage(null);
 
+    // Wait 2 animation frames so React mounts & reveals the canvas surface BEFORE captureStream
+    await new Promise<void>((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+    if (isUnmountedRef.current) return;
+
     const dimensions =
       chosenRatio === '9:16'
         ? { w: 720, h: 1280 }
@@ -939,7 +953,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
     const canvas = previewCanvasRef.current || document.createElement('canvas');
     canvas.width = dimensions.w;
     canvas.height = dimensions.h;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d');
     if (!ctx) {
       setStatusPhase('error');
       setErrorMessage('متصفحك لا يدعم لوحة الرسم لإنتاج الفيديو.');
@@ -948,6 +962,11 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
     const theme = THEMES[chosenTheme];
     const hasVoiceTracks = Boolean(fullAudioB64) || (Array.isArray(audios) && audios.some(Boolean));
+
+    // Paint solid initial frame BEFORE calling captureStream so no black keyframe is captured
+    ctx.fillStyle = theme.bgStart;
+    ctx.fillRect(0, 0, dimensions.w, dimensions.h);
+    drawFrameToCanvas(ctx, dimensions.w, dimensions.h, 0, planToRender, theme);
 
     let combinedStream: MediaStream;
     let audioCtx: AudioContext | null = null;
@@ -1037,7 +1056,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
       recorder = mimeType
         ? new MediaRecorder(combinedStream, {
             mimeType,
-            videoBitsPerSecond: 1_500_000,
+            videoBitsPerSecond: 950_000,
           })
         : new MediaRecorder(combinedStream);
     } catch (recErr: any) {
@@ -1065,13 +1084,26 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
       };
     });
 
-    drawFrameToCanvas(ctx, dimensions.w, dimensions.h, 0, planToRender, theme);
+    // Paint initial bright frame twice around start so encoder immediately captures non-black pixels
+    drawFrameToCanvas(ctx, dimensions.w, dimensions.h, 120, planToRender, theme);
     recorder.start(250);
+    await new Promise((r) => setTimeout(r, 60));
+    drawFrameToCanvas(ctx, dimensions.w, dimensions.h, 200, planToRender, theme);
+
+    let capturedPosterUrl = '';
+    try {
+      capturedPosterUrl = canvas.toDataURL('image/jpeg', 0.72);
+    } catch (_) {}
 
     const startTime = performance.now();
+    let finished = false;
+    let lastDrawAt = 0;
 
-    const step = (now: number) => {
-      if (isUnmountedRef.current) return;
+    const tickRender = (now: number) => {
+      if (isUnmountedRef.current || finished) return;
+      if (now - lastDrawAt < 18) return;
+      lastDrawAt = now;
+
       const elapsed = now - startTime;
       const pct = Math.min(100, Math.round((elapsed / totalMs) * 100));
       setRenderProgress(pct);
@@ -1079,19 +1111,50 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
       drawFrameToCanvas(ctx, dimensions.w, dimensions.h, elapsed, planToRender, theme);
 
-      if (elapsed < totalMs) {
-        animFrameRef.current = requestAnimationFrame(step);
-      } else {
+      if (!capturedPosterUrl || (elapsed > Math.min(2500, totalMs * 0.2) && elapsed < Math.min(3500, totalMs * 0.35))) {
+        try {
+          capturedPosterUrl = canvas.toDataURL('image/jpeg', 0.72);
+        } catch (_) {}
+      }
+
+      if (elapsed >= totalMs) {
+        finished = true;
+        if (animFrameRef.current !== null) {
+          cancelAnimationFrame(animFrameRef.current);
+          animFrameRef.current = null;
+        }
+        if (drawTimerRef.current !== null) {
+          window.clearInterval(drawTimerRef.current);
+          drawTimerRef.current = null;
+        }
         drawFrameToCanvas(ctx, dimensions.w, dimensions.h, totalMs, planToRender, theme);
         if (recorder.state !== 'inactive') {
+          try {
+            recorder.requestData();
+          } catch (_) {}
           recorder.stop();
         }
       }
     };
 
-    animFrameRef.current = requestAnimationFrame(step);
+    const rafLoop = (now: number) => {
+      if (isUnmountedRef.current || finished) return;
+      tickRender(now);
+      if (!finished) {
+        animFrameRef.current = requestAnimationFrame(rafLoop);
+      }
+    };
+
+    animFrameRef.current = requestAnimationFrame(rafLoop);
+    drawTimerRef.current = window.setInterval(() => {
+      tickRender(performance.now());
+    }, 33);
 
     const blob = await recordingPromise;
+    if (drawTimerRef.current !== null) {
+      window.clearInterval(drawTimerRef.current);
+      drawTimerRef.current = null;
+    }
     if (isUnmountedRef.current) return;
 
     if (audioCtx && audioCtx.state !== 'closed') {
@@ -1113,6 +1176,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
       themeId: chosenTheme,
       blob,
       videoUrl: url,
+      posterUrl: capturedPosterUrl || undefined,
       mimeType: blob.type || 'video/webm',
       fileExt: ext,
       sizeBytes: blob.size,
@@ -1207,19 +1271,39 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
       const dataUrl = await blobToDataUrl(vid.blob);
       const safeName = `${vid.title.replace(/[^\w\u0600-\u06FF-]+/g, '_')}_${vid.durationSeconds}s.${vid.fileExt}`;
 
-      const uploadRes = await fetch('/api/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: safeName,
-          fileType: vid.mimeType,
-          fileData: dataUrl,
-        }),
-      });
+      let resolvedAttachmentUrl = '';
+      let uploadRes: Response | null = null;
+      let isStaticMissing = false;
+      try {
+        uploadRes = await fetch('/api/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: safeName,
+            fileType: vid.mimeType,
+            fileData: dataUrl,
+          }),
+        });
+        const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
+        isStaticMissing =
+          uploadRes.status === 404 ||
+          uploadRes.status === 405 ||
+          (uploadRes.ok && ct.includes('text/html'));
+      } catch {
+        isStaticMissing = true;
+      }
 
-      const uploadData = await uploadRes.json();
-      if (!uploadRes.ok || !uploadData?.url) {
-        throw new Error(uploadData?.error || 'تعذر رفع الفيديو إلى الخادم.');
+      if (!isStaticMissing && uploadRes && uploadRes.ok) {
+        const uploadData = await uploadRes.json().catch(() => null);
+        if (!uploadData?.url) {
+          throw new Error('لم يُرجع الخادم رابط الفيديو.');
+        }
+        resolvedAttachmentUrl = uploadData.url;
+      } else if (isStaticMissing && dataUrl.length <= 4_500_000) {
+        resolvedAttachmentUrl = dataUrl;
+      } else {
+        const errData = uploadRes ? await uploadRes.json().catch(() => ({})) : {};
+        throw new Error(errData?.error || 'تعذر رفع الفيديو إلى الخادم.');
       }
 
       const explanationText = vid.plan.scenes
@@ -1232,7 +1316,8 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
         subject: vid.subject,
         category: 'الشروحات',
         summaryText: explanationText,
-        attachmentUrl: uploadData.url,
+        attachmentUrl: resolvedAttachmentUrl,
+        attachmentData: resolvedAttachmentUrl.startsWith('data:') ? resolvedAttachmentUrl : undefined,
         attachmentType: 'video',
         attachmentName: safeName,
         isImportant: publishImportant,
@@ -1258,7 +1343,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
       onRefreshSummaries?.();
       setSuccessBanner(
-        `تم إضافة الفيديو إلى خانة «الشروحات» لمادة (${vid.subject}) وتعميمه على جميع جوالات الطلاب بنجاح!`
+        `تم إضافة الفيديو إلى خانة «الشروحات» لمادة (${vid.subject} - ${vid.grade}) وتعميمه على جميع جوالات الطلاب بنجاح!`
       );
     } catch (err: any) {
       setErrorMessage(err?.message || 'حدث خطأ أثناء نشر الفيديو في خانة الشروحات.');
@@ -1709,10 +1794,12 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
               )}
             </div>
 
-            {/* Live Rendering Canvas */}
+            {/* Live Rendering Canvas (Never display:none so captureStream keeps GPU frames active) */}
             <div
               className={`rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 flex flex-col items-center justify-center relative ${
-                statusPhase === 'rendering_video' ? 'block' : 'hidden'
+                statusPhase === 'rendering_video'
+                  ? 'opacity-100 pointer-events-auto'
+                  : 'opacity-0 pointer-events-none h-0 overflow-hidden border-0'
               }`}
             >
               <canvas
@@ -1738,12 +1825,14 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
             {/* Final Video Player + Publish to Explanations */}
             {statusPhase !== 'rendering_video' && activeVideo && (
               <div className="space-y-4">
-                <div className="rounded-2xl overflow-hidden bg-slate-950 border border-slate-800 flex items-center justify-center">
+                <div className="rounded-2xl overflow-hidden bg-slate-900 border border-slate-800 flex items-center justify-center">
                   <video
                     key={activeVideo.id}
                     src={activeVideo.videoUrl}
+                    poster={activeVideo.posterUrl}
                     controls
                     playsInline
+                    preload="auto"
                     className="w-full max-h-[430px] object-contain"
                   />
                 </div>

@@ -150,6 +150,23 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [filterFavoritesOnly, setFilterFavoritesOnly] = useState<boolean>(false);
   const [activeExplanationId, setActiveExplanationId] = useState<string | null>(null);
+  const [videoFallbackStage, setVideoFallbackStage] = useState<Record<string, number>>({});
+
+  const getVideoSourceForItem = (item: SummaryItem, forPreview = false) => {
+    const stage = videoFallbackStage[item.id] || 0;
+    const candidates = [
+      item.attachmentUrl || '',
+      item.id ? `/api/summaries/${encodeURIComponent(item.id)}/file` : '',
+      item.attachmentData || '',
+      item.attachmentName ? `/uploads/${encodeURIComponent(item.attachmentName)}` : '',
+    ].filter((v, idx, arr) => Boolean(v) && arr.indexOf(v) === idx);
+    const chosen = candidates[stage] || '';
+    if (!chosen) return '';
+    if (forPreview && !chosen.startsWith('data:') && !chosen.startsWith('blob:') && !chosen.includes('#t=')) {
+      return `${chosen}#t=0.25`;
+    }
+    return chosen;
+  };
 
   // Reset category cleanly if manager hides الشروحات while student is browsing it
   React.useEffect(() => {
@@ -775,15 +792,11 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                   activeVid.isImportant || activeVid.isExclusive
                 );
                 const activeLocked = activeExclusive && currentUser.role === 'guest';
-                const activeVideoSrc =
-                  activeVid.attachmentUrl ||
-                  activeVid.attachmentData ||
-                  (activeVid.attachmentName
-                    ? `/uploads/${encodeURIComponent(activeVid.attachmentName)}`
-                    : '');
-                const activeDownloadHref = activeVideoSrc.startsWith('/uploads/')
-                  ? `${activeVideoSrc}?download=1`
-                  : activeVideoSrc;
+                const activeVideoSrc = getVideoSourceForItem(activeVid, true);
+                const activeRawSrc = getVideoSourceForItem(activeVid, false);
+                const activeDownloadHref = activeRawSrc.startsWith('/uploads/') || activeRawSrc.startsWith('/api/')
+                  ? `${activeRawSrc}${activeRawSrc.includes('?') ? '&' : '?'}download=1`
+                  : activeRawSrc;
 
                 return (
                   <div className="space-y-5">
@@ -807,15 +820,31 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                           </button>
                         </div>
                       ) : activeVideoSrc && isVideoItem(activeVid) ? (
-                        <div className="bg-black">
+                        <div className="bg-slate-900">
                           <video
-                            key={activeVid.id}
+                            key={`${activeVid.id}-${videoFallbackStage[activeVid.id] || 0}`}
                             src={activeVideoSrc}
                             controls
-                            autoPlay
                             playsInline
                             preload="auto"
-                            className="w-full max-h-[480px] object-contain mx-auto bg-black"
+                            onLoadedMetadata={(e) => {
+                              const v = e.currentTarget;
+                              if (v.currentTime < 0.05 && (!Number.isFinite(v.duration) || v.duration > 0.3)) {
+                                try {
+                                  v.currentTime = 0.25;
+                                } catch (_) {}
+                              }
+                            }}
+                            onError={() => {
+                              setVideoFallbackStage((prev) => {
+                                const nextStage = (prev[activeVid.id] || 0) + 1;
+                                if (nextStage <= 3) {
+                                  return { ...prev, [activeVid.id]: nextStage };
+                                }
+                                return prev;
+                              });
+                            }}
+                            className="w-full max-h-[480px] object-contain mx-auto bg-slate-900"
                           />
                         </div>
                       ) : (
@@ -874,12 +903,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                       {filteredSummaries.map((item, idx) => {
                         const isSelected = item.id === activeVid.id;
-                        const itemVideoSrc =
-                          item.attachmentUrl ||
-                          item.attachmentData ||
-                          (item.attachmentName
-                            ? `/uploads/${encodeURIComponent(item.attachmentName)}`
-                            : '');
+                        const itemVideoSrc = getVideoSourceForItem(item, true);
                         return (
                           <div
                             key={item.id}
@@ -894,15 +918,15 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                             }`}
                           >
                             {itemVideoSrc && isVideoItem(item) && (
-                              <div className="relative bg-slate-950 aspect-video overflow-hidden">
+                              <div className="relative bg-slate-900 aspect-video overflow-hidden">
                                 <video
                                   src={itemVideoSrc}
                                   preload="metadata"
                                   muted
                                   playsInline
-                                  className="w-full h-full object-cover opacity-85"
+                                  className="w-full h-full object-cover"
                                 />
-                                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent flex items-center justify-center">
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/50 via-transparent to-transparent flex items-center justify-center">
                                   <div className="w-12 h-12 rounded-full bg-emerald-600/95 text-white flex items-center justify-center shadow-lg">
                                     <PlayCircle className="w-7 h-7" />
                                   </div>

@@ -136,11 +136,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [isDeletingTarget, setIsDeletingTarget] = useState<boolean>(false);
 
   // Keep settingsForm and previews in sync whenever external config changes,
-  // BUT NEVER overwrite what the manager is actively seeing or editing while in the settings tab!
+  // preserving active unsaved edits when the manager is typing.
   useEffect(() => {
-    if (activeTab !== 'settings') {
+    if (!isSettingsDirty) {
       setSettingsForm({ ...config });
-      setIsSettingsDirty(false);
     }
     if (config.customLogoUrl !== undefined && activeTab !== 'images') setLogoPreview(config.customLogoUrl);
     if (config.customBannerUrl !== undefined && activeTab !== 'images') setBannerPreview(config.customBannerUrl);
@@ -161,7 +160,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if (config.appBackgroundTheme !== undefined && activeTab !== 'images') {
       setAppBackgroundTheme(config.appBackgroundTheme);
     }
-  }, [config, activeTab]);
+  }, [config, activeTab, isSettingsDirty]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -424,25 +423,47 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       }
 
       // Upload file directly to server so it is saved to disk and served via /uploads/
-      const uploadRes = await fetch('/api/upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: file.name,
-          fileType: mimeType || (isVid ? 'video/webm' : undefined),
-          fileData: base64,
-        }),
-      });
-      if (uploadRes.ok) {
-        const uploadData = await uploadRes.json();
-        if (uploadData.url) {
+      let uploadRes: Response | null = null;
+      let isStaticHostWithoutApi = false;
+      try {
+        uploadRes = await fetch('/api/upload', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileType: mimeType || (isVid ? 'video/webm' : undefined),
+            fileData: base64,
+          }),
+        });
+        const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
+        isStaticHostWithoutApi =
+          uploadRes.status === 404 ||
+          uploadRes.status === 405 ||
+          (uploadRes.ok && ct.includes('text/html'));
+      } catch {
+        isStaticHostWithoutApi = true;
+      }
+
+      if (!isStaticHostWithoutApi && uploadRes && uploadRes.ok) {
+        const uploadData = await uploadRes.json().catch(() => null);
+        if (uploadData?.url) {
           setAttachmentUrl(uploadData.url);
           showToast(`تم رفع وحفظ ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} بنجاح: ${file.name}`);
         } else {
           throw new Error('لم يرجع الخادم رابط الملف.');
         }
+      } else if (isStaticHostWithoutApi) {
+        if (base64.length <= 4_500_000) {
+          setAttachmentBase64(base64);
+          setAttachmentUrl(base64);
+          showToast(`تم إرفاق ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} محلياً بنجاح (نشر ثابت بدون خادم).`);
+        } else {
+          throw new Error(
+            'موقع النشر الثابت (Netlify) لا يحتوي على خادم لرفع الملفات الكبيرة؛ استخدم رابط المنصة السحابي الكامل أو ملفاً أقل من 3 ميجابايت.'
+          );
+        }
       } else {
-        const errData = await uploadRes.json().catch(() => ({}));
+        const errData = uploadRes ? await uploadRes.json().catch(() => ({})) : {};
         throw new Error(errData?.error || 'فشل رفع الملف على الخادم');
       }
     } catch (err: any) {
@@ -450,6 +471,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       alert(`تعذر رفع الملف (${file.name}): ${err?.message || 'حجم الملف كبير جداً أو تعذر الاتصال بالخادم'}`);
       setAttachmentName('');
       setAttachmentUrl('');
+      setAttachmentBase64('');
       setAttachmentType('none');
     } finally {
       setIsUploadingFile(false);
@@ -585,27 +607,37 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   };
 
   const handleAutoSaveField = async (field: keyof SchoolConfig, val: string) => {
+    const trimmed = val.trim();
+    if ((field === 'studentSchoolCode' || field === 'managerSchoolCode') && !trimmed) {
+      return;
+    }
+    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
     const updated: SchoolConfig = {
-      ...config,
-      ...settingsForm,
-      [field]: val.trim(),
+      ...mergedBase,
+      [field]: trimmed,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
+    setIsSettingsDirty(false);
     setSettingsForm(updated);
     await storageService.saveConfig(updated);
     onUpdateConfig(updated);
-    showToast(`تم حفظ وتثبيت (${field === 'authorName' ? 'اسم المشرف' : field === 'schoolName' ? 'اسم المدرسة' : 'البيانات'}) بنجاح!`);
+    showToast(`تم حفظ وتثبيت (${field === 'authorName' ? 'اسم المشرف' : field === 'schoolName' ? 'اسم المدرسة' : field === 'studentSchoolCode' ? 'رمز المدرسة للطلاب' : field === 'managerSchoolCode' ? 'رمز المدير' : 'البيانات'}) بنجاح!`);
   };
 
   const handleUpdateLoginMode = async (mode: 'code_only' | 'full_credentials') => {
+    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
+    const safeStudentCode = (mergedBase.studentSchoolCode || config.studentSchoolCode || '').trim() || config.studentSchoolCode;
+    const safeManagerCode = (mergedBase.managerSchoolCode || config.managerSchoolCode || '').trim() || config.managerSchoolCode;
     const updated: SchoolConfig = {
-      ...config,
-      ...settingsForm,
+      ...mergedBase,
+      studentSchoolCode: safeStudentCode,
+      managerSchoolCode: safeManagerCode,
       studentLoginMode: mode,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
+    setIsSettingsDirty(false);
     setSettingsForm(updated);
     await storageService.saveConfig(updated);
     onUpdateConfig(updated);
@@ -621,9 +653,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     value: any,
     toastMsg: string
   ) => {
+    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
     const updated: SchoolConfig = {
-      ...config,
-      ...settingsForm,
+      ...mergedBase,
       [field]: value,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
@@ -631,6 +663,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if (field === 'isAppBackgroundEnabled') {
       setIsAppBackgroundEnabled(value !== false);
     }
+    setIsSettingsDirty(false);
     setSettingsForm(updated);
     await storageService.saveConfig(updated);
     onUpdateConfig(updated);
@@ -795,8 +828,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
               {/* Option 1: School Code Only */}
-              <div
-                onClick={() => handleUpdateLoginMode('code_only')}
+              <label
                 className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-3 ${
                   config.studentLoginMode === 'code_only'
                     ? 'bg-emerald-50/90 border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
@@ -823,11 +855,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     يكتفي الطالب بإدخال رمز المدرسة المعتمد للطلاب فقط للدخول مباشرة إلى المنصة والملخصات المهمة دون الحاجة لاسم مستخدم أو كلمة مرور.
                   </p>
                 </div>
-              </div>
+              </label>
 
               {/* Option 2: Full Credentials */}
-              <div
-                onClick={() => handleUpdateLoginMode('full_credentials')}
+              <label
                 className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-3 ${
                   config.studentLoginMode !== 'code_only'
                     ? 'bg-emerald-50/90 border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
@@ -854,7 +885,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     يشترط تسجيل بيانات الطالب مسبقاً من قِبل المدير في الجدول أدناه، ويدخل الطالب اسمه وكلمة المرور الخاصة به مع رمز المدرسة.
                   </p>
                 </div>
-              </div>
+              </label>
             </div>
           </div>
 
@@ -1143,7 +1174,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const newVal = config.isExplanationsEnabled === false;
                   const updated: SchoolConfig = {
                     ...config,
@@ -1152,7 +1183,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     lastUpdatedTimestamp: Date.now(),
                   };
                   setSettingsForm((prev) => ({ ...prev, isExplanationsEnabled: newVal }));
-                  storageService.saveConfig(updated);
+                  await storageService.saveConfig(updated);
                   onUpdateConfig(updated);
                   showToast(
                     newVal
@@ -1181,7 +1212,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const newVal = !Boolean(config.isLatestSpotlightEnabled);
                   const updated: SchoolConfig = {
                     ...config,
@@ -1190,7 +1221,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     lastUpdatedTimestamp: Date.now(),
                   };
                   setSettingsForm((prev) => ({ ...prev, isLatestSpotlightEnabled: newVal }));
-                  storageService.saveConfig(updated);
+                  await storageService.saveConfig(updated);
                   onUpdateConfig(updated);
                   showToast(
                     newVal
@@ -2529,7 +2560,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label
-                  onClick={() => handleUpdateLoginMode('code_only')}
                   className={`p-3 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-2.5 ${
                     (settingsForm.studentLoginMode || config.studentLoginMode) === 'code_only'
                       ? 'bg-emerald-50 border-emerald-600 ring-1 ring-emerald-600/20'
@@ -2550,7 +2580,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 </label>
 
                 <label
-                  onClick={() => handleUpdateLoginMode('full_credentials')}
                   className={`p-3 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-2.5 ${
                     (settingsForm.studentLoginMode || config.studentLoginMode) !== 'code_only'
                       ? 'bg-emerald-50 border-emerald-600 ring-1 ring-emerald-600/20'

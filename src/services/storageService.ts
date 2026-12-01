@@ -135,7 +135,21 @@ export const INITIAL_SUMMARIES: SummaryItem[] = [
 
 const pendingDeleteSummaryIds = new Set<string>();
 const pendingDeleteStudentIds = new Set<string>();
+const pendingCreateSummaryIds = new Set<string>();
+const pendingCreateStudentIds = new Set<string>();
+let inFlightMutations = 0;
 let lastLocalMutationAt = 0;
+
+function isJsonResponse(res: Response): boolean {
+  if (!res.ok) return false;
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return ct.includes('application/json');
+}
+
+function isStaticMissingEndpoint(res: Response): boolean {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  return res.status === 404 || res.status === 405 || (res.ok && ct.includes('text/html'));
+}
 
 export const storageService = {
   // Sync version tracking
@@ -404,6 +418,11 @@ export const storageService = {
     suspensions?: StudentSuspension[];
     version: number;
   } | null> {
+    // Never fetch or apply server snapshot while a local write is in flight or just completed
+    if (inFlightMutations > 0 || Date.now() - lastLocalMutationAt < 2500) {
+      return null;
+    }
+
     const syncStartedAt = Date.now();
     try {
       // Flush any pending deletions that haven't settled on the server yet
@@ -411,7 +430,7 @@ export const storageService = {
         for (const pendingId of Array.from(pendingDeleteSummaryIds)) {
           try {
             const delRes = await fetch(`/api/summaries/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
-            if (delRes.ok) {
+            if (isJsonResponse(delRes)) {
               pendingDeleteSummaryIds.delete(pendingId);
             }
           } catch (_) {}
@@ -421,7 +440,7 @@ export const storageService = {
         for (const pendingId of Array.from(pendingDeleteStudentIds)) {
           try {
             const delRes = await fetch(`/api/students/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
-            if (delRes.ok) {
+            if (isJsonResponse(delRes)) {
               pendingDeleteStudentIds.delete(pendingId);
             }
           } catch (_) {}
@@ -435,11 +454,11 @@ export const storageService = {
           'Pragma': 'no-cache',
         },
       });
-      if (res.ok) {
+      if (isJsonResponse(res)) {
         const data = await res.json();
 
         // If a local mutation occurred while this sync request was in-flight, do not overwrite with stale snapshot
-        if (lastLocalMutationAt > syncStartedAt) {
+        if (inFlightMutations > 0 || lastLocalMutationAt > syncStartedAt || Date.now() - lastLocalMutationAt < 2500) {
           return null;
         }
 
@@ -465,6 +484,7 @@ export const storageService = {
         const activeDeletedStudentIds = this.getDeletedStudentIds();
         const localStudents = this.getStudents();
         const localSummaries = this.getSummaries();
+        const localConfig = this.getConfig();
 
         // One-time emergency seed ONLY if the server is completely fresh/unconfigured and local has custom manager data
         if (
@@ -476,7 +496,7 @@ export const storageService = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              config: this.getConfig(),
+              config: localConfig,
               students: localStudents.filter((s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)),
               summaries: localSummaries.filter((s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)),
               deletedSummaryIds: activeDeletedIds,
@@ -486,12 +506,26 @@ export const storageService = {
           }).catch(() => {});
         }
 
-        // Server state is authoritative across all devices
-        if (data.config) {
-          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(data.config));
+        // Only adopt server config if it is at least as fresh as local customized config (never revert custom school codes!)
+        const serverConfigTs = typeof data.config?.lastUpdatedTimestamp === 'number'
+          ? data.config.lastUpdatedTimestamp
+          : (typeof data.lastUpdatedTimestamp === 'number' ? data.lastUpdatedTimestamp : 0);
+        const localConfigTs = typeof localConfig.lastUpdatedTimestamp === 'number' ? localConfig.lastUpdatedTimestamp : 0;
+        const shouldAdoptServerConfig = Boolean(data.config) && (
+          !this.isManagerCustomized() ||
+          Boolean(data.isManagerConfigured && serverConfigTs >= localConfigTs)
+        );
+
+        const resolvedConfig: SchoolConfig = shouldAdoptServerConfig
+          ? { ...DEFAULT_CONFIG, ...data.config }
+          : localConfig;
+
+        if (shouldAdoptServerConfig && data.config) {
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(resolvedConfig));
         }
 
-        const finalStudents: Student[] = Array.isArray(data.students)
+        // Preserve any locally created students still syncing, and never let an unconfigured empty server wipe customized local students
+        const serverStudents: Student[] = Array.isArray(data.students)
           ? data.students.filter(
               (s: any) =>
                 s &&
@@ -501,9 +535,21 @@ export const storageService = {
             )
           : [];
 
+        let finalStudents: Student[];
+        if (!data.isManagerConfigured && this.isManagerCustomized() && localStudents.length > 0 && serverStudents.length === 0) {
+          finalStudents = localStudents;
+        } else {
+          const serverStudentIdSet = new Set(serverStudents.map((s) => s.id));
+          const pendingLocalStudents = localStudents.filter(
+            (s) => s && s.id && pendingCreateStudentIds.has(s.id) && !serverStudentIdSet.has(s.id) && !activeDeletedStudentIds.includes(s.id)
+          );
+          finalStudents = [...pendingLocalStudents, ...serverStudents];
+        }
+
         this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(finalStudents));
 
-        const finalSummaries: SummaryItem[] = Array.isArray(data.summaries)
+        // Preserve any locally created summaries still syncing
+        const serverSummaries: SummaryItem[] = Array.isArray(data.summaries)
           ? data.summaries.filter(
               (s: any) =>
                 s &&
@@ -513,18 +559,22 @@ export const storageService = {
             )
           : [];
 
-        const dedupedSummaries = this.deduplicateSummaries(finalSummaries);
+        const serverSummaryIdSet = new Set(serverSummaries.map((s) => s.id));
+        const pendingLocalSummaries = localSummaries.filter(
+          (s) => s && s.id && pendingCreateSummaryIds.has(s.id) && !serverSummaryIdSet.has(s.id) && !activeDeletedIds.includes(s.id)
+        );
+        const dedupedSummaries = this.deduplicateSummaries([...pendingLocalSummaries, ...serverSummaries]);
         this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(dedupedSummaries));
 
         if (typeof data.version === 'number') {
           this.setLocalVersion(data.version);
         }
-        if (typeof data.lastUpdatedTimestamp === 'number') {
+        if (typeof data.lastUpdatedTimestamp === 'number' && shouldAdoptServerConfig) {
           this.setLocalTimestamp(data.lastUpdatedTimestamp);
         }
 
         return {
-          config: data.config || DEFAULT_CONFIG,
+          config: resolvedConfig,
           students: finalStudents,
           summaries: dedupedSummaries,
           onlineStudentIds: Array.isArray(data.onlineStudentIds) ? data.onlineStudentIds : [],
@@ -554,7 +604,11 @@ export const storageService = {
   },
 
   async saveConfig(config: SchoolConfig): Promise<SchoolConfig> {
-    const timestamp = Date.now();
+    const currentLocalTs = this.getLocalTimestamp();
+    const timestamp = Math.max(Date.now(), (config.lastUpdatedTimestamp || 0), currentLocalTs + 1);
+    lastLocalMutationAt = timestamp;
+    inFlightMutations++;
+
     const finalConfig: SchoolConfig = {
       ...config,
       isManagerConfigured: true,
@@ -573,18 +627,27 @@ export const storageService = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(finalConfig),
       });
-      if (res.ok) {
+      if (isJsonResponse(res)) {
         const data = await res.json();
         if (data && typeof data.version === 'number') {
           this.setLocalVersion(data.version);
         }
         if (data && data.config) {
-          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(data.config));
-          return data.config;
+          const mergedServerConfig: SchoolConfig = {
+            ...DEFAULT_CONFIG,
+            ...data.config,
+            lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
+          };
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
+          this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
+          return mergedServerConfig;
         }
       }
     } catch (err) {
       console.error('Failed to sync config to server:', err);
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      lastLocalMutationAt = Date.now();
     }
     return finalConfig;
   },
@@ -614,24 +677,31 @@ export const storageService = {
     } catch (_) {}
   },
 
-  saveStudents(students: Student[]): void {
+  saveStudents(students: Student[], silent: boolean = false): void {
     const timestamp = Date.now();
-    localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(students));
+    lastLocalMutationAt = timestamp;
+    this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(students));
     this.setManagerCustomized(true);
     this.setLocalTimestamp(timestamp);
     this.backupToVault(this.getConfig(), students, this.getSummaries(), timestamp);
-    this.notifyLocalUpdate();
+    if (!silent) {
+      this.notifyLocalUpdate();
+    }
   },
 
   async addStudent(student: Omit<Student, 'id' | 'registeredAt'>): Promise<Student> {
+    lastLocalMutationAt = Date.now();
+    inFlightMutations++;
     const students = this.getStudents();
     const newStudent: Student = {
       ...student,
       id: 'std-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
       registeredAt: new Date().toLocaleDateString('ar-SA', { timeZone: 'Asia/Riyadh' }),
     };
+    pendingCreateStudentIds.add(newStudent.id);
     students.unshift(newStudent);
-    this.saveStudents(students);
+    // Save silently BEFORE server POST completes so notifyLocalUpdate doesn't trigger doSync mid-flight!
+    this.saveStudents(students, true);
 
     // Publish to server for cross-device visibility immediately
     try {
@@ -640,7 +710,7 @@ export const storageService = {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newStudent),
       });
-      if (res.ok) {
+      if (isJsonResponse(res)) {
         const data = await res.json();
         if (data && typeof data.version === 'number') {
           this.setLocalVersion(data.version);
@@ -652,10 +722,17 @@ export const storageService = {
             list[idx] = data.student;
             this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(list));
           }
+          pendingCreateStudentIds.delete(newStudent.id);
         }
+      } else if (!isStaticMissingEndpoint(res)) {
+        console.warn('Server returned non-OK status on addStudent:', res.status);
       }
     } catch (err) {
       console.error('Failed to sync student to server:', err);
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      lastLocalMutationAt = Date.now();
+      this.notifyLocalUpdate();
     }
 
     return newStudent;
@@ -665,8 +742,10 @@ export const storageService = {
     const students = this.getStudents();
     const idx = students.findIndex((s) => s.id === id);
     if (idx !== -1) {
+      lastLocalMutationAt = Date.now();
+      inFlightMutations++;
       students[idx] = { ...students[idx], ...updatedFields };
-      this.saveStudents(students);
+      this.saveStudents(students, true);
 
       try {
         const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
@@ -674,7 +753,7 @@ export const storageService = {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedFields),
         });
-        if (res.ok) {
+        if (isJsonResponse(res)) {
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
@@ -682,6 +761,10 @@ export const storageService = {
         }
       } catch (err) {
         console.error('Failed to update student on server:', err);
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
       }
 
       return true;
@@ -691,11 +774,13 @@ export const storageService = {
 
   async deleteStudent(id: string): Promise<boolean> {
     lastLocalMutationAt = Date.now();
+    inFlightMutations++;
+    pendingCreateStudentIds.delete(id);
     pendingDeleteStudentIds.add(id);
     this.recordDeletedStudentId(id);
     const students = this.getStudents();
     const filtered = students.filter((s) => s.id !== id);
-    localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(filtered));
+    this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(filtered));
     this.setLocalTimestamp(lastLocalMutationAt);
     this.backupToVault(this.getConfig(), filtered, this.getSummaries(), lastLocalMutationAt);
 
@@ -703,7 +788,7 @@ export const storageService = {
       const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (isJsonResponse(res)) {
         pendingDeleteStudentIds.delete(id);
         const data = await res.json();
         if (data && typeof data.version === 'number') {
@@ -712,9 +797,12 @@ export const storageService = {
       }
     } catch (err) {
       console.error('Failed to delete student on server:', err);
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      lastLocalMutationAt = Date.now();
+      this.notifyLocalUpdate();
     }
 
-    this.notifyLocalUpdate();
     return true;
   },
 
@@ -752,6 +840,9 @@ export const storageService = {
   },
 
   async addSummary(summary: Omit<SummaryItem, 'id' | 'dateAdded'>): Promise<SummaryItem> {
+    lastLocalMutationAt = Date.now();
+    inFlightMutations++;
+
     const summaries = this.getSummaries();
     const config = this.getConfig();
 
@@ -772,6 +863,7 @@ export const storageService = {
         dateAdded: existing.dateAdded || `${config.yearHijri} هـ / ${config.yearGregorian} م`,
       };
       summaries[existingIndex] = updatedItem;
+      pendingCreateSummaryIds.add(updatedItem.id);
 
       // Remove from deleted list
       try {
@@ -779,15 +871,34 @@ export const storageService = {
         localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(deletedList));
       } catch (_) {}
 
-      this.saveSummaries(summaries);
+      // Save silently while server PUT completes
+      this.saveSummaries(summaries, true);
 
-      const putRes = await fetch(`/api/summaries/${encodeURIComponent(existing.id)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updatedItem),
-      });
-      if (!putRes.ok) {
-        throw new Error('تعذر تحديث المحتوى على الخادم الرئيسي.');
+      try {
+        const putRes = await fetch(`/api/summaries/${encodeURIComponent(existing.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(updatedItem),
+        });
+        if (isJsonResponse(putRes)) {
+          pendingCreateSummaryIds.delete(existing.id);
+        } else if (!isStaticMissingEndpoint(putRes)) {
+          // If server didn't have the ID (404 JSON) try POST instead
+          const postFallback = await fetch('/api/summaries', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updatedItem),
+          });
+          if (isJsonResponse(postFallback)) {
+            pendingCreateSummaryIds.delete(existing.id);
+          } else if (!isStaticMissingEndpoint(postFallback)) {
+            throw new Error('تعذر تحديث المحتوى على الخادم الرئيسي.');
+          }
+        }
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
       }
 
       return updatedItem;
@@ -799,6 +910,7 @@ export const storageService = {
       id: newId,
       dateAdded: `${config.yearHijri} هـ / ${config.yearGregorian} م`,
     };
+    pendingCreateSummaryIds.add(newSummary.id);
 
     // Ensure this summary ID is not in deleted summary IDs
     try {
@@ -807,28 +919,38 @@ export const storageService = {
     } catch (_) {}
 
     summaries.unshift(newSummary);
-    this.saveSummaries(summaries);
+    // Save silently BEFORE server POST so notifyLocalUpdate does not race doSync!
+    this.saveSummaries(summaries, true);
 
     // Publish to server for cross-device visibility immediately
-    const res = await fetch('/api/summaries', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(newSummary),
-    });
-    if (!res.ok) {
-      throw new Error('تعذر حفظ ونشر المحتوى على الخادم لجميع الجوالات.');
-    }
-    const data = await res.json();
-    if (data && typeof data.version === 'number') {
-      this.setLocalVersion(data.version);
-    }
-    if (data && data.summary) {
-      const list = this.getSummaries();
-      const idx = list.findIndex((s) => s.id === newSummary.id);
-      if (idx !== -1) {
-        list[idx] = data.summary;
-        this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
+    try {
+      const res = await fetch('/api/summaries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(newSummary),
+      });
+      if (isJsonResponse(res)) {
+        const data = await res.json();
+        if (data && typeof data.version === 'number') {
+          this.setLocalVersion(data.version);
+        }
+        if (data && data.summary) {
+          const list = this.getSummaries();
+          const idx = list.findIndex((s) => s.id === newSummary.id);
+          if (idx !== -1) {
+            list[idx] = data.summary;
+            this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
+          }
+        }
+        pendingCreateSummaryIds.delete(newSummary.id);
+      } else if (!isStaticMissingEndpoint(res)) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData?.error || 'تعذر حفظ ونشر المحتوى على الخادم لجميع الجوالات.');
       }
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      lastLocalMutationAt = Date.now();
+      this.notifyLocalUpdate();
     }
 
     return newSummary;
@@ -836,6 +958,8 @@ export const storageService = {
 
   async deleteSummary(id: string): Promise<boolean> {
     lastLocalMutationAt = Date.now();
+    inFlightMutations++;
+    pendingCreateSummaryIds.delete(id);
     pendingDeleteSummaryIds.add(id);
     this.recordDeletedSummaryId(id);
 
@@ -850,6 +974,7 @@ export const storageService = {
       if (targetKey) {
         const sKey = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
         if (sKey === targetKey) {
+          pendingCreateSummaryIds.delete(s.id);
           pendingDeleteSummaryIds.add(s.id);
           this.recordDeletedSummaryId(s.id);
           return false;
@@ -866,7 +991,7 @@ export const storageService = {
       const res = await fetch(`/api/summaries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
+      if (isJsonResponse(res)) {
         pendingDeleteSummaryIds.delete(id);
         const data = await res.json();
         if (Array.isArray(data?.deletedSummaryIds)) {
@@ -881,9 +1006,12 @@ export const storageService = {
       }
     } catch (err) {
       console.error('Failed to delete summary on server:', err);
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      lastLocalMutationAt = Date.now();
+      this.notifyLocalUpdate();
     }
 
-    this.notifyLocalUpdate();
     return true;
   },
 
@@ -891,8 +1019,10 @@ export const storageService = {
     const summaries = this.getSummaries();
     const idx = summaries.findIndex((s) => s.id === id);
     if (idx !== -1) {
+      lastLocalMutationAt = Date.now();
+      inFlightMutations++;
       summaries[idx] = { ...summaries[idx], ...updatedFields };
-      this.saveSummaries(summaries);
+      this.saveSummaries(summaries, true);
 
       // Publish update to server
       try {
@@ -901,7 +1031,7 @@ export const storageService = {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedFields),
         });
-        if (res.ok) {
+        if (isJsonResponse(res)) {
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
@@ -909,6 +1039,10 @@ export const storageService = {
         }
       } catch (err) {
         console.error('Failed to update summary on server:', err);
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
       }
 
       return true;
