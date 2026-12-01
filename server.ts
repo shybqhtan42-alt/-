@@ -154,9 +154,17 @@ function loadDatabase(): DatabaseSchema {
         if (data && typeof data === 'object') {
           const deletedSummaryIds = Array.isArray(data.deletedSummaryIds) ? data.deletedSummaryIds : [];
           const deletedStudentIds = Array.isArray(data.deletedStudentIds) ? data.deletedStudentIds : [];
-          // Filter out any summaries or students that were recorded as deleted
           const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
-          const activeSummaries = loadedSummaries.filter((s: any) => s && s.id && !deletedSummaryIds.includes(s.id));
+          const seenSumIds = new Set<string>();
+          const seenSumKeys = new Set<string>();
+          const activeSummaries = loadedSummaries.filter((s: any) => {
+            if (!s || !s.id || deletedSummaryIds.includes(s.id)) return false;
+            const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
+            if (seenSumIds.has(s.id) || seenSumKeys.has(key)) return false;
+            seenSumIds.add(s.id);
+            seenSumKeys.add(key);
+            return true;
+          });
           const loadedStudents = Array.isArray(data.students) ? data.students : [];
           const activeStudents = loadedStudents.filter((s: any) => s && s.id && !deletedStudentIds.includes(s.id));
 
@@ -388,19 +396,40 @@ async function startServer() {
     return res.send(buffer);
   };
 
-  // Dedicated file delivery endpoint for /uploads/:filename with explicit Content-Type & Range headers
-  app.get('/uploads/:filename', (req, res) => {
-    const rawParam = req.params.filename;
-    const decoded = decodeURIComponent(rawParam);
-    const isDownload = req.query.download === '1' || req.query.dl === '1';
+  const inferMimeFromExt = (filePathOrName: string): string => {
+    const ext = path.extname(filePathOrName).toLowerCase();
+    const map: Record<string, string> = {
+      '.pdf': 'application/pdf',
+      '.webm': 'video/webm',
+      '.mp4': 'video/mp4',
+      '.mov': 'video/quicktime',
+      '.mkv': 'video/x-matroska',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.svg': 'image/svg+xml',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.ppt': 'application/vnd.ms-powerpoint',
+      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      '.xls': 'application/vnd.ms-excel',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.txt': 'text/plain; charset=utf-8',
+      '.csv': 'text/csv; charset=utf-8',
+      '.zip': 'application/zip',
+    };
+    return map[ext] || 'application/octet-stream';
+  };
 
-    // 1. Check in-memory cache first
-    if (uploadedFilesCache.has(rawParam) || uploadedFilesCache.has(decoded)) {
-      const cached = uploadedFilesCache.get(rawParam) || uploadedFilesCache.get(decoded)!;
-      return sendBufferWithRange(req, res, cached.buffer, cached.contentType, decoded, isDownload);
-    }
+  const findUploadedFileOnDisk = (rawName: string): { path: string; mime: string } | null => {
+    const safeRaw = path.basename(rawName);
+    let safeDecoded = safeRaw;
+    try {
+      safeDecoded = path.basename(decodeURIComponent(rawName));
+    } catch (_) {}
 
-    // 2. Check disk directories
     const searchDirs = [
       UPLOADS_DIR,
       path.resolve(process.cwd(), 'public', 'uploads'),
@@ -411,46 +440,49 @@ async function startServer() {
     for (const dir of searchDirs) {
       if (!fs.existsSync(dir)) continue;
       const candidates = [
-        path.join(dir, rawParam),
-        path.join(dir, decoded),
-        // Fallback for energy worksheet if requested by screenshot name
-        (decoded.includes('Screenshot') || decoded.includes('٢٢٠٦٥٦') || decoded.includes('الطاقة'))
+        path.join(dir, safeRaw),
+        path.join(dir, safeDecoded),
+        (safeDecoded.includes('Screenshot') || safeDecoded.includes('٢٢٠٦٥٦') || safeDecoded.includes('الطاقة'))
           ? path.join(dir, 'Screenshot_________________Chrome_ccc1b384.jpg')
           : null,
       ].filter(Boolean) as string[];
 
       for (const cand of candidates) {
         if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-          const ext = path.extname(cand).toLowerCase();
-          const mime =
-            ext === '.pdf'
-              ? 'application/pdf'
-              : ext === '.webm'
-              ? 'video/webm'
-              : ext === '.mp4'
-              ? 'video/mp4'
-              : ext === '.mov'
-              ? 'video/quicktime'
-              : ext === '.png'
-              ? 'image/png'
-              : ext === '.jpg' || ext === '.jpeg'
-              ? 'image/jpeg'
-              : ext === '.webp'
-              ? 'image/webp'
-              : ext === '.svg'
-              ? 'image/svg+xml'
-              : 'application/octet-stream';
-
-          res.setHeader('Content-Type', mime);
-          res.setHeader('Cache-Control', 'public, max-age=31536000');
-          if (isDownload) {
-            res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(decoded)}"`);
-          } else {
-            res.setHeader('Content-Disposition', 'inline');
-          }
-          return res.sendFile(cand);
+          return { path: cand, mime: inferMimeFromExt(cand) };
         }
       }
+    }
+    return null;
+  };
+
+  // Dedicated file delivery endpoint for /uploads/:filename with explicit Content-Type & Range headers
+  app.get('/uploads/:filename', (req, res) => {
+    const rawParam = path.basename(req.params.filename || '');
+    let decoded = rawParam;
+    try {
+      decoded = path.basename(decodeURIComponent(rawParam));
+    } catch (_) {}
+    const isDownload = req.query.download === '1' || req.query.dl === '1';
+
+    // 1. Check in-memory cache first
+    if (uploadedFilesCache.has(rawParam) || uploadedFilesCache.has(decoded)) {
+      const cached = uploadedFilesCache.get(rawParam) || uploadedFilesCache.get(decoded)!;
+      return sendBufferWithRange(req, res, cached.buffer, cached.contentType, decoded, isDownload);
+    }
+
+    // 2. Check disk directories
+    const diskHit = findUploadedFileOnDisk(rawParam);
+    if (diskHit) {
+      res.setHeader('Content-Type', diskHit.mime);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=31536000');
+      if (isDownload) {
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(decoded)}"`);
+      } else {
+        res.setHeader('Content-Disposition', 'inline');
+      }
+      return res.sendFile(diskHit.path);
     }
 
     // 3. Fallback: Search in db.summaries for any matching attachment data and resurrect it immediately
@@ -484,6 +516,71 @@ async function startServer() {
 
     // 4. CRITICAL: Never fall back to index.html for uploads!
     res.status(404).send('File not found');
+  });
+
+  // Dedicated endpoint to stream/download any summary's attached file reliably by summary ID
+  app.get('/api/summaries/:id/file', (req, res) => {
+    const { id } = req.params;
+    const isDownload = req.query.download === '1' || req.query.dl === '1';
+    const summary = (db.summaries || []).find((s: any) => s && s.id === id);
+    if (!summary) {
+      return res.status(404).json({ error: 'Summary not found' });
+    }
+
+    const fallbackExt = summary.attachmentType === 'image' ? '.png' : summary.attachmentType === 'video' ? '.webm' : '.pdf';
+    const downloadName = summary.attachmentName || `${(summary.title || 'file').replace(/[/\\?%*:|"<>]/g, '_')}${fallbackExt}`;
+
+    // 1. Check inline base64 data
+    const rawData = summary.attachmentData || (summary.attachmentUrl?.startsWith('data:') ? summary.attachmentUrl : null);
+    if (rawData && rawData.startsWith('data:')) {
+      try {
+        const parts = rawData.split(',');
+        const mime =
+          parts[0].match(/:(.*?);/)?.[1] ||
+          (summary.attachmentName ? inferMimeFromExt(summary.attachmentName) : 'application/pdf');
+        const buffer = Buffer.from(parts[1], 'base64');
+        return sendBufferWithRange(req, res, buffer, mime, downloadName, isDownload);
+      } catch (err) {
+        console.warn('Error decoding summary base64 attachment:', err);
+      }
+    }
+
+    // 2. Check cache & disk via attachmentUrl or attachmentName
+    const candidateNames: string[] = [];
+    if (summary.attachmentUrl && summary.attachmentUrl.startsWith('/uploads/')) {
+      candidateNames.push(summary.attachmentUrl.replace(/^\/uploads\//, ''));
+    }
+    if (summary.attachmentName) {
+      candidateNames.push(summary.attachmentName);
+    }
+
+    for (const candName of candidateNames) {
+      const safeRaw = path.basename(candName);
+      let safeDecoded = safeRaw;
+      try {
+        safeDecoded = path.basename(decodeURIComponent(candName));
+      } catch (_) {}
+
+      if (uploadedFilesCache.has(safeRaw) || uploadedFilesCache.has(safeDecoded)) {
+        const cached = uploadedFilesCache.get(safeRaw) || uploadedFilesCache.get(safeDecoded)!;
+        return sendBufferWithRange(req, res, cached.buffer, cached.contentType, downloadName, isDownload);
+      }
+
+      const diskHit = findUploadedFileOnDisk(candName);
+      if (diskHit) {
+        res.setHeader('Content-Type', diskHit.mime);
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'public, max-age=31536000');
+        if (isDownload) {
+          res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
+        } else {
+          res.setHeader('Content-Disposition', 'inline');
+        }
+        return res.sendFile(diskHit.path);
+      }
+    }
+
+    return res.status(404).json({ error: 'Attachment file not found' });
   });
 
   // Terminal fallback for any /uploads path that didn't match
@@ -1154,9 +1251,9 @@ async function startServer() {
 
     const id = summaryData.id || 'sum-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
 
-    // Ensure this summary ID is NOT marked as deleted in database
-    if (Array.isArray(db.deletedSummaryIds)) {
-      db.deletedSummaryIds = db.deletedSummaryIds.filter((dId) => dId !== id);
+    // CRITICAL: Never allow a previously deleted summary ID to resurrect via stale POST!
+    if (Array.isArray(db.deletedSummaryIds) && db.deletedSummaryIds.includes(id)) {
+      return res.json({ success: false, deleted: true, version: db.version });
     }
 
     // 1. Check if an item with this ID already exists
@@ -1206,16 +1303,36 @@ async function startServer() {
 
   app.delete('/api/summaries/:id', (req, res) => {
     const { id } = req.params;
-    const initialLen = db.summaries.length;
-    db.summaries = db.summaries.filter((s) => s.id !== id);
     if (!db.deletedSummaryIds) {
       db.deletedSummaryIds = [];
     }
-    if (!db.deletedSummaryIds.includes(id)) {
-      db.deletedSummaryIds.push(id);
-    }
+    const deletedSet = new Set<string>(db.deletedSummaryIds);
+    deletedSet.add(id);
+
+    const target = db.summaries.find((s) => s && s.id === id);
+    const targetKey = target
+      ? `${(target.title || '').trim()}_${(target.subject || '').trim()}_${(target.grade || '').trim()}_${(target.category || '').trim()}`
+      : null;
+
+    db.summaries = db.summaries.filter((s) => {
+      if (!s) return false;
+      if (s.id === id) {
+        deletedSet.add(s.id);
+        return false;
+      }
+      if (targetKey) {
+        const sKey = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
+        if (sKey === targetKey) {
+          deletedSet.add(s.id);
+          return false;
+        }
+      }
+      return true;
+    });
+
+    db.deletedSummaryIds = Array.from(deletedSet);
     saveDatabase();
-    res.json({ success: true, version: db.version, deletedId: id });
+    res.json({ success: true, version: db.version, deletedId: id, deletedSummaryIds: db.deletedSummaryIds });
   });
 
   // 6. Manager-only Free Flexible-Duration AI Video Script & Voiceover Generator (Server-side Gemini)

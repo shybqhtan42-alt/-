@@ -1,12 +1,8 @@
 import { SummaryItem, SchoolConfig, StudentDownloadInfo } from '../types';
 
-function escapeHtml(str: string): string {
-  return (str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
+function sanitizeFilenamePart(str: string, fallback: string = 'ملف'): string {
+  const cleaned = (str || fallback).replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, '_').trim();
+  return cleaned || fallback;
 }
 
 function triggerDownload(blob: Blob, filename: string) {
@@ -14,62 +10,524 @@ function triggerDownload(blob: Blob, filename: string) {
   const link = document.createElement('a');
   link.href = url;
   link.download = filename;
+  link.style.display = 'none';
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+function dataUriToBlob(dataUri: string, overrideMime?: string): Blob | null {
+  try {
+    const commaIdx = dataUri.indexOf(',');
+    if (commaIdx === -1) return null;
+    const header = dataUri.slice(0, commaIdx);
+    const body = dataUri.slice(commaIdx + 1);
+    const mimeMatch = header.match(/:(.*?);/);
+    const mime = overrideMime || (mimeMatch ? mimeMatch[1] : 'application/octet-stream');
+
+    if (header.includes(';base64')) {
+      const byteString = atob(body);
+      const ab = new ArrayBuffer(byteString.length);
+      const ia = new Uint8Array(ab);
+      for (let i = 0; i < byteString.length; i++) {
+        ia[i] = byteString.charCodeAt(i);
+      }
+      return new Blob([ab], { type: mime });
+    }
+    return new Blob([decodeURIComponent(body)], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+async function fetchBinaryWithTimeout(url: string, timeoutMs: number = 20000): Promise<{ blob: Blob; contentType: string } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+    if (!res.ok) return null;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    // Never mistake SPA fallback index.html for an actual file attachment
+    if (contentType.includes('text/html')) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) return null;
+    return { blob, contentType };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getFileExtFromSummary(summary: SummaryItem): string {
+  const fromName = summary.attachmentName?.match(/\.([a-zA-Z0-9]{2,6})$/)?.[1];
+  if (fromName) return `.${fromName}`;
+  const fromUrl = summary.attachmentUrl?.split('?')[0]?.match(/\.([a-zA-Z0-9]{2,6})$/)?.[1];
+  if (fromUrl) return `.${fromUrl}`;
+  if (summary.attachmentType === 'pdf') return '.pdf';
+  if (summary.attachmentType === 'image') return '.png';
+  if (summary.attachmentType === 'video') return '.webm';
+  return '.pdf';
+}
+
+function isRealBinaryAttachment(summary: SummaryItem): { isPdf: boolean; isDoc: boolean; isVideo: boolean; isImage: boolean } {
+  const nameLower = (summary.attachmentName || '').toLowerCase();
+  const urlLower = (summary.attachmentUrl || '').split('?')[0].toLowerCase();
+  const dataLower = (summary.attachmentData || '').slice(0, 80).toLowerCase();
+
+  const isVideo =
+    summary.attachmentType === 'video' ||
+    /\.(webm|mp4|mov|mkv)$/.test(nameLower) ||
+    /\.(webm|mp4|mov|mkv)$/.test(urlLower) ||
+    dataLower.startsWith('data:video/');
+
+  const isImage =
+    !isVideo &&
+    (summary.attachmentType === 'image' ||
+      /\.(png|jpe?g|webp|gif|svg)$/.test(nameLower) ||
+      /\.(png|jpe?g|webp|gif|svg)$/.test(urlLower) ||
+      dataLower.startsWith('data:image/'));
+
+  const isPdf =
+    !isVideo &&
+    !isImage &&
+    (summary.attachmentType === 'pdf' ||
+      nameLower.endsWith('.pdf') ||
+      urlLower.endsWith('.pdf') ||
+      dataLower.startsWith('data:application/pdf'));
+
+  const isDoc =
+    !isVideo &&
+    !isImage &&
+    !isPdf &&
+    (summary.attachmentType === 'document' ||
+      /\.(docx?|pptx?|xlsx?|rtf|odt|odp|zip|rar)$/.test(nameLower) ||
+      /\.(docx?|pptx?|xlsx?|rtf|odt|odp|zip|rar)$/.test(urlLower));
+
+  return { isPdf, isDoc, isVideo, isImage };
 }
 
 /**
- * Converts any image URL (including relative /uploads/ or remote URLs) to base64
- * so it is guaranteed to embed self-contained into HTML documents or canvas without network dependencies.
+ * Resolves an uploaded binary attachment (PDF, Word, PowerPoint, Video, etc.) directly as a Blob.
  */
-async function resolveImageAsBase64(src?: string, titleHint?: string): Promise<string | null> {
+export async function resolveUploadedFileBlob(summary: SummaryItem): Promise<{ blob: Blob; filename: string } | null> {
+  const safeTitle = sanitizeFilenamePart(summary.title, 'ملف_تعليمي');
+  const ext = getFileExtFromSummary(summary);
+  const { isPdf } = isRealBinaryAttachment(summary);
+  const defaultFilename = summary.attachmentName
+    ? sanitizeFilenamePart(summary.attachmentName, `${safeTitle}${ext}`)
+    : `${safeTitle}${ext}`;
+
+  // 1. Inline data URI
+  if (summary.attachmentData && summary.attachmentData.startsWith('data:')) {
+    const blob = dataUriToBlob(summary.attachmentData, isPdf ? 'application/pdf' : undefined);
+    if (blob && blob.size > 0) {
+      return { blob, filename: defaultFilename };
+    }
+  }
+  if (summary.attachmentUrl && summary.attachmentUrl.startsWith('data:')) {
+    const blob = dataUriToBlob(summary.attachmentUrl, isPdf ? 'application/pdf' : undefined);
+    if (blob && blob.size > 0) {
+      return { blob, filename: defaultFilename };
+    }
+  }
+
+  // 2. Candidate server / remote URLs
+  const urlsToTry: string[] = [];
+  if (summary.attachmentUrl && (summary.attachmentUrl.startsWith('/uploads/') || summary.attachmentUrl.startsWith('http') || summary.attachmentUrl.startsWith('blob:'))) {
+    const dlUrl = summary.attachmentUrl.startsWith('/uploads/')
+      ? `${summary.attachmentUrl}${summary.attachmentUrl.includes('?') ? '&' : '?'}download=1`
+      : summary.attachmentUrl;
+    urlsToTry.push(dlUrl);
+  }
+  if (summary.id) {
+    urlsToTry.push(`/api/summaries/${encodeURIComponent(summary.id)}/file?download=1`);
+  }
+  if (summary.attachmentName) {
+    urlsToTry.push(`/uploads/${encodeURIComponent(summary.attachmentName)}?download=1`);
+  }
+
+  for (const url of urlsToTry) {
+    const result = await fetchBinaryWithTimeout(url);
+    if (result) {
+      const finalBlob = isPdf && result.blob.type !== 'application/pdf'
+        ? new Blob([result.blob], { type: 'application/pdf' })
+        : result.blob;
+      return { blob: finalBlob, filename: defaultFilename };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Converts any image URL (including relative /uploads/, /api/summaries/:id/file, or remote URLs) to base64
+ * so it is guaranteed to embed cleanly into canvas or PDF without network dependencies.
+ */
+async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?: string): Promise<string | null> {
   if (src && src.startsWith('data:image/')) return src;
-  if (src && src.startsWith('data:')) {
+  if (src && src.startsWith('data:') && !src.startsWith('data:application/pdf')) {
     return src.replace(/^data:[^;]+;base64,/, 'data:image/jpeg;base64,');
   }
 
   const urlsToTry: string[] = [];
-  if (src) {
+  if (src && !src.startsWith('data:')) {
     urlsToTry.push(src);
     if (typeof window !== 'undefined' && src.startsWith('/')) {
       urlsToTry.push(window.location.origin + src);
     }
   }
+  if (summaryId) {
+    urlsToTry.push(`/api/summaries/${encodeURIComponent(summaryId)}/file`);
+  }
 
-  // Fallbacks for known school assets if the main url failed or was not uploaded
   if (titleHint?.includes('الطاقة') || titleHint?.includes('العلوم') || src?.includes('Screenshot')) {
     urlsToTry.push('/assets/aistudio/Screenshot_________________Chrome_ccc1b384.jpg');
     urlsToTry.push('/uploads/Screenshot_٢٠٢٦١١٠٨_٢٢٠٦٥٦_Chrome.jpg');
-    if (typeof window !== 'undefined') {
-      urlsToTry.push(window.location.origin + '/assets/aistudio/Screenshot_________________Chrome_ccc1b384.jpg');
-    }
   }
 
   for (const url of urlsToTry) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) {
-        const blob = await res.blob();
-        if (blob.size > 0) {
-          const base64 = await new Promise<string | null>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-              resolve(typeof reader.result === 'string' ? reader.result : null);
-            };
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(blob);
-          });
-          if (base64) return base64;
-        }
-      }
-    } catch (_) {
-      // try next
+    const result = await fetchBinaryWithTimeout(url, 15000);
+    if (result && result.blob.type.startsWith('image/')) {
+      const base64 = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          resolve(typeof reader.result === 'string' ? reader.result : null);
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(result.blob);
+      });
+      if (base64) return base64;
     }
   }
 
   return null;
+}
+
+/**
+ * Packages JPEG canvas page images into a genuine, valid binary PDF 1.4 document.
+ * Opens instantly in Android native PDF readers without HTML wrappers or window.print() hangs.
+ */
+function buildPdfFromJpegPages(pages: Array<{ jpegBytes: Uint8Array; width: number; height: number }>): Blob {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  let currentOffset = 0;
+
+  const pushBytes = (bytes: Uint8Array) => {
+    chunks.push(bytes);
+    currentOffset += bytes.length;
+  };
+  const pushStr = (str: string) => {
+    pushBytes(encoder.encode(str));
+  };
+
+  pushStr('%PDF-1.4\n%\xFF\xFF\xFF\xFF\n');
+
+  const offsets: number[] = [0]; // 1-indexed objects; offsets[0] unused
+  const pageObjNums: number[] = [];
+
+  // Pre-allocate object numbers:
+  // 1: Catalog, 2: Pages
+  // For each page i: Page = 3 + i*3, XObject = 4 + i*3, Content = 5 + i*3
+  const nextBaseObj = 3;
+  pages.forEach((_, idx) => {
+    pageObjNums.push(nextBaseObj + idx * 3);
+  });
+
+  // Object 1: Catalog
+  offsets[1] = currentOffset;
+  pushStr('1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+
+  // Object 2: Pages
+  offsets[2] = currentOffset;
+  pushStr(`2 0 obj\n<< /Type /Pages /Kids [${pageObjNums.map((n) => `${n} 0 R`).join(' ')}] /Count ${pages.length} >>\nendobj\n`);
+
+  // Page dimensions in PDF points (A4 portrait: 595.28 x 841.89)
+  const pdfW = 595.28;
+  const pdfH = 841.89;
+
+  pages.forEach((page, idx) => {
+    const pageObj = nextBaseObj + idx * 3;
+    const imgObj = pageObj + 1;
+    const contentObj = pageObj + 2;
+
+    const contentStream = `q\n${pdfW.toFixed(2)} 0 0 ${pdfH.toFixed(2)} 0 0 cm\n/Im0 Do\nQ\n`;
+    const contentBytes = encoder.encode(contentStream);
+
+    // Page Object
+    offsets[pageObj] = currentOffset;
+    pushStr(
+      `${pageObj} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pdfW.toFixed(2)} ${pdfH.toFixed(2)}] /Resources << /XObject << /Im0 ${imgObj} 0 R >> >> /Contents ${contentObj} 0 R >>\nendobj\n`
+    );
+
+    // Image XObject
+    offsets[imgObj] = currentOffset;
+    pushStr(
+      `${imgObj} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${page.width} /Height ${page.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpegBytes.length} >>\nstream\n`
+    );
+    pushBytes(page.jpegBytes);
+    pushStr('\nendstream\nendobj\n');
+
+    // Content Stream Object
+    offsets[contentObj] = currentOffset;
+    pushStr(`${contentObj} 0 obj\n<< /Length ${contentBytes.length} >>\nstream\n`);
+    pushBytes(contentBytes);
+    pushStr('\nendstream\nendobj\n');
+  });
+
+  const totalObjs = nextBaseObj + pages.length * 3;
+  const xrefOffset = currentOffset;
+  pushStr(`xref\n0 ${totalObjs}\n`);
+  pushStr('0000000000 65535 f \n');
+  for (let i = 1; i < totalObjs; i++) {
+    pushStr(`${String(offsets[i]).padStart(10, '0')} 00000 n \n`);
+  }
+  pushStr(`trailer\n<< /Size ${totalObjs} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`);
+
+  const blobParts: BlobPart[] = chunks.map((u8) => {
+    const copy = new Uint8Array(u8.byteLength);
+    copy.set(u8);
+    return copy.buffer;
+  });
+  return new Blob(blobParts, { type: 'application/pdf' });
+}
+
+function wrapRtlLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const paragraphs = (text || '').split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let currentLine = '';
+    for (const word of words) {
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        currentLine = candidate;
+      } else {
+        if (currentLine) lines.push(currentLine);
+        if (ctx.measureText(word).width > maxWidth) {
+          // Break very long token cleanly
+          let part = '';
+          for (const ch of word) {
+            if (ctx.measureText(part + ch).width <= maxWidth) {
+              part += ch;
+            } else {
+              if (part) lines.push(part);
+              part = ch;
+            }
+          }
+          currentLine = part;
+        } else {
+          currentLine = word;
+        }
+      }
+    }
+    if (currentLine) lines.push(currentLine);
+  }
+  return lines;
+}
+
+/**
+ * Renders an RTL Arabic educational document directly to crisp A4 canvas pages and builds a real binary PDF.
+ */
+async function generateArabicCanvasPdfBlob(
+  summary: SummaryItem,
+  config?: Partial<SchoolConfig>,
+  studentInfo?: StudentDownloadInfo,
+  resolvedBase64Image?: string | null
+): Promise<Blob> {
+  const schoolName = studentInfo?.schoolName || config?.schoolName || 'مدرسة عبد الملك بن مروان';
+  const authorName = config?.authorName || 'صهيب القحطاني';
+  const teacherName = studentInfo?.teacherName || config?.defaultTeacherName || authorName || 'أ. صهيب القحطاني';
+  const platformTitle = config?.platformTitle || 'منصة البشير التعليمية';
+  const yearHijri = config?.yearHijri || '1448';
+  const yearGregorian = config?.yearGregorian || '2026';
+
+  const pageW = 1240;
+  const pageH = 1754; // A4 @ ~150 DPI
+  const marginX = 64;
+  const contentW = pageW - marginX * 2;
+
+  const createPageCanvas = () => {
+    const c = document.createElement('canvas');
+    c.width = pageW;
+    c.height = pageH;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, pageW, pageH);
+    ctx.direction = 'rtl';
+    ctx.textAlign = 'right';
+    return { canvas: c, ctx };
+  };
+
+  const pageCanvases: HTMLCanvasElement[] = [];
+  let { canvas, ctx } = createPageCanvas();
+  pageCanvases.push(canvas);
+
+  // Draw Official Emerald Header on Page 1
+  const headerH = studentInfo ? 345 : 210;
+  const grad = ctx.createLinearGradient(0, 0, pageW, 0);
+  grad.addColorStop(0, '#064e3b');
+  grad.addColorStop(0.5, '#065f46');
+  grad.addColorStop(1, '#047857');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, pageW, headerH);
+
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(0, headerH - 6, pageW, 6);
+
+  ctx.textAlign = 'right';
+  ctx.direction = 'rtl';
+  ctx.fillStyle = '#a7f3d0';
+  ctx.font = 'bold 22px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText(`${schoolName}  •  ${platformTitle}  •  ${yearHijri} هـ / ${yearGregorian} م`, pageW - marginX, 50);
+
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 34px "Cairo", Tahoma, Arial, sans-serif';
+  const titleLines = wrapRtlLines(ctx, summary.title || 'ملخص دراسي معتمد', contentW - 20).slice(0, 2);
+  titleLines.forEach((line, idx) => {
+    ctx.fillText(line, pageW - marginX, 102 + idx * 44);
+  });
+
+  ctx.fillStyle = '#d1fae5';
+  ctx.font = 'bold 21px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText(
+    `المادة: ${summary.subject}   |   الصف: ${summary.grade}   |   التصنيف: ${summary.category || 'الملخصات'}   |   المعلم: ${teacherName}`,
+    pageW - marginX,
+    180
+  );
+
+  // Student verification card inside header if provided
+  if (studentInfo) {
+    const boxX = marginX;
+    const boxY = 202;
+    const boxW = contentW;
+    const boxH = 122;
+
+    ctx.fillStyle = '#fffbeb';
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 14);
+    ctx.fill();
+    ctx.lineWidth = 2.5;
+    ctx.strokeStyle = '#f59e0b';
+    ctx.stroke();
+
+    const dateStr = new Date().toLocaleDateString('ar-SA', { timeZone: 'Asia/Riyadh' });
+    ctx.fillStyle = '#92400e';
+    ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText(`بيانات توثيق الطالب المعتمدة ✓   —   تاريخ التنزيل: ${dateStr} م`, boxX + boxW - 24, boxY + 34);
+
+    ctx.fillStyle = '#064e3b';
+    ctx.font = 'bold 23px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText(`الطالب: ${studentInfo.studentName}`, boxX + boxW - 24, boxY + 74);
+
+    ctx.fillStyle = '#1e293b';
+    ctx.font = 'bold 20px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText(`المدرسة: ${studentInfo.schoolName}   |   المعلم المشرف: ${studentInfo.teacherName}`, boxX + boxW - 24, boxY + 106);
+  }
+
+  let cursorY = headerH + 42;
+  const maxBodyY = pageH - 90;
+
+  // Embedded worksheet image if available
+  if (resolvedBase64Image) {
+    const img = new Image();
+    const imgLoaded = await new Promise<boolean>((resolve) => {
+      img.onload = () => resolve(img.naturalWidth > 0);
+      img.onerror = () => resolve(false);
+      img.src = resolvedBase64Image;
+    });
+    if (imgLoaded) {
+      const availH = maxBodyY - cursorY - 40;
+      const aspect = img.naturalWidth / img.naturalHeight;
+      let drawW = contentW;
+      let drawH = drawW / aspect;
+      if (drawH > availH) {
+        drawH = availH;
+        drawW = drawH * aspect;
+      }
+      const drawX = (pageW - drawW) / 2;
+      ctx.drawImage(img, drawX, cursorY, drawW, drawH);
+      cursorY += drawH + 36;
+    }
+  }
+
+  // Body Text
+  const bodyText = (summary.summaryText || '').trim();
+  if (bodyText) {
+    if (cursorY > maxBodyY - 120) {
+      ({ canvas, ctx } = createPageCanvas());
+      pageCanvases.push(canvas);
+      cursorY = 72;
+    }
+
+    ctx.fillStyle = '#065f46';
+    ctx.font = 'bold 24px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText('محتوى الملخص والشرح الدراسي:', pageW - marginX, cursorY);
+    cursorY += 40;
+
+    ctx.font = '24px "Cairo", Tahoma, Arial, sans-serif';
+    const textPadding = 28;
+    const textLines = wrapRtlLines(ctx, bodyText, contentW - textPadding * 2);
+    const lineH = 42;
+
+    for (const line of textLines) {
+      if (cursorY + lineH > maxBodyY) {
+        ({ canvas, ctx } = createPageCanvas());
+        pageCanvases.push(canvas);
+        cursorY = 82;
+        ctx.direction = 'rtl';
+        ctx.textAlign = 'right';
+        ctx.font = '24px "Cairo", Tahoma, Arial, sans-serif';
+      }
+      if (line) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillText(line, pageW - marginX - 14, cursorY);
+      }
+      cursorY += line ? lineH : 22;
+    }
+  }
+
+  // Stamp page footers and convert each canvas to JPEG bytes
+  const jpegPages: Array<{ jpegBytes: Uint8Array; width: number; height: number }> = [];
+  for (let i = 0; i < pageCanvases.length; i++) {
+    const pCanvas = pageCanvases[i];
+    const pCtx = pCanvas.getContext('2d')!;
+    pCtx.save();
+    pCtx.strokeStyle = '#e2e8f0';
+    pCtx.lineWidth = 1.5;
+    pCtx.beginPath();
+    pCtx.moveTo(marginX, pageH - 64);
+    pCtx.lineTo(pageW - marginX, pageH - 64);
+    pCtx.stroke();
+
+    pCtx.direction = 'rtl';
+    pCtx.fillStyle = '#64748b';
+    pCtx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
+    pCtx.textAlign = 'right';
+    pCtx.fillText(`وثيقة تعليمية معتمدة • ${platformTitle} • ${schoolName}`, pageW - marginX, pageH - 32);
+    pCtx.textAlign = 'left';
+    pCtx.fillText(`صفحة ${i + 1} من ${pageCanvases.length}`, marginX, pageH - 32);
+    pCtx.restore();
+
+    const jpegBlob = await new Promise<Blob>((resolve, reject) => {
+      pCanvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Canvas JPEG conversion failed'))),
+        'image/jpeg',
+        0.9
+      );
+    });
+    const buf = await jpegBlob.arrayBuffer();
+    jpegPages.push({ jpegBytes: new Uint8Array(buf), width: pageW, height: pageH });
+  }
+
+  return buildPdfFromJpegPages(jpegPages);
 }
 
 /**
@@ -83,34 +541,31 @@ export async function downloadStampedImage(
 ): Promise<void> {
   const schoolName = studentInfo?.schoolName || config?.schoolName || 'مدرسة عبد الملك بن مروان';
   const platformTitle = config?.platformTitle || 'منصة البشير التعليمية';
-  const teacherName = studentInfo?.teacherName || config?.defaultTeacherName || config?.authorName || 'أ. صهيب القحطاني';
   const rawImage = summary.attachmentData || summary.attachmentUrl;
 
-  const base64Src = await resolveImageAsBase64(rawImage, summary.title);
+  const base64Src = await resolveImageAsBase64(rawImage, summary.title, summary.id);
   if (!base64Src) {
-    // Fallback to document generator
     return downloadSummaryDocument(summary, config, studentInfo);
   }
 
   const img = new Image();
-  // only set crossOrigin if not data URL
   if (!base64Src.startsWith('data:')) {
     img.crossOrigin = 'anonymous';
   }
 
-  await new Promise<void>((resolve) => {
-    img.onload = () => resolve();
-    img.onerror = () => {
-      // If error on loading image, resolve gracefully without crashing
-      resolve();
-    };
+  const imgLoaded = await new Promise<boolean>((resolve) => {
+    img.onload = () => resolve(img.naturalWidth > 0);
+    img.onerror = () => resolve(false);
     img.src = base64Src;
   });
+
+  if (!imgLoaded) {
+    return downloadSummaryDocument(summary, config, studentInfo);
+  }
 
   const imgWidth = img.naturalWidth || img.width || 1200;
   const imgHeight = img.naturalHeight || img.height || 800;
 
-  // Set canvas dimensions to fit original image + official stamp header (NO bottom footer bar)
   const canvasWidth = Math.max(imgWidth, 1200);
   const scale = canvasWidth / imgWidth;
   const scaledImgHeight = imgHeight * scale;
@@ -126,11 +581,9 @@ export async function downloadStampedImage(
     return downloadSummaryDocument(summary, config, studentInfo);
   }
 
-  // 1. Clean Background
   ctx.fillStyle = '#ffffff';
   ctx.fillRect(0, 0, canvasWidth, totalHeight);
 
-  // 2. Official Header Banner with Royal Emerald Gradient
   const grad = ctx.createLinearGradient(0, 0, canvasWidth, 0);
   grad.addColorStop(0, '#064e3b');
   grad.addColorStop(0.5, '#065f46');
@@ -138,14 +591,12 @@ export async function downloadStampedImage(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, canvasWidth, headerHeight);
 
-  // Gold accent line separating header from worksheet
   ctx.fillStyle = '#f59e0b';
   ctx.fillRect(0, headerHeight - 5, canvasWidth, 5);
 
   ctx.textAlign = 'right';
   ctx.direction = 'rtl';
 
-  // School name and title
   ctx.fillStyle = '#ffffff';
   ctx.font = 'bold 28px "Cairo", Tahoma, sans-serif';
   ctx.fillText(`${schoolName} • ${platformTitle}`, canvasWidth - 36, 46);
@@ -154,20 +605,17 @@ export async function downloadStampedImage(
   ctx.font = 'bold 19px "Cairo", Tahoma, sans-serif';
   ctx.fillText(`ورقة عمل وملخص دراسي معتمد : ${summary.title} • ${summary.grade} - ${summary.subject}`, canvasWidth - 36, 82);
 
-  // Student credentials & Brochure Emblem stamp box
   if (studentInfo) {
     const boxY = 100;
     const boxWidth = canvasWidth - 72;
     const boxHeight = 162;
     const boxX = 36;
 
-    // Soft ivory background with subtle inner tint
     ctx.fillStyle = '#fffdf7';
     ctx.beginPath();
     ctx.roundRect(boxX, boxY, boxWidth, boxHeight, 16);
     ctx.fill();
 
-    // Dual luxury border (emerald & gold)
     ctx.lineWidth = 2.5;
     ctx.strokeStyle = '#059669';
     ctx.stroke();
@@ -176,7 +624,6 @@ export async function downloadStampedImage(
     ctx.strokeStyle = '#f59e0b';
     ctx.strokeRect(boxX + 3.5, boxY + 3.5, boxWidth - 7, boxHeight - 7);
 
-    // 1. Top Right: Title Badge Pill (Offset safely inside right border)
     const titleBadgeText = 'بيانات توثيق الطالب والملف المعتمد ✓';
     ctx.font = 'bold 13.5px "Cairo", Tahoma, sans-serif';
     const titleBadgeTextWidth = ctx.measureText(titleBadgeText).width;
@@ -197,7 +644,6 @@ export async function downloadStampedImage(
     ctx.font = 'bold 13px "Cairo", Tahoma, sans-serif';
     ctx.fillText(titleBadgeText, titleBadgeX + titleBadgeWidth / 2, titleBadgeY + 18.5);
 
-    // 2. Top Left: Date Badge Pill (Offset safely inside left border, completely separate from emblem)
     const riyadhDateStr = new Date().toLocaleDateString('ar-SA', {
       timeZone: 'Asia/Riyadh',
       day: 'numeric',
@@ -223,18 +669,14 @@ export async function downloadStampedImage(
     ctx.fillStyle = '#92400e';
     ctx.fillText(dateLabel, datePillX + datePillWidth / 2, datePillY + 18.5);
 
-    // Vertical row positions (generous vertical spacing, 46px apart)
     const row1Y = boxY + 80;
     const row2Y = boxY + 128;
 
-    // Reset text alignment for student data columns
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
 
-    // 3. Column 1 (Right): Student Name & School (with clean, dynamic spacing!)
     const col1X = boxX + boxWidth - 32;
 
-    // Row 1: Student Name
     const studentLabel = 'اسم الطالب : ';
     ctx.fillStyle = '#047857';
     ctx.font = 'bold 16px "Cairo", Tahoma, sans-serif';
@@ -245,7 +687,6 @@ export async function downloadStampedImage(
     ctx.font = '900 21px "Cairo", Tahoma, sans-serif';
     ctx.fillText(studentInfo.studentName, col1X - studentLabelWidth - 14, row1Y);
 
-    // Row 2: School Name
     const schoolLabel = 'المدرسة : ';
     ctx.fillStyle = '#64748b';
     ctx.font = 'bold 15px "Cairo", Tahoma, sans-serif';
@@ -256,10 +697,8 @@ export async function downloadStampedImage(
     ctx.font = 'bold 17px "Cairo", Tahoma, sans-serif';
     ctx.fillText(studentInfo.schoolName, col1X - schoolLabelWidth - 14, row2Y);
 
-    // 4. Column 2 (Center): Teacher Name & Grade/Subject (with clean, dynamic spacing!)
     const col2X = boxX + boxWidth * 0.54;
 
-    // Row 1: Teacher Name
     const teacherLabel = 'المعلم المشرف : ';
     ctx.fillStyle = '#64748b';
     ctx.font = 'bold 15px "Cairo", Tahoma, sans-serif';
@@ -270,7 +709,6 @@ export async function downloadStampedImage(
     ctx.font = 'bold 18px "Cairo", Tahoma, sans-serif';
     ctx.fillText(studentInfo.teacherName, col2X - teacherLabelWidth - 14, row1Y);
 
-    // Row 2: Grade and Subject
     const gradeLabel = 'الصف والمقرر : ';
     ctx.fillStyle = '#64748b';
     ctx.font = 'bold 15px "Cairo", Tahoma, sans-serif';
@@ -281,12 +719,10 @@ export async function downloadStampedImage(
     ctx.font = 'bold 18px "Cairo", Tahoma, sans-serif';
     ctx.fillText(`${summary.grade} • ${summary.subject}`, col2X - gradeLabelWidth - 14, row2Y);
 
-    // 5. Column 3 (Left): OFFICIAL BROCHURE EMBLEM (شعار مطويات معتمدة - positioned cleanly below date pill)
     const emblemX = datePillX + datePillWidth / 2;
     const emblemY = boxY + 102;
 
     ctx.save();
-    // Emblem circular glow badge
     const radGrad = ctx.createRadialGradient(emblemX, emblemY, 8, emblemX, emblemY, 46);
     radGrad.addColorStop(0, '#fef3c7');
     radGrad.addColorStop(0.75, '#fde68a');
@@ -300,22 +736,18 @@ export async function downloadStampedImage(
     ctx.strokeStyle = '#b45309';
     ctx.stroke();
 
-    // Inner ring
     ctx.lineWidth = 1;
     ctx.strokeStyle = '#065f46';
     ctx.beginPath();
     ctx.arc(emblemX, emblemY, 34, 0, Math.PI * 2);
     ctx.stroke();
 
-    // Folded brochure icon geometry (3 panels: Left, Center, Right folded like a brochure / مطوية)
-    // Center panel
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(emblemX - 10, emblemY - 22, 20, 26);
     ctx.strokeStyle = '#065f46';
     ctx.lineWidth = 1.4;
     ctx.strokeRect(emblemX - 10, emblemY - 22, 20, 26);
 
-    // Left folded panel
     ctx.beginPath();
     ctx.moveTo(emblemX - 10, emblemY - 22);
     ctx.lineTo(emblemX - 22, emblemY - 18);
@@ -326,7 +758,6 @@ export async function downloadStampedImage(
     ctx.fill();
     ctx.stroke();
 
-    // Right folded panel
     ctx.beginPath();
     ctx.moveTo(emblemX + 10, emblemY - 22);
     ctx.lineTo(emblemX + 22, emblemY - 18);
@@ -337,7 +768,6 @@ export async function downloadStampedImage(
     ctx.fill();
     ctx.stroke();
 
-    // Brochure fold lines
     ctx.strokeStyle = '#10b981';
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -349,7 +779,6 @@ export async function downloadStampedImage(
     ctx.lineTo(emblemX + 6, emblemY - 7);
     ctx.stroke();
 
-    // Ribbon banner at bottom of emblem
     ctx.fillStyle = '#065f46';
     ctx.beginPath();
     ctx.roundRect(emblemX - 48, emblemY + 12, 96, 20, 6);
@@ -365,424 +794,65 @@ export async function downloadStampedImage(
     ctx.restore();
   }
 
-  // 3. Draw original worksheet image (NO bottom footer bar, clean pristine finish!)
   ctx.drawImage(img, 0, headerHeight, canvasWidth, scaledImgHeight);
 
-  // Trigger real image download
-  canvas.toBlob((blob) => {
-    if (blob) {
-      const safeTitle = (summary.title || 'ورقة_عمل').replace(/[/\\?%*:|"<>]/g, '_').trim();
-      const safeStudent = studentInfo?.studentName
-        ? ` - الطالب ${studentInfo.studentName.replace(/[/\\?%*:|"<>]/g, '_')}`
-        : '';
-      triggerDownload(blob, `${safeTitle}${safeStudent}.png`);
-    } else {
-      downloadSummaryDocument(summary, config, studentInfo);
-    }
-  }, 'image/png');
+  await new Promise<void>((resolve) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        const safeTitle = sanitizeFilenamePart(summary.title, 'ورقة_عمل');
+        const safeStudent = studentInfo?.studentName
+          ? ` - الطالب ${sanitizeFilenamePart(studentInfo.studentName)}`
+          : '';
+        triggerDownload(blob, `${safeTitle}${safeStudent}.png`);
+      } else {
+        void downloadSummaryDocument(summary, config, studentInfo);
+      }
+      resolve();
+    }, 'image/png');
+  });
 }
 
 /**
- * Downloads the summary as a complete, self-contained educational document or native attachment.
- * Guarantees that any attached image is embedded as inline base64 so it NEVER breaks when opened offline.
+ * Downloads the real attached file (PDF, Word, PowerPoint, etc.) directly with its native format,
+ * OR generates a genuine offline-ready PDF file for text/image summaries (never a broken .html wrapper!).
  */
 export async function downloadSummaryDocument(
   summary: SummaryItem,
   config?: Partial<SchoolConfig>,
   studentInfo?: StudentDownloadInfo
 ): Promise<void> {
-  const schoolName = studentInfo?.schoolName || config?.schoolName || 'مدرسة عبد الملك بن مروان';
-  const authorName = config?.authorName || 'صهيب القحطاني';
-  const teacherName = studentInfo?.teacherName || config?.defaultTeacherName || authorName || 'أ. صهيب القحطاني';
-  const platformTitle = config?.platformTitle || 'منصة البشير التعليمية';
-  const yearHijri = config?.yearHijri || '1448';
-  const yearGregorian = config?.yearGregorian || '2026';
-  const placement = config?.downloadStampPlacement || 'header';
+  const safeTitle = sanitizeFilenamePart(summary.title, 'ملخص_تعليمي');
+  const safeStudent = studentInfo?.studentName
+    ? ` - الطالب ${sanitizeFilenamePart(studentInfo.studentName)}`
+    : '';
+  const { isPdf, isDoc, isVideo, isImage } = isRealBinaryAttachment(summary);
 
-  const safeTitle = (summary.title || 'ملخص_تعليمي').replace(/[/\\?%*:|"<>]/g, '_').trim();
-  const isImage =
-    summary.attachmentType === 'image' ||
-    Boolean(summary.attachmentName?.match(/\.(png|jpe?g|webp|gif|svg)$/i)) ||
-    Boolean(summary.attachmentUrl?.startsWith('data:image/')) ||
-    Boolean(summary.attachmentData?.startsWith('data:image/'));
-
-  const rawImageSrc = summary.attachmentData || summary.attachmentUrl;
-  const resolvedBase64Image = isImage ? await resolveImageAsBase64(rawImageSrc, summary.title) : null;
-
-  // If this summary is exclusively a standalone image and student downloaded it directly:
-  // Use downloadStampedImage for pristine image file output!
-  if (isImage && resolvedBase64Image && (!summary.summaryText || summary.summaryText.length < 50)) {
-    return downloadStampedImage(summary, config, studentInfo);
-  }
-
-  // If it's a PDF file with no student personalization or direct PDF download requested:
-  if (summary.attachmentType === 'pdf' || summary.attachmentName?.toLowerCase().endsWith('.pdf')) {
-    if (summary.attachmentData && summary.attachmentData.startsWith('data:application/pdf')) {
-      const parts = summary.attachmentData.split(',');
-      const byteString = atob(parts[1]);
-      const ab = new ArrayBuffer(byteString.length);
-      const ia = new Uint8Array(ab);
-      for (let i = 0; i < byteString.length; i++) ia[i] = byteString.charCodeAt(i);
-      const blob = new Blob([ab], { type: 'application/pdf' });
-      const safePdfName = studentInfo?.studentName
-        ? `${safeTitle} - الطالب ${studentInfo.studentName.replace(/[/\\?%*:|"<>]/g, '_')}.pdf`
-        : `${safeTitle}.pdf`;
-      triggerDownload(blob, safePdfName);
+  // 1. If a real binary file (PDF, Word, PowerPoint, Video, etc.) is attached, download the ACTUAL uploaded file directly!
+  if (isPdf || isDoc || isVideo) {
+    const resolved = await resolveUploadedFileBlob(summary);
+    if (resolved) {
+      const ext = getFileExtFromSummary(summary);
+      const outName = studentInfo?.studentName
+        ? `${safeTitle}${safeStudent}${ext}`
+        : `${safeTitle}${ext}`;
+      triggerDownload(resolved.blob, outName);
       return;
     }
   }
 
-  // Generate a self-contained, offline-compatible HTML document with guaranteed embedded base64!
-  const filename = studentInfo?.studentName
-    ? `${safeTitle} - الطالب ${studentInfo.studentName.replace(/[/\\?%*:|"<>]/g, '_')}.html`
-    : `${safeTitle} - ${summary.subject} - ${summary.grade || 'المقرر'}.html`;
+  // 2. If it's a standalone image with short caption text, stamp and download crisp PNG
+  const rawImageSrc = summary.attachmentData || summary.attachmentUrl;
+  const resolvedBase64Image = isImage ? await resolveImageAsBase64(rawImageSrc, summary.title, summary.id) : null;
+  if (isImage && resolvedBase64Image && (!summary.summaryText || summary.summaryText.length < 50)) {
+    return downloadStampedImage(summary, config, studentInfo);
+  }
 
-  const showHeaderStamp = Boolean(studentInfo) && (placement === 'header' || placement === 'both');
-  const showFooterStamp = Boolean(studentInfo) && (placement === 'footer' || placement === 'both');
-  const showWatermark = Boolean(studentInfo) && (placement === 'watermark' || placement === 'both');
-
-  const htmlContent = `<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(summary.title)} - ${escapeHtml(schoolName)}</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Cairo", Tahoma, "Traditional Arabic", sans-serif;
-      padding: 20px 14px;
-      background-color: #f1f5f9;
-      color: #0f172a;
-      direction: rtl;
-      text-align: right;
-      line-height: 1.8;
-    }
-    .sheet {
-      max-width: 860px;
-      margin: 0 auto;
-      background: #ffffff;
-      border-radius: 20px;
-      box-shadow: 0 10px 30px rgba(0,0,0,0.1);
-      border: 1px solid #cbd5e1;
-      overflow: hidden;
-      position: relative;
-    }
-    .sheet-header {
-      background: linear-gradient(135deg, #064e3b 0%, #065f46 50%, #047857 100%);
-      color: #ffffff;
-      padding: 26px 24px;
-      border-bottom: 4px solid #10b981;
-    }
-    .school-info {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      border-bottom: 1px solid rgba(255,255,255,0.22);
-      padding-bottom: 12px;
-      margin-bottom: 14px;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
-    .badge {
-      background: #10b981;
-      color: #ffffff;
-      font-weight: 800;
-      font-size: 11px;
-      padding: 4px 12px;
-      border-radius: 999px;
-    }
-    .school-name {
-      font-weight: 900;
-      font-size: 14px;
-      letter-spacing: 0.2px;
-    }
-    .sheet-title {
-      font-size: 22px;
-      font-weight: 900;
-      margin: 4px 0 12px 0;
-      line-height: 1.4;
-      color: #ffffff;
-    }
-    .meta-tags {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      font-size: 12px;
-    }
-    .meta-tag {
-      background: rgba(255,255,255,0.18);
-      padding: 4px 10px;
-      border-radius: 8px;
-      font-weight: 700;
-    }
-    /* Official Student & Teacher Identification Stamp (Header) */
-    .student-stamp-banner {
-      background: linear-gradient(135deg, #fef3c7 0%, #fffbeb 100%);
-      border: 2px solid #f59e0b;
-      border-radius: 14px;
-      padding: 14px 18px;
-      margin-top: 16px;
-      color: #78350f;
-      box-shadow: 0 4px 12px rgba(245, 158, 11, 0.15);
-    }
-    .stamp-header-top {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 10px;
-      border-bottom: 1px dashed #f59e0b;
-      padding-bottom: 6px;
-    }
-    .stamp-title-badge {
-      font-size: 12px;
-      font-weight: 900;
-      background: #f59e0b;
-      color: #ffffff;
-      padding: 3px 10px;
-      border-radius: 6px;
-    }
-    .stamp-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 10px;
-      font-size: 13px;
-    }
-    .stamp-cell {
-      display: flex;
-      flex-direction: column;
-    }
-    .stamp-label {
-      font-size: 11px;
-      font-weight: 700;
-      color: #92400e;
-    }
-    .stamp-value {
-      font-size: 14px;
-      font-weight: 900;
-      color: #451a03;
-    }
-    .sheet-body {
-      padding: 28px 24px;
-      position: relative;
-    }
-    /* Prominent Worksheet File Image Box */
-    .worksheet-highlight-box {
-      margin-bottom: 24px;
-      background: #f8fafc;
-      border: 2px solid #065f46;
-      border-radius: 16px;
-      padding: 16px;
-      box-shadow: 0 4px 12px rgba(6, 95, 70, 0.08);
-      text-align: center;
-    }
-    .worksheet-badge-tag {
-      font-size: 13px;
-      font-weight: 900;
-      color: #065f46;
-      margin-bottom: 12px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-    }
-    .worksheet-img {
-      max-width: 100%;
-      height: auto;
-      border-radius: 12px;
-      box-shadow: 0 4px 16px rgba(0,0,0,0.12);
-      border: 1px solid #cbd5e1;
-      display: block;
-      margin: 0 auto;
-    }
-    .section-label {
-      font-size: 13px;
-      font-weight: 800;
-      color: #065f46;
-      margin-bottom: 12px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-    .summary-text-box {
-      background-color: #f8fafc;
-      border: 2px solid #e2e8f0;
-      border-radius: 14px;
-      padding: 20px;
-      font-size: 15px;
-      color: #1e293b;
-      font-weight: 600;
-      line-height: 2;
-      white-space: pre-line;
-      position: relative;
-      z-index: 1;
-    }
-    /* Official Student & Teacher Endorsement Stamp (Footer) */
-    .student-stamp-footer {
-      background: #ecfdf5;
-      border: 2px solid #10b981;
-      border-radius: 12px;
-      padding: 12px 18px;
-      margin-top: 24px;
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      color: #065f46;
-      font-size: 13px;
-      font-weight: 700;
-    }
-    .stamp-seal-circle {
-      width: 44px;
-      height: 44px;
-      border-radius: 50%;
-      background: #047857;
-      color: #ffffff;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 20px;
-      shrink-0;
-      box-shadow: 0 2px 6px rgba(4,120,87,0.3);
-    }
-    /* Watermark */
-    .watermark-overlay {
-      position: absolute;
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%) rotate(-25deg);
-      font-size: 26px;
-      font-weight: 900;
-      color: rgba(6, 78, 59, 0.05);
-      pointer-events: none;
-      white-space: nowrap;
-      user-select: none;
-      z-index: 0;
-      text-align: center;
-      width: 100%;
-    }
-    .footer-bar {
-      background: #f8fafc;
-      border-top: 1px solid #e2e8f0;
-      padding: 16px 24px;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 12px;
-      font-size: 12px;
-      color: #64748b;
-    }
-    .print-button {
-      background: #047857;
-      color: #ffffff;
-      border: none;
-      padding: 9px 18px;
-      border-radius: 10px;
-      font-weight: 800;
-      font-size: 13px;
-      cursor: pointer;
-      box-shadow: 0 2px 6px rgba(4,120,87,0.3);
-      transition: background 0.2s;
-    }
-    .print-button:hover {
-      background: #065f46;
-    }
-    @media print {
-      body { padding: 0; background: #fff; }
-      .sheet { box-shadow: none; border: none; max-width: 100%; }
-      .no-print { display: none !important; }
-    }
-  </style>
-</head>
-<body>
-  <div class="sheet">
-    <div class="sheet-header">
-      <div class="school-info">
-        <div class="school-name">${escapeHtml(schoolName)} · ${escapeHtml(platformTitle)}</div>
-        <div class="badge">ملخص دراسي رسمي معتمد</div>
-      </div>
-      <h1 class="sheet-title">${escapeHtml(summary.title)}</h1>
-      <div class="meta-tags">
-        <span class="meta-tag">المادة: ${escapeHtml(summary.subject)}</span>
-        <span class="meta-tag">الصف: ${escapeHtml(summary.grade)}</span>
-        <span class="meta-tag">التصنيف: ${escapeHtml(summary.category || 'الملخصات')}</span>
-        <span class="meta-tag">المعلم: ${escapeHtml(teacherName)}</span>
-        <span class="meta-tag">العام الدراسي: ${escapeHtml(yearHijri)} هـ / ${escapeHtml(yearGregorian)} م</span>
-      </div>
-
-      ${showHeaderStamp && studentInfo ? `
-      <!-- Official Header Stamp Box as specified by manager with Brochure Emblem -->
-      <div class="student-stamp-banner" style="display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap;">
-        <div style="flex: 1; min-width: 260px;">
-          <div class="stamp-header-top">
-            <span class="stamp-title-badge">بيانات توثيق الطالب والملف المعتمد ✓</span>
-            <span style="font-size: 11px; font-weight: 800; color: #92400e;">تاريخ التوثيق : ${new Date().toLocaleDateString('ar-SA', { timeZone: 'Asia/Riyadh' })} م</span>
-          </div>
-          <div class="stamp-grid">
-            <div class="stamp-cell">
-              <span class="stamp-label">اسم الطالب :</span>
-              <span class="stamp-value" style="color: #064e3b; font-size: 16px;">${escapeHtml(studentInfo.studentName)}</span>
-            </div>
-            <div class="stamp-cell">
-              <span class="stamp-label">المدرسة :</span>
-              <span class="stamp-value">${escapeHtml(studentInfo.schoolName)}</span>
-            </div>
-            <div class="stamp-cell">
-              <span class="stamp-label">المعلم المشرف :</span>
-              <span class="stamp-value">${escapeHtml(studentInfo.teacherName)}</span>
-            </div>
-            <div class="stamp-cell">
-              <span class="stamp-label">الصف والمقرر :</span>
-              <span class="stamp-value">${escapeHtml(summary.grade)} - ${escapeHtml(summary.subject)}</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Official Brochure Emblem Badge (شعار مطويات معتمدة) -->
-        <div style="background: linear-gradient(135deg, #fef3c7 0%, #fde68a 100%); border: 2px solid #b45309; border-radius: 12px; padding: 10px 16px; text-align: center; box-shadow: 0 4px 10px rgba(180,83,9,0.15); display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 110px;">
-          <div style="font-size: 24px; line-height: 1;">📜</div>
-          <div style="font-size: 11px; font-weight: 900; color: #78350f; margin-top: 4px;">مطوية معتمدة</div>
-          <div style="font-size: 9px; font-weight: 800; background: #065f46; color: #ffffff; padding: 1px 8px; border-radius: 999px; margin-top: 4px;">★ رسمي ★</div>
-        </div>
-      </div>
-      ` : ''}
-    </div>
-
-    <div class="sheet-body">
-      ${showWatermark && studentInfo ? `
-      <div class="watermark-overlay">
-        ${escapeHtml(studentInfo.studentName)} · ${escapeHtml(studentInfo.schoolName)} · إشراف: ${escapeHtml(studentInfo.teacherName)}
-      </div>
-      ` : ''}
-
-      ${resolvedBase64Image ? `
-      <!-- PROMINENT WORKSHEET FILE ATTACHMENT (100% Guaranteed Base64) -->
-      <div class="worksheet-highlight-box">
-        <div class="worksheet-badge-tag">
-          <span>📄</span>
-          <span>ورقة العمل والملف المرفق المعتمد:</span>
-        </div>
-        <img src="${resolvedBase64Image}" alt="${escapeHtml(summary.title)}" class="worksheet-img" />
-      </div>
-      ` : ''}
-
-      ${summary.summaryText && summary.summaryText.trim() ? `
-      <div class="section-label">محتوى الملخص والشرح الدراسي:</div>
-      <div class="summary-text-box">${escapeHtml(summary.summaryText)}</div>
-      ` : ''}
-
-    </div>
-
-    <div class="footer-bar">
-      <div>وثيقة دراسية ومطوية معتمدة · ${escapeHtml(platformTitle)} · ${escapeHtml(schoolName)}</div>
-      <button class="print-button no-print" onclick="window.print()">طباعة / حفظ كـ PDF</button>
-    </div>
-  </div>
-</body>
-</html>`;
-
-  const blob = new Blob([htmlContent], { type: 'text/html;charset=utf-8' });
-  triggerDownload(blob, filename);
+  // 3. Otherwise generate a genuine, instant-opening binary PDF document (no .html file, no window.print() hang!)
+  const pdfBlob = await generateArabicCanvasPdfBlob(summary, config, studentInfo, resolvedBase64Image);
+  const pdfFilename = studentInfo?.studentName
+    ? `${safeTitle}${safeStudent}.pdf`
+    : `${safeTitle} - ${sanitizeFilenamePart(summary.subject)}.pdf`;
+  triggerDownload(pdfBlob, pdfFilename);
 }
 
 /**
@@ -830,8 +900,9 @@ ${platformTitle} • ${schoolName}
 `;
 
   const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+  const safeTitle = sanitizeFilenamePart(summary.title, 'ملخص');
   const filename = studentInfo?.studentName
-    ? `${summary.title} - الطالب ${studentInfo.studentName.replace(/[/\\?%*:|"<>]/g, '_')}.txt`
-    : `${summary.title} - ${summary.subject}.txt`;
+    ? `${safeTitle} - الطالب ${sanitizeFilenamePart(studentInfo.studentName)}.txt`
+    : `${safeTitle} - ${sanitizeFilenamePart(summary.subject)}.txt`;
   triggerDownload(blob, filename);
 }

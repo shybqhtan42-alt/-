@@ -133,6 +133,10 @@ export const INITIAL_SUMMARIES: SummaryItem[] = [
   },
 ];
 
+const pendingDeleteSummaryIds = new Set<string>();
+const pendingDeleteStudentIds = new Set<string>();
+let lastLocalMutationAt = 0;
+
 export const storageService = {
   // Sync version tracking
   getLocalVersion(): number {
@@ -400,7 +404,30 @@ export const storageService = {
     suspensions?: StudentSuspension[];
     version: number;
   } | null> {
+    const syncStartedAt = Date.now();
     try {
+      // Flush any pending deletions that haven't settled on the server yet
+      if (pendingDeleteSummaryIds.size > 0) {
+        for (const pendingId of Array.from(pendingDeleteSummaryIds)) {
+          try {
+            const delRes = await fetch(`/api/summaries/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
+            if (delRes.ok) {
+              pendingDeleteSummaryIds.delete(pendingId);
+            }
+          } catch (_) {}
+        }
+      }
+      if (pendingDeleteStudentIds.size > 0) {
+        for (const pendingId of Array.from(pendingDeleteStudentIds)) {
+          try {
+            const delRes = await fetch(`/api/students/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
+            if (delRes.ok) {
+              pendingDeleteStudentIds.delete(pendingId);
+            }
+          } catch (_) {}
+        }
+      }
+
       const res = await fetch(`/api/sync?_t=${Date.now()}`, {
         cache: 'no-store',
         headers: {
@@ -410,6 +437,11 @@ export const storageService = {
       });
       if (res.ok) {
         const data = await res.json();
+
+        // If a local mutation occurred while this sync request was in-flight, do not overwrite with stale snapshot
+        if (lastLocalMutationAt > syncStartedAt) {
+          return null;
+        }
 
         // Sync deleted summary IDs from server across all devices
         if (Array.isArray(data.deletedSummaryIds) && data.deletedSummaryIds.length > 0) {
@@ -445,8 +477,8 @@ export const storageService = {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               config: this.getConfig(),
-              students: localStudents,
-              summaries: localSummaries,
+              students: localStudents.filter((s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)),
+              summaries: localSummaries.filter((s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)),
               deletedSummaryIds: activeDeletedIds,
               deletedStudentIds: activeDeletedStudentIds,
               lastUpdatedTimestamp: Date.now(),
@@ -459,58 +491,27 @@ export const storageService = {
           this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(data.config));
         }
 
-        // Server state is authoritative, BUT merge any local valid students not yet reflected on the server
-        // so newly added students are NEVER wiped or lost!
-        let finalStudents: Student[] = Array.isArray(data.students)
-          ? data.students.filter((s: any) => s && s.id && !activeDeletedStudentIds.includes(s.id))
+        const finalStudents: Student[] = Array.isArray(data.students)
+          ? data.students.filter(
+              (s: any) =>
+                s &&
+                s.id &&
+                !activeDeletedStudentIds.includes(s.id) &&
+                !pendingDeleteStudentIds.has(s.id)
+            )
           : [];
-
-        // Check for local students that are valid and not deleted
-        for (const localStd of localStudents) {
-          if (localStd && localStd.id && !activeDeletedStudentIds.includes(localStd.id)) {
-            const alreadyInFinal = finalStudents.some((s) => s.id === localStd.id || s.username === localStd.username);
-            if (!alreadyInFinal) {
-              finalStudents.unshift(localStd);
-              // Push to server so all phones see it immediately
-              fetch('/api/students', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(localStd),
-              }).catch(() => {});
-            }
-          }
-        }
 
         this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(finalStudents));
 
-        // Server state is authoritative, BUT merge any local valid summaries not yet reflected on the server
-        // so newly published summaries are NEVER wiped or lost!
-        let finalSummaries: SummaryItem[] = Array.isArray(data.summaries)
-          ? data.summaries.filter((s: any) => s && s.id && !activeDeletedIds.includes(s.id))
+        const finalSummaries: SummaryItem[] = Array.isArray(data.summaries)
+          ? data.summaries.filter(
+              (s: any) =>
+                s &&
+                s.id &&
+                !activeDeletedIds.includes(s.id) &&
+                !pendingDeleteSummaryIds.has(s.id)
+            )
           : [];
-
-        // Check for local summaries that are valid and not deleted
-        for (const localSum of localSummaries) {
-          if (localSum && localSum.id && !activeDeletedIds.includes(localSum.id)) {
-            const alreadyInFinal = finalSummaries.some(
-              (s) =>
-                s.id === localSum.id ||
-                ((s.title || '').trim() === (localSum.title || '').trim() &&
-                  s.subject === localSum.subject &&
-                  s.grade === localSum.grade &&
-                  s.category === localSum.category)
-            );
-            if (!alreadyInFinal) {
-              finalSummaries.unshift(localSum);
-              // Push to server so all phones see it immediately and permanently
-              fetch('/api/summaries', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(localSum),
-              }).catch(() => {});
-            }
-          }
-        }
 
         const dedupedSummaries = this.deduplicateSummaries(finalSummaries);
         this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(dedupedSummaries));
@@ -689,16 +690,21 @@ export const storageService = {
   },
 
   async deleteStudent(id: string): Promise<boolean> {
+    lastLocalMutationAt = Date.now();
+    pendingDeleteStudentIds.add(id);
     this.recordDeletedStudentId(id);
     const students = this.getStudents();
     const filtered = students.filter((s) => s.id !== id);
-    this.saveStudents(filtered);
+    localStorage.setItem(STORAGE_KEYS.STUDENTS, JSON.stringify(filtered));
+    this.setLocalTimestamp(lastLocalMutationAt);
+    this.backupToVault(this.getConfig(), filtered, this.getSummaries(), lastLocalMutationAt);
 
     try {
       const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
+        pendingDeleteStudentIds.delete(id);
         const data = await res.json();
         if (data && typeof data.version === 'number') {
           this.setLocalVersion(data.version);
@@ -708,6 +714,7 @@ export const storageService = {
       console.error('Failed to delete student on server:', err);
     }
 
+    this.notifyLocalUpdate();
     return true;
   },
 
@@ -719,24 +726,29 @@ export const storageService = {
       if (data !== null) {
         const parsed = JSON.parse(data);
         if (Array.isArray(parsed)) {
-          return this.deduplicateSummaries(parsed.filter((s) => s && s.id && !deletedIds.includes(s.id)));
+          return this.deduplicateSummaries(
+            parsed.filter((s) => s && s.id && !deletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id))
+          );
         }
       }
     } catch {
       // fallback
     }
     // Brand new device or uninitialized storage: provide INITIAL_SUMMARIES filtered by deletedIds
-    return INITIAL_SUMMARIES.filter((s) => !deletedIds.includes(s.id));
+    return INITIAL_SUMMARIES.filter((s) => !deletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id));
   },
 
-  saveSummaries(summaries: SummaryItem[]): void {
+  saveSummaries(summaries: SummaryItem[], silent: boolean = false): void {
     const timestamp = Date.now();
+    lastLocalMutationAt = timestamp;
     const deduped = this.deduplicateSummaries(summaries);
     this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(deduped));
     this.setManagerCustomized(true);
     this.setLocalTimestamp(timestamp);
     this.backupToVault(this.getConfig(), this.getStudents(), deduped, timestamp);
-    this.notifyLocalUpdate();
+    if (!silent) {
+      this.notifyLocalUpdate();
+    }
   },
 
   async addSummary(summary: Omit<SummaryItem, 'id' | 'dateAdded'>): Promise<SummaryItem> {
@@ -823,10 +835,31 @@ export const storageService = {
   },
 
   async deleteSummary(id: string): Promise<boolean> {
+    lastLocalMutationAt = Date.now();
+    pendingDeleteSummaryIds.add(id);
     this.recordDeletedSummaryId(id);
+
     const summaries = this.getSummaries();
-    const filtered = summaries.filter((s) => s.id !== id);
-    this.saveSummaries(filtered);
+    const target = summaries.find((s) => s.id === id);
+    const targetKey = target
+      ? `${(target.title || '').trim()}_${(target.subject || '').trim()}_${(target.grade || '').trim()}_${(target.category || '').trim()}`
+      : null;
+
+    const filtered = summaries.filter((s) => {
+      if (s.id === id) return false;
+      if (targetKey) {
+        const sKey = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
+        if (sKey === targetKey) {
+          pendingDeleteSummaryIds.add(s.id);
+          this.recordDeletedSummaryId(s.id);
+          return false;
+        }
+      }
+      return true;
+    });
+
+    // Update local storage and vault silently BEFORE server DELETE completes so an early sync cannot resurrect it
+    this.saveSummaries(filtered, true);
 
     // Publish deletion to server immediately
     try {
@@ -834,7 +867,14 @@ export const storageService = {
         method: 'DELETE',
       });
       if (res.ok) {
+        pendingDeleteSummaryIds.delete(id);
         const data = await res.json();
+        if (Array.isArray(data?.deletedSummaryIds)) {
+          try {
+            const merged = Array.from(new Set([...this.getDeletedSummaryIds(), ...data.deletedSummaryIds]));
+            localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(merged));
+          } catch (_) {}
+        }
         if (data && typeof data.version === 'number') {
           this.setLocalVersion(data.version);
         }
@@ -843,6 +883,7 @@ export const storageService = {
       console.error('Failed to delete summary on server:', err);
     }
 
+    this.notifyLocalUpdate();
     return true;
   },
 

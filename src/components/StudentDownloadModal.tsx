@@ -27,13 +27,17 @@ export const StudentDownloadModal: React.FC<StudentDownloadModalProps> = ({
   const hasImageAttachment =
     summary.attachmentType === 'image' ||
     Boolean(summary.attachmentName?.match(/\.(png|jpe?g|webp|gif|svg)$/i)) ||
+    Boolean(summary.attachmentUrl?.split('?')[0]?.match(/\.(png|jpe?g|webp|gif|svg)$/i)) ||
     Boolean(summary.attachmentUrl?.startsWith('data:image/')) ||
-    Boolean(summary.attachmentData?.startsWith('data:image/')) ||
-    Boolean(summary.attachmentUrl?.includes('/uploads/'));
+    Boolean(summary.attachmentData?.startsWith('data:image/'));
 
   const [downloadFormat, setDownloadFormat] = useState<'image' | 'document' | 'text'>(
     hasImageAttachment ? 'image' : 'document'
   );
+
+  React.useEffect(() => {
+    setDownloadFormat(hasImageAttachment ? 'image' : 'document');
+  }, [summary.id, hasImageAttachment, isOpen]);
 
   if (!isOpen) return null;
 

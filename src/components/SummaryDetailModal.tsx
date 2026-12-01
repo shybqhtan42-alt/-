@@ -53,10 +53,12 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   const [useFallbackData, setUseFallbackData] = useState(false);
   const [isDownloadModalOpen, setIsDownloadModalOpen] = useState(false);
   const [pendingDownloadType, setPendingDownloadType] = useState<'document' | 'text'>('document');
+  const [isDownloading, setIsDownloading] = useState(false);
 
   React.useEffect(() => {
     setImageLoadFailed(false);
     setUseFallbackData(false);
+    setIsDownloading(false);
   }, [summary?.id]);
 
   // Safely generate a Blob ObjectURL for embedded preview without triggering top-frame navigation
@@ -97,22 +99,46 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
   const isExclusive = Boolean(summary.isImportant || summary.isExclusive);
   const isLocked = isExclusive && currentUser.role === 'guest';
   const hasAttachment = Boolean(summary.attachmentUrl || summary.attachmentData || summary.attachmentName);
-  const isImageAttachment = summary.attachmentType === 'image' || Boolean(
-    summary.attachmentName?.match(/\.(png|jpe?g|webp|gif|svg)$/i) ||
-    summary.attachmentUrl?.startsWith('data:image/') ||
-    summary.attachmentData?.startsWith('data:image/')
-  );
   const isVideoAttachment = summary.attachmentType === 'video' || Boolean(
     summary.attachmentName?.match(/\.(webm|mp4|mov|mkv)$/i) ||
+    summary.attachmentUrl?.split('?')[0]?.match(/\.(webm|mp4|mov|mkv)$/i) ||
     summary.attachmentUrl?.startsWith('data:video/') ||
     summary.attachmentData?.startsWith('data:video/')
   );
+  const isImageAttachment = !isVideoAttachment && (
+    summary.attachmentType === 'image' ||
+    Boolean(
+      summary.attachmentName?.match(/\.(png|jpe?g|webp|gif|svg)$/i) ||
+      summary.attachmentUrl?.split('?')[0]?.match(/\.(png|jpe?g|webp|gif|svg)$/i) ||
+      summary.attachmentUrl?.startsWith('data:image/') ||
+      summary.attachmentData?.startsWith('data:image/')
+    )
+  );
+  const isPdfAttachment = !isVideoAttachment && !isImageAttachment && (
+    summary.attachmentType === 'pdf' ||
+    Boolean(
+      summary.attachmentName?.match(/\.pdf$/i) ||
+      summary.attachmentUrl?.split('?')[0]?.match(/\.pdf$/i) ||
+      summary.attachmentUrl?.startsWith('data:application/pdf') ||
+      summary.attachmentData?.startsWith('data:application/pdf')
+    )
+  );
+  const isDocAttachment = !isVideoAttachment && !isImageAttachment && !isPdfAttachment && (
+    summary.attachmentType === 'document' ||
+    Boolean(summary.attachmentName?.match(/\.(docx?|pptx?|xlsx?|rtf|odt|odp|zip|rar)$/i))
+  );
 
   const fallbackUploadUrl = summary.attachmentName ? `/uploads/${encodeURIComponent(summary.attachmentName)}` : '';
+  const serverFileUrl = summary.id ? `/api/summaries/${encodeURIComponent(summary.id)}/file` : '';
   const effectiveImageSrc = useFallbackData && summary.attachmentData
     ? summary.attachmentData
-    : (summary.attachmentUrl || summary.attachmentData || blobPreviewUrl || fallbackUploadUrl || '');
-  const effectiveVideoSrc = summary.attachmentUrl || blobPreviewUrl || summary.attachmentData || fallbackUploadUrl || '';
+    : (summary.attachmentUrl || summary.attachmentData || blobPreviewUrl || serverFileUrl || fallbackUploadUrl || '');
+  const effectiveVideoSrc = summary.attachmentUrl || blobPreviewUrl || summary.attachmentData || serverFileUrl || fallbackUploadUrl || '';
+  const effectivePdfPreviewUrl =
+    (summary.attachmentUrl && !summary.attachmentUrl.startsWith('data:') ? summary.attachmentUrl : '') ||
+    (blobPreviewUrl && !blobPreviewUrl.startsWith('data:') ? blobPreviewUrl : '') ||
+    serverFileUrl ||
+    fallbackUploadUrl;
 
   const handleCopyText = async () => {
     try {
@@ -137,33 +163,39 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
     ? summary.requiresStudentInfo
     : (config?.requireStudentInfoOnDownload ?? true);
 
-  const executeDownloadWithInfo = (info?: StudentDownloadInfo, format?: 'image' | 'document' | 'text') => {
-    if (isVideoAttachment && effectiveVideoSrc && format !== 'text') {
-      const link = document.createElement('a');
-      link.href = effectiveVideoSrc.startsWith('/uploads/')
-        ? `${effectiveVideoSrc}?download=1`
-        : effectiveVideoSrc;
-      link.download = summary.attachmentName || `${summary.title || 'شرح'}.webm`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      return;
-    }
-    if (format === 'image' || (isImageAttachment && hasAttachment && format !== 'document' && format !== 'text')) {
-      downloadStampedImage(summary, config, info);
-    } else if (pendingDownloadType === 'text' || format === 'text') {
-      downloadSummaryText(summary, config, info);
-    } else {
-      downloadSummaryDocument(summary, config, info);
+  const executeDownloadWithInfo = async (info?: StudentDownloadInfo, format?: 'image' | 'document' | 'text') => {
+    if (isDownloading) return;
+    setIsDownloading(true);
+    try {
+      if (isVideoAttachment && effectiveVideoSrc && format !== 'text') {
+        const link = document.createElement('a');
+        link.href = effectiveVideoSrc.startsWith('/uploads/') || effectiveVideoSrc.startsWith('/api/')
+          ? `${effectiveVideoSrc}${effectiveVideoSrc.includes('?') ? '&' : '?'}download=1`
+          : effectiveVideoSrc;
+        link.download = summary.attachmentName || `${summary.title || 'شرح'}.webm`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        return;
+      }
+      if (!isPdfAttachment && !isDocAttachment && (format === 'image' || (isImageAttachment && hasAttachment && format !== 'document' && format !== 'text'))) {
+        await downloadStampedImage(summary, config, info);
+      } else if (pendingDownloadType === 'text' || format === 'text') {
+        downloadSummaryText(summary, config, info);
+      } else {
+        await downloadSummaryDocument(summary, config, info);
+      }
+    } finally {
+      setIsDownloading(false);
     }
   };
 
   const handleDownloadFile = () => {
-    setPendingDownloadType(isImageAttachment ? 'document' : 'document');
+    setPendingDownloadType('document');
     if (requiresStudentVerification) {
       setIsDownloadModalOpen(true);
     } else {
-      executeDownloadWithInfo();
+      void executeDownloadWithInfo();
     }
   };
 
@@ -172,36 +204,32 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
     if (requiresStudentVerification) {
       setIsDownloadModalOpen(true);
     } else {
-      executeDownloadWithInfo(undefined, 'text');
+      void executeDownloadWithInfo(undefined, 'text');
     }
   };
 
-  // Opens the file or image cleanly without about:blank errors
+  // Opens real uploaded files directly via /uploads/ or /api/summaries/:id/file, or triggers PDF download
   const handleOpenExternal = () => {
     if (!summary) return;
-    const source = summary.attachmentUrl || fallbackUploadUrl || summary.attachmentData;
-    if (source) {
-      if (source.startsWith('/uploads/') || source.startsWith('http')) {
-        const link = document.createElement('a');
-        link.href = source;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      } else if (blobPreviewUrl) {
-        const link = document.createElement('a');
-        link.href = blobPreviewUrl;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-      } else {
-        downloadSummaryDocument(summary, config);
-      }
+    const directUrl =
+      (summary.attachmentUrl && (summary.attachmentUrl.startsWith('/uploads/') || summary.attachmentUrl.startsWith('http')))
+        ? summary.attachmentUrl
+        : (hasAttachment && serverFileUrl)
+        ? serverFileUrl
+        : (blobPreviewUrl && blobPreviewUrl.startsWith('blob:'))
+        ? blobPreviewUrl
+        : '';
+
+    if (directUrl) {
+      const link = document.createElement('a');
+      link.href = directUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
     } else {
-      downloadSummaryDocument(summary, config);
+      void downloadSummaryDocument(summary, config);
     }
   };
 
@@ -350,11 +378,18 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                   <button
                     type="button"
                     onClick={handleDownloadFile}
-                    className="flex-1 sm:flex-none px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
+                    disabled={isDownloading}
+                    className="flex-1 sm:flex-none px-4 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-black text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer active:scale-95"
                     title="تحميل وحفظ الملف المعتمد مباشرة على جهازك في مجلد التنزيلات وملفاتي دون مغادرة الصفحة"
                   >
                     <Download className="w-4 h-4" />
-                    <span>{isVideoAttachment ? 'تنزيل فيديو الشرح' : 'تحميل الملف المعتمد'}</span>
+                    <span>
+                      {isDownloading
+                        ? 'جاري تجهيز الملف...'
+                        : isVideoAttachment
+                        ? 'تنزيل فيديو الشرح'
+                        : 'تحميل الملف المعتمد'}
+                    </span>
                   </button>
 
                   <button
@@ -410,8 +445,8 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
 
                     <div className="flex items-center gap-2 shrink-0">
                       {/* View Mode Toggle if has PDF URL */}
-                      {summary.attachmentUrl && !isImageAttachment && (
-                        <div className="hidden sm:flex items-center bg-slate-700/80 p-0.5 rounded-lg text-[10px]">
+                      {(isPdfAttachment || (summary.attachmentUrl && !isImageAttachment && !isVideoAttachment)) && (
+                        <div className="flex items-center bg-slate-700/80 p-0.5 rounded-lg text-[10px]">
                           <button
                             type="button"
                             onClick={() => setPreviewTab('worksheet')}
@@ -536,19 +571,23 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
                           </button>
                         </div>
                       </div>
-                    ) : (previewTab === 'pdf' && (summary.attachmentUrl || summary.attachmentData) && (
-                      summary.attachmentType === 'pdf' ||
-                      summary.attachmentUrl?.toLowerCase().includes('.pdf') ||
-                      summary.attachmentUrl?.startsWith('blob:') ||
-                      summary.attachmentUrl?.startsWith('data:application/pdf') ||
-                      summary.attachmentUrl?.startsWith('/uploads/') ||
-                      summary.attachmentData?.startsWith('data:application/pdf')
-                    )) ? (
+                    ) : (previewTab === 'pdf' && effectivePdfPreviewUrl && isPdfAttachment) ? (
                       <div className="w-full h-full flex flex-col items-center gap-3">
+                        <div className="w-full flex flex-wrap items-center justify-between gap-2 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs text-emerald-950">
+                          <span className="font-bold">لفتح ملف PDF بأقصى سرعة على الجوال يمكنك تحميله مباشرة:</span>
+                          <button
+                            type="button"
+                            onClick={handleDownloadFile}
+                            className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>تنزيل ملف PDF مباشرة</span>
+                          </button>
+                        </div>
                         <iframe
-                          src={blobPreviewUrl || summary.attachmentUrl}
+                          src={effectivePdfPreviewUrl}
                           title={summary.attachmentName || summary.title}
-                          className="w-full h-[65vh] rounded-lg border border-slate-300 bg-white"
+                          className="w-full h-[60vh] rounded-lg border border-slate-300 bg-white"
                           sandbox="allow-scripts allow-same-origin"
                         />
                         <button

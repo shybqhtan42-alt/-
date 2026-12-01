@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1794460761223,
+    "lastUpdatedTimestamp": 1796124165571,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -31,7 +31,8 @@
     "requireStudentInfoOnDownload": true,
     "downloadStampPlacement": "header",
     "defaultTeacherName": "صهيب القحطاني",
-    "isLiveMonitoringEnabled": true
+    "isLiveMonitoringEnabled": true,
+    "isExplanationsEnabled": true
   },
   "students": [
     {
@@ -153,8 +154,8 @@
   "deletedStudentIds": [
     "std-1793564992227-1ics"
   ],
-  "version": 22,
-  "lastUpdated": "2026-11-12T05:19:21.223Z",
-  "lastUpdatedTimestamp": 1794460761223,
+  "version": 24,
+  "lastUpdated": "2026-12-01T11:22:45.571Z",
+  "lastUpdatedTimestamp": 1796124165571,
   "isManagerConfigured": true
 }

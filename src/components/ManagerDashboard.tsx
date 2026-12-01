@@ -132,6 +132,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [showStudentCode, setShowStudentCode] = useState<boolean>(false);
   const [showManagerCode, setShowManagerCode] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [pendingDeleteTarget, setPendingDeleteTarget] = useState<{ type: 'summary' | 'student'; id: string; title: string } | null>(null);
+  const [isDeletingTarget, setIsDeletingTarget] = useState<boolean>(false);
 
   // Keep settingsForm and previews in sync whenever external config changes,
   // BUT NEVER overwrite what the manager is actively seeing or editing while in the settings tab!
@@ -341,12 +343,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     setIsAddingStudent(true);
   };
 
-  const handleDeleteStudent = async (id: string, name: string) => {
-    if (confirm(`هل أنت متأكد من حذف الطالب (${name})؟ لن يتمكن من تسجيل الدخول بعد الحذف.`)) {
-      await storageService.deleteStudent(id);
-      showToast('تم حذف الطالب من النظام وتحديث جميع الجوالات.');
-      onRefreshStudents();
-    }
+  const handleDeleteStudent = (id: string, name: string) => {
+    setPendingDeleteTarget({ type: 'student', id, title: name });
   };
 
   // Helper to optimize and downscale phone camera photos before upload
@@ -528,11 +526,26 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     onRefreshSummaries();
   };
 
-  const handleDeleteSummary = async (id: string, title: string) => {
-    if (confirm(`هل أنت متأكد من حذف هذا الملخص (${title})؟`)) {
-      await storageService.deleteSummary(id);
-      showToast('تم حذف الملخص وتعميم الحذف على جميع الجوالات بنجاح.');
-      onRefreshSummaries();
+  const handleDeleteSummary = (id: string, title: string) => {
+    setPendingDeleteTarget({ type: 'summary', id, title });
+  };
+
+  const confirmExecuteDelete = async () => {
+    if (!pendingDeleteTarget || isDeletingTarget) return;
+    setIsDeletingTarget(true);
+    try {
+      if (pendingDeleteTarget.type === 'summary') {
+        await storageService.deleteSummary(pendingDeleteTarget.id);
+        showToast('تم حذف الملف نهائياً وتعميم الحذف على جميع الجوالات.');
+        onRefreshSummaries();
+      } else {
+        await storageService.deleteStudent(pendingDeleteTarget.id);
+        showToast('تم حذف الطالب من النظام وتحديث جميع الجوالات.');
+        onRefreshStudents();
+      }
+      setPendingDeleteTarget(null);
+    } finally {
+      setIsDeletingTarget(false);
     }
   };
 
@@ -3289,6 +3302,56 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           onUpdateConfig={onUpdateConfig}
           onRefreshSummaries={onRefreshSummaries}
         />
+      )}
+
+      {/* Reliable In-App Delete Confirmation Modal */}
+      {pendingDeleteTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs"
+          dir="rtl"
+          onClick={() => !isDeletingTarget && setPendingDeleteTarget(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-5 sm:p-6 border border-red-200 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-11 h-11 rounded-xl bg-red-100 text-red-700 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-black text-slate-900">
+                  {pendingDeleteTarget.type === 'summary' ? 'تأكيد حذف الملف نهائياً' : 'تأكيد حذف الطالب نهائياً'}
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {pendingDeleteTarget.type === 'summary'
+                    ? `هل أنت متأكد من حذف (${pendingDeleteTarget.title})؟ سيتم إزالته نهائياً من المنصة ومن جميع الأجهزة ولن يظهر مجدداً.`
+                    : `هل أنت متأكد من حذف الطالب (${pendingDeleteTarget.title})؟ لن يتمكن من تسجيل الدخول بعد الحذف.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isDeletingTarget}
+                onClick={() => setPendingDeleteTarget(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingTarget}
+                onClick={confirmExecuteDelete}
+                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingTarget ? 'جاري الحذف النهائي...' : 'نعم، احذف نهائياً'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
