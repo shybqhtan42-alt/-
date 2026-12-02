@@ -14,6 +14,11 @@ import {
   downloadExamWordDoc,
 } from '../utils/examExport';
 import {
+  extractTextFromDocxFileBrowser,
+  extractTextFromPdfFileBrowser,
+  parseQuestionsFromText,
+} from '../utils/clientExamParser';
+import {
   ClipboardList,
   Upload,
   Sparkles,
@@ -192,6 +197,29 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     } catch (_) {}
   };
 
+  const safeReadJsonResponse = async (
+    res: Response
+  ): Promise<{ isStaticHost: boolean; data: any }> => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const raw = await res.text().catch(() => '');
+    const looksHtml =
+      contentType.includes('text/html') ||
+      raw.trimStart().startsWith('<!') ||
+      raw.trimStart().startsWith('<html');
+
+    if (res.status === 404 || res.status === 405 || looksHtml) {
+      return { isStaticHost: true, data: null };
+    }
+    if (!raw.trim()) {
+      return { isStaticHost: res.status >= 400 && res.status !== 401 && res.status !== 500, data: null };
+    }
+    try {
+      return { isStaticHost: false, data: JSON.parse(raw) };
+    } catch {
+      return { isStaticHost: false, data: null };
+    }
+  };
+
   const fetchBanksFromServer = async () => {
     setIsLoadingBanks(true);
     try {
@@ -199,14 +227,12 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         headers: { 'x-manager-code': managerCode },
         cache: 'no-store',
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.banks)) {
-          setBanks(data.banks);
-          syncLocalCache(data.banks);
-          if (!selectedBankId && data.banks.length > 0) {
-            setSelectedBankId(data.banks[0].id);
-          }
+      const parsed = await safeReadJsonResponse(res);
+      if (res.ok && !parsed.isStaticHost && parsed.data && Array.isArray(parsed.data.banks)) {
+        setBanks(parsed.data.banks);
+        syncLocalCache(parsed.data.banks);
+        if (!selectedBankId && parsed.data.banks.length > 0) {
+          setSelectedBankId(parsed.data.banks[0].id);
         }
       }
     } catch (e) {
@@ -390,89 +416,178 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         }
       }
 
-      const startRes = await fetch('/api/exams/start-extraction', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-manager-code': managerCode,
-        },
-        body: JSON.stringify({
-          title: importTitle.trim(),
-          grade: importGrade,
-          subject: importSubject,
-          sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
-          rawText: combinedRawText,
-          files: payloadFiles,
-        }),
-      });
+      let startRes: Response | null = null;
+      let startParsed: { isStaticHost: boolean; data: any } = { isStaticHost: true, data: null };
 
-      const startData = await startRes.json();
-      if (!startRes.ok) {
-        throw new Error(startData.error || 'تعذر بدء استخراج الأسئلة من الملف.');
-      }
-
-      const jobId: string = startData.jobId;
-      const newBankId: string = startData.bankId;
-      let latestBank: ExamQuestionBank = startData.bank;
-      let stepTotal: number = startData.totalStepsEstimated || 1;
-
-      setBanks((prev) => {
-        const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
-        syncLocalCache(updated);
-        return updated;
-      });
-      setSelectedBankId(newBankId);
-      setBuilderGradeFilter('الكل');
-
-      let hasMore = true;
-      let stepCurrent = 0;
-
-      while (hasMore && !cancelExtractionRef.current) {
-        setExtractProgress({
-          stepCurrent,
-          stepTotal,
-          totalExtracted: latestBank.questions?.length || 0,
-          bankId: newBankId,
-          statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
-        });
-
-        const batchRes = await fetch('/api/exams/extract-next-batch', {
+      try {
+        startRes = await fetch('/api/exams/start-extraction', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
             'x-manager-code': managerCode,
           },
-          body: JSON.stringify({ jobId }),
+          body: JSON.stringify({
+            title: importTitle.trim(),
+            grade: importGrade,
+            subject: importSubject,
+            sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
+            rawText: combinedRawText,
+            files: payloadFiles,
+          }),
+        });
+        startParsed = await safeReadJsonResponse(startRes);
+      } catch {
+        startParsed = { isStaticHost: true, data: null };
+      }
+
+      // If running on static hosting (e.g., Netlify) without a Node backend, parse files directly in browser
+      let latestBank: ExamQuestionBank;
+      if (!startRes || startParsed.isStaticHost) {
+        setExtractProgress({
+          stepCurrent: 1,
+          stepTotal: 3,
+          totalExtracted: 0,
+          bankId: '',
+          statusLabel: 'جاري قراءة واستخراج الأسئلة مباشرة في المتصفح بدون تعليق...',
         });
 
-        const batchData = await batchRes.json();
-        if (!batchRes.ok) {
+        let localText = combinedRawText;
+        let hasUnreadableImages = false;
+
+        for (const file of selectedFiles) {
+          const lower = file.name.toLowerCase();
+          if (lower.endsWith('.docx')) {
+            const docxTxt = await extractTextFromDocxFileBrowser(file);
+            if (docxTxt) localText = localText ? `${localText}\n\n${docxTxt}` : docxTxt;
+          } else if (lower.endsWith('.pdf')) {
+            const pdfTxt = await extractTextFromPdfFileBrowser(file);
+            if (pdfTxt) {
+              localText = localText ? `${localText}\n\n${pdfTxt}` : pdfTxt;
+            } else {
+              hasUnreadableImages = true;
+            }
+          } else if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lower)) {
+            hasUnreadableImages = true;
+          }
+        }
+
+        if (!localText.trim()) {
           throw new Error(
-            batchData.error ||
-              `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
+            hasUnreadableImages
+              ? 'الملف المرفوع عبارة عن صور ممسوحة ضوئياً ويحتاج لخادم الذكاء الاصطناعي الكامل. على رابط Netlify الثابت يمكنك رفع ملف Word (.docx) أو PDF نصي أو لصق نص الأسئلة وسيتم استخراجها فوراً.'
+              : 'لم يتم العثور على نص مقروء داخل الملف. جرب حفظ الملف بصيغة Word (.docx) أو لصق الأسئلة مباشرة.'
           );
         }
 
-        latestBank = batchData.bank;
-        hasMore = Boolean(batchData.hasMore);
-        stepCurrent = Number(batchData.stepCurrent || stepCurrent + 1);
-        stepTotal = Number(batchData.stepTotal || stepTotal);
+        setExtractProgress({
+          stepCurrent: 2,
+          stepTotal: 3,
+          totalExtracted: 0,
+          bankId: '',
+          statusLabel: 'جاري تحليل وتصنيف الأسئلة واستخراج الخيارات...',
+        });
+
+        await new Promise((r) => setTimeout(r, 30));
+        const extractedQs = parseQuestionsFromText(localText);
+        if (extractedQs.length === 0) {
+          throw new Error('لم يتم التعرف على أسئلة واضحة داخل الملف. تأكد من ترقيم الأسئلة ثم أعد المحاولة.');
+        }
+
+        const cleanTitle =
+          importTitle.trim() ||
+          (selectedFiles[0]?.name || '').replace(/\.[^.]+$/, '') ||
+          `بنك أسئلة ${importSubject} - ${importGrade}`;
+
+        latestBank = {
+          id: `bank_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          title: cleanTitle,
+          grade: importGrade,
+          subject: importSubject,
+          sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          questions: extractedQs,
+          extractionComplete: true,
+        };
 
         setBanks((prev) => {
-          const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
+          const updated = [latestBank, ...prev];
           syncLocalCache(updated);
           return updated;
         });
+        setSelectedBankId(latestBank.id);
+        setBuilderGradeFilter('الكل');
+      } else {
+        if (!startRes.ok) {
+          throw new Error(startParsed.data?.error || 'تعذر بدء استخراج الأسئلة من الملف.');
+        }
+        if (!startParsed.data || !startParsed.data.jobId) {
+          throw new Error('استجابة غير مكتملة من الخادم، يرجى إعادة المحاولة.');
+        }
 
-        setExtractProgress({
-          stepCurrent,
-          stepTotal,
-          totalExtracted: latestBank.questions?.length || 0,
-          bankId: newBankId,
-          statusLabel: hasMore
-            ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جاري إكمال البقية دون تعليق`
-            : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
+        const jobId: string = startParsed.data.jobId;
+        const newBankId: string = startParsed.data.bankId;
+        latestBank = startParsed.data.bank;
+        let stepTotal: number = startParsed.data.totalStepsEstimated || 1;
+
+        setBanks((prev) => {
+          const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
+          syncLocalCache(updated);
+          return updated;
         });
+        setSelectedBankId(newBankId);
+        setBuilderGradeFilter('الكل');
+
+        let hasMore = true;
+        let stepCurrent = 0;
+
+        while (hasMore && !cancelExtractionRef.current) {
+          setExtractProgress({
+            stepCurrent,
+            stepTotal,
+            totalExtracted: latestBank.questions?.length || 0,
+            bankId: newBankId,
+            statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
+          });
+
+          const batchRes = await fetch('/api/exams/extract-next-batch', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-manager-code': managerCode,
+            },
+            body: JSON.stringify({ jobId }),
+          });
+
+          const batchParsed = await safeReadJsonResponse(batchRes);
+          if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
+            throw new Error(
+              batchParsed.data?.error ||
+                `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
+            );
+          }
+
+          latestBank = batchParsed.data.bank;
+          hasMore = Boolean(batchParsed.data.hasMore);
+          stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
+          stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+
+          setBanks((prev) => {
+            const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
+            syncLocalCache(updated);
+            return updated;
+          });
+
+          setExtractProgress({
+            stepCurrent,
+            stepTotal,
+            totalExtracted: latestBank.questions?.length || 0,
+            bankId: newBankId,
+            statusLabel: hasMore
+              ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جاري إكمال البقية دون تعليق`
+              : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
+          });
+        }
       }
 
       const finalCount = latestBank.questions?.length || 0;
@@ -535,23 +650,21 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   };
 
   const handleDeleteBank = async (bankId: string) => {
+    const next = banks.filter((b) => b.id !== bankId);
+    setBanks(next);
+    syncLocalCache(next);
+    if (selectedBankId === bankId) {
+      setSelectedBankId(next[0]?.id || '');
+    }
+    setConfirmDeleteBankId(null);
+    setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً.' });
     try {
-      const res = await fetch(`/api/exams/banks/${encodeURIComponent(bankId)}`, {
+      await fetch(`/api/exams/banks/${encodeURIComponent(bankId)}`, {
         method: 'DELETE',
         headers: { 'x-manager-code': managerCode },
       });
-      if (res.ok) {
-        const next = banks.filter((b) => b.id !== bankId);
-        setBanks(next);
-        syncLocalCache(next);
-        if (selectedBankId === bankId) {
-          setSelectedBankId(next[0]?.id || '');
-        }
-        setConfirmDeleteBankId(null);
-        setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً.' });
-      }
     } catch {
-      setStatusBanner({ type: 'error', message: 'تعذر حذف بنك الأسئلة حالياً.' });
+      // Already deleted locally on static hosts
     }
   };
 
