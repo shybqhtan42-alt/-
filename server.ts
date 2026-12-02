@@ -2,7 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import { GoogleGenAI, Type } from '@google/genai';
+import zlib from 'zlib';
+import { GoogleGenAI, Type, ThinkingLevel } from '@google/genai';
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -133,6 +134,7 @@ interface DatabaseSchema {
   config: typeof DEFAULT_CONFIG;
   students: any[];
   summaries: any[];
+  examBanks?: any[];
   deletedSummaryIds?: string[];
   deletedStudentIds?: string[];
   version: number;
@@ -172,6 +174,7 @@ function loadDatabase(): DatabaseSchema {
             students: activeStudents,
             // CRITICAL FIX: If data.summaries is an array, respect it even if empty! (Never re-inject INITIAL_SUMMARIES if manager deleted them)
             summaries: activeSummaries,
+            examBanks: Array.isArray(data.examBanks) ? data.examBanks : [],
             deletedSummaryIds,
             deletedStudentIds,
             version: typeof data.version === 'number' ? data.version : 1,
@@ -190,6 +193,7 @@ function loadDatabase(): DatabaseSchema {
     config: DEFAULT_CONFIG,
     students: [],
     summaries: INITIAL_SUMMARIES,
+    examBanks: [],
     deletedSummaryIds: [],
     deletedStudentIds: [],
     version: 1,
@@ -1180,6 +1184,7 @@ async function startServer() {
       students: db.students,
       summariesCount: db.summaries.length,
       summaries: db.summaries,
+      examBanks: Array.isArray(db.examBanks) ? db.examBanks : [],
       deletedSummaryIds: db.deletedSummaryIds || [],
       deletedStudentIds: db.deletedStudentIds || [],
     };
@@ -1209,6 +1214,10 @@ async function startServer() {
 
       if (Array.isArray(backup.summaries)) {
         db.summaries = backup.summaries;
+      }
+
+      if (Array.isArray(backup.examBanks)) {
+        db.examBanks = backup.examBanks;
       }
 
       if (Array.isArray(backup.deletedSummaryIds)) {
@@ -1748,6 +1757,625 @@ async function startServer() {
         error: isOverloaded
           ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً في هذه اللحظة، يرجى إعادة المحاولة بعد ثوانٍ قليلة.'
           : 'تعذر إتمام الطلب عبر خادم الذكاء الاصطناعي حالياً، يرجى المحاولة مرة أخرى.',
+      });
+    }
+  });
+
+  // --- MANAGER-ONLY AI EXAM QUESTION BANK & EXTRACTION API ---
+  const extractTextFromDocxBuffer = (buf: Buffer): string => {
+    try {
+      // Locate End of Central Directory record (PK\x05\x06)
+      let eocdOffset = -1;
+      for (let i = buf.length - 22; i >= Math.max(0, buf.length - 65558); i--) {
+        if (buf.readUInt32LE(i) === 0x06054b50) {
+          eocdOffset = i;
+          break;
+        }
+      }
+      if (eocdOffset === -1) return '';
+
+      const totalEntries = buf.readUInt16LE(eocdOffset + 10);
+      const cdOffset = buf.readUInt32LE(eocdOffset + 16);
+      let cursor = cdOffset;
+      const xmlSegments: string[] = [];
+
+      for (let idx = 0; idx < totalEntries && cursor + 46 <= buf.length; idx++) {
+        if (buf.readUInt32LE(cursor) !== 0x02014b50) break;
+        const compressionMethod = buf.readUInt16LE(cursor + 10);
+        const compressedSize = buf.readUInt32LE(cursor + 20);
+        const fileNameLen = buf.readUInt16LE(cursor + 28);
+        const extraLen = buf.readUInt16LE(cursor + 30);
+        const commentLen = buf.readUInt16LE(cursor + 32);
+        const localHeaderOffset = buf.readUInt32LE(cursor + 42);
+        const fileName = buf.toString('utf-8', cursor + 46, cursor + 46 + fileNameLen);
+        cursor += 46 + fileNameLen + extraLen + commentLen;
+
+        if (fileName === 'word/document.xml' || /^word\/(footnotes|endnotes)\.xml$/i.test(fileName)) {
+          if (localHeaderOffset + 30 <= buf.length && buf.readUInt32LE(localHeaderOffset) === 0x04034b50) {
+            const lhNameLen = buf.readUInt16LE(localHeaderOffset + 26);
+            const lhExtraLen = buf.readUInt16LE(localHeaderOffset + 28);
+            const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+            const rawSlice = buf.subarray(dataStart, dataStart + compressedSize);
+            let xmlBuffer: Buffer | null = null;
+            if (compressionMethod === 8) {
+              xmlBuffer = zlib.inflateRawSync(rawSlice);
+            } else if (compressionMethod === 0) {
+              xmlBuffer = rawSlice;
+            }
+            if (xmlBuffer) {
+              xmlSegments.push(xmlBuffer.toString('utf-8'));
+            }
+          }
+        }
+      }
+
+      if (xmlSegments.length === 0) return '';
+      const combinedXml = xmlSegments.join('\n');
+      return combinedXml
+        .replace(/<\/w:p>/g, '\n')
+        .replace(/<\/w:tr>/g, '\n')
+        .replace(/<w:br[^>]*\/>/g, '\n')
+        .replace(/<w:tab[^>]*\/>/g, '\t')
+        .replace(/<[^>]+>/g, '')
+        .replace(/&amp;/g, '&')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    } catch (e) {
+      console.warn('DOCX extraction error:', e);
+      return '';
+    }
+  };
+
+  const splitExamTextIntoChunks = (text: string, maxChars = 4000): string[] => {
+    const clean = text.replace(/\r\n/g, '\n').trim();
+    if (!clean) return [];
+    const lines = clean.split('\n');
+    const chunks: string[] = [];
+    let current = '';
+
+    for (const line of lines) {
+      if (current.length + line.length + 1 > maxChars && current.trim().length > 400) {
+        chunks.push(current.trim());
+        current = line;
+      } else {
+        current = current ? `${current}\n${line}` : line;
+      }
+    }
+    if (current.trim()) {
+      chunks.push(current.trim());
+    }
+    return chunks;
+  };
+
+  const normalizeExamPromptKey = (prompt: string): string => {
+    return (prompt || '')
+      .replace(/[\u064B-\u065F\u0670]/g, '')
+      .replace(/^[\s\d\-\.\)\(:س]+/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
+      .slice(0, 140);
+  };
+
+  interface ExamExtractionJob {
+    jobId: string;
+    bankId: string;
+    mode: 'text_chunks' | 'file_iterative' | 'image_batches';
+    textChunks?: string[];
+    files?: Array<{ mimeType: string; base64Data: string; fileName: string }>;
+    nextIndex: number;
+    totalStepsEstimated: number;
+    lastQuestionHint: string;
+    consecutiveEmpty: number;
+    seenPrompts: Set<string>;
+    createdAt: number;
+  }
+
+  const examExtractionJobs = new Map<string, ExamExtractionJob>();
+
+  const requireManagerExamAuth = (req: express.Request, res: express.Response): boolean => {
+    const providedCode = String(req.headers['x-manager-code'] || '').trim();
+    const expectedCode = String(db.config?.managerSchoolCode || '67890').trim();
+    if (!providedCode || providedCode !== expectedCode) {
+      res.status(401).json({ error: 'هذه الخدمة حصرية لمدير المنصة فقط.' });
+      return false;
+    }
+    return true;
+  };
+
+  // Fetch all saved Question Banks (Manager Only)
+  app.get('/api/exams/banks', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.json({ banks: Array.isArray(db.examBanks) ? db.examBanks : [] });
+  });
+
+  // Save/update a Question Bank manually (Manager Only)
+  app.post('/api/exams/banks', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const { bank } = req.body || {};
+      if (!bank || !bank.id) {
+        return res.status(400).json({ error: 'بيانات بنك الأسئلة غير صالحة.' });
+      }
+      if (!Array.isArray(db.examBanks)) db.examBanks = [];
+      const existingIdx = db.examBanks.findIndex((b: any) => b.id === bank.id);
+      const updatedBank = {
+        ...bank,
+        updatedAt: new Date().toISOString(),
+      };
+      if (existingIdx >= 0) {
+        db.examBanks[existingIdx] = updatedBank;
+      } else {
+        db.examBanks.unshift(updatedBank);
+      }
+      saveDatabase();
+      return res.json({ success: true, bank: updatedBank });
+    } catch (err) {
+      console.error('Error saving exam bank:', err);
+      return res.status(500).json({ error: 'تعذر حفظ بنك الأسئلة.' });
+    }
+  });
+
+  // Delete a Question Bank permanently (Manager Only)
+  app.delete('/api/exams/banks/:id', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    const bankId = String(req.params.id || '');
+    if (!Array.isArray(db.examBanks)) db.examBanks = [];
+    db.examBanks = db.examBanks.filter((b: any) => b.id !== bankId);
+    saveDatabase();
+    return res.json({ success: true, banks: db.examBanks });
+  });
+
+  // Step 1: Initialize chunked AI extraction job for 185-300+ questions without blocking
+  app.post('/api/exams/start-extraction', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({
+          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.',
+        });
+      }
+
+      // Clean up jobs older than 45 minutes
+      const now = Date.now();
+      for (const [k, j] of examExtractionJobs.entries()) {
+        if (now - j.createdAt > 45 * 60 * 1000) {
+          examExtractionJobs.delete(k);
+        }
+      }
+
+      const {
+        title,
+        grade = 'ثاني متوسط',
+        subject = 'العلوم',
+        sourceFileName = 'ملف_أسئلة',
+        rawText = '',
+        files = [],
+        appendToBankId = '',
+      } = req.body || {};
+
+      const uploadedFiles: Array<{ fileName: string; mimeType: string; base64Data: string }> = Array.isArray(files)
+        ? files
+        : [];
+
+      let combinedExtractedText = String(rawText || '').trim();
+      const nonTextBinaryFiles: Array<{ mimeType: string; base64Data: string; fileName: string }> = [];
+
+      for (const f of uploadedFiles) {
+        if (!f || !f.base64Data) continue;
+        const fName = String(f.fileName || 'file');
+        const mime = String(f.mimeType || '').toLowerCase();
+        const b64Clean = String(f.base64Data).includes(',') ? String(f.base64Data).split(',')[1] : String(f.base64Data);
+        const buf = Buffer.from(b64Clean, 'base64');
+
+        if (
+          fName.toLowerCase().endsWith('.docx') ||
+          mime.includes('wordprocessingml')
+        ) {
+          const docxText = extractTextFromDocxBuffer(buf);
+          if (docxText) {
+            combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${docxText}` : docxText;
+          } else {
+            return res.status(400).json({
+              error: `تعذر قراءة ملف الوورد (${fName}). تأكد أنه بصيغة .docx صالحة أو احفظه بصيغة PDF ثم أعد المحاولة.`,
+            });
+          }
+        } else if (
+          mime.startsWith('text/') ||
+          /\.(txt|csv|md|json)$/i.test(fName)
+        ) {
+          const decoded = buf.toString('utf-8').trim();
+          if (decoded) {
+            combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
+          }
+        } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
+          nonTextBinaryFiles.push({
+            mimeType: 'application/pdf',
+            base64Data: b64Clean,
+            fileName: fName,
+          });
+        } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fName)) {
+          nonTextBinaryFiles.push({
+            mimeType: mime.startsWith('image/') ? mime : 'image/png',
+            base64Data: b64Clean,
+            fileName: fName,
+          });
+        }
+      }
+
+      if (!combinedExtractedText && nonTextBinaryFiles.length === 0) {
+        return res.status(400).json({
+          error: 'يرجى رفع ملف أسئلة (PDF أو Word .docx أو TXT أو صور صفحات) أو لصق نص الأسئلة.',
+        });
+      }
+
+      if (!Array.isArray(db.examBanks)) db.examBanks = [];
+      let bank: any = appendToBankId ? db.examBanks.find((b: any) => b.id === appendToBankId) : null;
+      const seenPrompts = new Set<string>();
+
+      if (bank) {
+        for (const existingQ of bank.questions || []) {
+          seenPrompts.add(normalizeExamPromptKey(existingQ.prompt));
+        }
+        bank.extractionComplete = false;
+        bank.updatedAt = new Date().toISOString();
+      } else {
+        const cleanTitle =
+          String(title || '').trim() ||
+          String(sourceFileName || '').replace(/\.[^.]+$/, '') ||
+          `بنك أسئلة ${subject} - ${grade}`;
+        bank = {
+          id: `bank_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          title: cleanTitle,
+          grade: String(grade),
+          subject: String(subject),
+          sourceFileName: String(sourceFileName || 'ملف_أسئلة'),
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          questions: [],
+          extractionComplete: false,
+        };
+        db.examBanks.unshift(bank);
+      }
+      saveDatabase();
+
+      const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+      if (combinedExtractedText && nonTextBinaryFiles.length === 0) {
+        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 4000);
+        examExtractionJobs.set(jobId, {
+          jobId,
+          bankId: bank.id,
+          mode: 'text_chunks',
+          textChunks,
+          nextIndex: 0,
+          totalStepsEstimated: Math.max(1, textChunks.length),
+          lastQuestionHint: '',
+          consecutiveEmpty: 0,
+          seenPrompts,
+          createdAt: now,
+        });
+        return res.json({
+          success: true,
+          jobId,
+          bankId: bank.id,
+          bank,
+          mode: 'text_chunks',
+          totalStepsEstimated: textChunks.length,
+        });
+      }
+
+      // Check if all binary files are images (batch 2 images at a time cleanly)
+      const allImages = nonTextBinaryFiles.every((f) => f.mimeType.startsWith('image/'));
+      if (allImages) {
+        const totalSteps = Math.max(1, Math.ceil(nonTextBinaryFiles.length / 2));
+        examExtractionJobs.set(jobId, {
+          jobId,
+          bankId: bank.id,
+          mode: 'image_batches',
+          files: nonTextBinaryFiles,
+          nextIndex: 0,
+          totalStepsEstimated: totalSteps,
+          lastQuestionHint: '',
+          consecutiveEmpty: 0,
+          seenPrompts,
+          createdAt: now,
+        });
+        return res.json({
+          success: true,
+          jobId,
+          bankId: bank.id,
+          bank,
+          mode: 'image_batches',
+          totalStepsEstimated: totalSteps,
+        });
+      }
+
+      // PDF iterative continuation mode (extracts ~45 questions per fast batch without hanging or truncation)
+      const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
+      const estimatedPdfBatches = Math.max(2, Math.min(10, Math.ceil(pdfSizeMb * 2.5) + 3));
+      examExtractionJobs.set(jobId, {
+        jobId,
+        bankId: bank.id,
+        mode: 'file_iterative',
+        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 4000) : undefined,
+        files: nonTextBinaryFiles,
+        nextIndex: 0,
+        totalStepsEstimated: estimatedPdfBatches,
+        lastQuestionHint: '',
+        consecutiveEmpty: 0,
+        seenPrompts,
+        createdAt: now,
+      });
+
+      return res.json({
+        success: true,
+        jobId,
+        bankId: bank.id,
+        bank,
+        mode: 'file_iterative',
+        totalStepsEstimated: estimatedPdfBatches,
+      });
+    } catch (err: any) {
+      console.error('Error in /api/exams/start-extraction:', err);
+      return res.status(500).json({ error: 'حدث خطأ أثناء تجهيز الملف للاستخراج.' });
+    }
+  });
+
+  // Step 2: Process one fast batch (~25-45 questions) and persist immediately
+  app.post('/api/exams/extract-next-batch', async (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({ error: 'مفتاح الذكاء الاصطناعي غير متوفر.' });
+      }
+
+      const { jobId } = req.body || {};
+      const job = examExtractionJobs.get(String(jobId || ''));
+      if (!job) {
+        return res.status(404).json({ error: 'انتهت جلسة الاستخراج أو لم يتم العثور عليها.' });
+      }
+
+      if (!Array.isArray(db.examBanks)) db.examBanks = [];
+      const bank = db.examBanks.find((b: any) => b.id === job.bankId);
+      if (!bank) {
+        examExtractionJobs.delete(job.jobId);
+        return res.status(404).json({ error: 'لم يتم العثور على بنك الأسئلة المرتبط.' });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const responseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          questions: {
+            type: Type.ARRAY,
+            description: 'قائمة الأسئلة المستخرجة في هذه الدفعة بدقة كاملة دون اختصار',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                questionType: {
+                  type: Type.STRING,
+                  enum: ['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank'],
+                  description:
+                    'mcq: اختيار من متعدد | true_false: صح وخطأ | matching: مزاوجة/توصيل | fill_blank: أكمل الفراغ | essay: مقالي/علل/اشرح/مسألة | ordering: ترتيب | word_bank: صندوق الكلمات',
+                },
+                prompt: {
+                  type: Type.STRING,
+                  description: 'نص السؤال كاملاً بالضبط كما ورد في الملف دون حذف أو اختصار',
+                },
+                options: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'الخيارات لأسئلة الاختيار من متعدد أو كلمات الصندوق أو عناصر الترتيب أو العمود الأول للمزاوجة',
+                },
+                matchingRight: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: 'عناصر العمود الثاني إذا كان السؤال من نوع مزاوجة',
+                },
+                correctAnswer: {
+                  type: Type.STRING,
+                  description: 'الإجابة الصحيحة إذا كانت مذكورة أو مميزة في الملف، وإلا سلسلة فارغة',
+                },
+                sourceNumber: {
+                  type: Type.INTEGER,
+                  description: 'رقم السؤال الأصلي في الملف إن وُجد',
+                },
+              },
+              required: ['questionType', 'prompt'],
+            },
+          },
+          hasMore: {
+            type: Type.BOOLEAN,
+            description: 'هل لا تزال هناك أسئلة تالية في الملف لم تُستخرج في هذه الدفعة بعد؟',
+          },
+          lastQuestionSnippet: {
+            type: Type.STRING,
+            description: 'نص مختصر لآخر سؤال تم استخراجه في هذه الدفعة (آخر 8-12 كلمة من السؤال)',
+          },
+        },
+        required: ['questions', 'hasMore'],
+      };
+
+      const systemInstruction = `أنت نظام ذكي متخصص في استخراج وتصنيف أسئلة الاختبارات المدرسية بدقة 100% من الملفات العربية والإنجليزية.
+القواعد الصارمة:
+1. استخرج كل سؤال حرفياً وكاملاً مع جميع خياراته (أ، ب، ج، د أو غيرها) ولا تختصر أو تلخص أي سؤال.
+2. صنف نوع كل سؤال بدقة في أحد الأنواع السبعة فقط:
+   - mcq: اختيار من متعدد
+   - true_false: صح / خطأ (أو ضع علامة صح أو خطأ)
+   - matching: مزاوجة / صل العمود أ بالعمود ب
+   - fill_blank: أكمل الفراغ التالي
+   - essay: أسئلة مقالية (عرف، علل، اشرح، اذكر، قارن، أحسب، مسألة، أجب عن...)
+   - ordering: رتب الأحداث أو الخطوات أو الكلمات
+   - word_bank: اختر من صندوق الكلمات / الكلمات المساعدة لملء الفراغات
+3. إذا وُجد نموذج إجابة أو علامة تحديد للإجابة الصحيحة في الملف فاكتبها في correctAnswer، وإلا اتركه فارغاً "".
+4. لا تخترع أسئلة من عندك أبداً — استخرج فقط ما هو موجود فعلياً في المحتوى المرسل إليك.`;
+
+      let contentsPayload: any;
+      let hasMoreDeterministic: boolean | null = null;
+
+      if (job.mode === 'text_chunks' && job.textChunks) {
+        const chunkText = job.textChunks[job.nextIndex] || '';
+        hasMoreDeterministic = job.nextIndex + 1 < job.textChunks.length;
+        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (دفعة ${job.nextIndex + 1} من ${job.textChunks.length}) دون ترك أي سؤال:\n\n${chunkText}`;
+        job.nextIndex += 1;
+      } else if (job.mode === 'image_batches' && job.files) {
+        const batchFiles = job.files.slice(job.nextIndex, job.nextIndex + 2);
+        job.nextIndex += batchFiles.length;
+        hasMoreDeterministic = job.nextIndex < job.files.length;
+        const parts: any[] = batchFiles.map((f) => ({
+          inlineData: { mimeType: f.mimeType, data: f.base64Data },
+        }));
+        parts.push({
+          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل مع تصنيف نوع كل سؤال وخياراته وإجابته إن وُجدت.',
+        });
+        contentsPayload = { parts };
+      } else {
+        // file_iterative (PDF)
+        const parts: any[] = (job.files || []).map((f) => ({
+          inlineData: { mimeType: f.mimeType, data: f.base64Data },
+        }));
+        const isFirst = job.nextIndex === 0;
+        const batchPrompt = isFirst
+          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج الأسئلة من البداية (من أول سؤال حتى 45 سؤالاً كحد أقصى لهذه الدفعة لضمان اكتمال النص دون انقطاع). إذا بقيت أسئلة أخرى بعد السؤال الأخير في هذه الدفعة فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
+          : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 45 سؤالاً كحد أقصى في هذه الدفعة، وتجاهل كل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
+        parts.push({ text: batchPrompt });
+        contentsPayload = { parts };
+        job.nextIndex += 1;
+      }
+
+      const callWithRetry = async () => {
+        let lastErr: any;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            return await ai.models.generateContent({
+              model: 'gemini-4-hydrogen',
+              contents: contentsPayload,
+              config: {
+                systemInstruction,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                responseMimeType: 'application/json',
+                responseSchema,
+              },
+            });
+          } catch (err: any) {
+            lastErr = err;
+            const msg = String(err?.message || '');
+            const transient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
+            if (!transient || attempt === 2) break;
+            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+          }
+        }
+        throw lastErr;
+      };
+
+      const aiRes = await callWithRetry();
+      const rawJson = (aiRes.text || '{"questions":[],"hasMore":false}')
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
+
+      let parsed: any = { questions: [], hasMore: false };
+      try {
+        parsed = JSON.parse(rawJson);
+      } catch {
+        // Attempt graceful recovery if array got slightly truncated near end
+        const lastObjEnd = rawJson.lastIndexOf('}');
+        if (lastObjEnd > 0) {
+          try {
+            const recovered = rawJson.slice(0, lastObjEnd + 1) + '],"hasMore":true}';
+            parsed = JSON.parse(recovered);
+          } catch {
+            parsed = { questions: [], hasMore: false };
+          }
+        }
+      }
+
+      const validTypes = new Set(['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank']);
+      const incoming = Array.isArray(parsed.questions) ? parsed.questions : [];
+      const newlyAdded: any[] = [];
+
+      for (const q of incoming) {
+        const promptText = String(q?.prompt || '').trim();
+        if (promptText.length < 3) continue;
+        const key = normalizeExamPromptKey(promptText);
+        if (job.seenPrompts.has(key)) continue;
+        job.seenPrompts.add(key);
+
+        const qType = validTypes.has(String(q?.questionType)) ? String(q.questionType) : 'essay';
+        newlyAdded.push({
+          id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          questionType: qType,
+          prompt: promptText,
+          options: Array.isArray(q?.options) ? q.options.map((o: any) => String(o).trim()).filter(Boolean) : undefined,
+          matchingRight: Array.isArray(q?.matchingRight)
+            ? q.matchingRight.map((o: any) => String(o).trim()).filter(Boolean)
+            : undefined,
+          correctAnswer: q?.correctAnswer ? String(q.correctAnswer).trim() : '',
+          sourceNumber: typeof q?.sourceNumber === 'number' ? q.sourceNumber : undefined,
+        });
+      }
+
+      if (newlyAdded.length > 0) {
+        bank.questions.push(...newlyAdded);
+        job.consecutiveEmpty = 0;
+        const lastQ = newlyAdded[newlyAdded.length - 1];
+        job.lastQuestionHint = String(parsed.lastQuestionSnippet || lastQ.prompt).slice(0, 140);
+      } else {
+        job.consecutiveEmpty += 1;
+      }
+
+      let hasMore = false;
+      if (hasMoreDeterministic !== null) {
+        hasMore = hasMoreDeterministic;
+      } else {
+        const maxPdfBatches = 14;
+        hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 2 && job.nextIndex < maxPdfBatches;
+      }
+
+      bank.extractionComplete = !hasMore;
+      bank.updatedAt = new Date().toISOString();
+      saveDatabase();
+
+      if (!hasMore) {
+        examExtractionJobs.delete(job.jobId);
+      }
+
+      return res.json({
+        success: true,
+        bank,
+        addedCount: newlyAdded.length,
+        totalCount: bank.questions.length,
+        hasMore,
+        stepCurrent: job.nextIndex,
+        stepTotal: Math.max(job.totalStepsEstimated, job.nextIndex),
+      });
+    } catch (err: any) {
+      console.error('Error in /api/exams/extract-next-batch:', err);
+      const rawMsg = String(err?.message || '');
+      const isQuotaOrKey =
+        rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('403');
+      const isRateLimit = rawMsg.includes('429') || rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE');
+      return res.status(isRateLimit ? 503 : 500).json({
+        error: isQuotaOrKey
+          ? 'يرجى التحقق من مفتاح Gemini API في Settings > Secrets.'
+          : isRateLimit
+          ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً، تم حفظ الأسئلة المستخرجة حتى الآن. يمكنك إعادة المحاولة بعد ثوانٍ.'
+          : 'تعذر إكمال الدفعة الحالية من الاستخراج، تم حفظ الأسئلة السابقة بأمان.',
       });
     }
   });

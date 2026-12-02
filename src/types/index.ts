@@ -157,3 +157,35 @@ export interface CurrentUser {
   role: UserRole;
   student?: Student;
 }
+
+export type ExamQuestionType =
+  | 'mcq'
+  | 'true_false'
+  | 'matching'
+  | 'fill_blank'
+  | 'essay'
+  | 'ordering'
+  | 'word_bank';
+
+export interface ExamQuestion {
+  id: string;
+  questionType: ExamQuestionType;
+  prompt: string;
+  options?: string[];
+  matchingRight?: string[];
+  correctAnswer?: string;
+  sourceNumber?: number;
+}
+
+export interface ExamQuestionBank {
+  id: string;
+  title: string;
+  grade: string;
+  subject: string;
+  sourceFileName: string;
+  createdAt: string;
+  updatedAt: string;
+  questions: ExamQuestion[];
+  extractionComplete: boolean;
+}
+

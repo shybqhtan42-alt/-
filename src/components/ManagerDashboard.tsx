@@ -3,6 +3,7 @@ import { Student, SummaryItem, SchoolConfig, AVAILABLE_GRADES, StudentLiveSessio
 import { storageService } from '../services/storageService';
 import { CCTVMonitorRoom } from './CCTVMonitorRoom';
 import { AIVideoStudio } from './AIVideoStudio';
+import { ExamBuilderStudio } from './ExamBuilderStudio';
 import { 
   Users, 
   FilePlus, 
@@ -40,7 +41,8 @@ import {
   Download,
   Database,
   Video,
-  Film
+  Film,
+  ClipboardList
 } from 'lucide-react';
 import { APP_IMAGES } from '../assets/images';
 import { saveBlobToLocalStore } from '../utils/localFileStore';
@@ -68,7 +70,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   onlineSessions = [],
   suspensions = [],
 }) => {
-  const [activeTab, setActiveTab] = useState<'students' | 'summaries' | 'images' | 'settings' | 'backup' | 'cctv' | 'ai-video'>('students');
+  const [activeTab, setActiveTab] = useState<'students' | 'summaries' | 'images' | 'settings' | 'backup' | 'cctv' | 'ai-video' | 'exams'>('students');
 
   // Student Form State
   const [isAddingStudent, setIsAddingStudent] = useState(false);
@@ -815,6 +817,19 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           >
             <Film className={`w-4 h-4 shrink-0 ${activeTab === 'ai-video' ? 'text-emerald-200' : 'text-emerald-700'}`} />
             <span className="truncate">الذكاء الاصطناعي (صناعة فيديو)</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('exams')}
+            className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-black transition-all text-center cursor-pointer ${
+              activeTab === 'exams'
+                ? 'bg-gradient-to-l from-sky-800 to-indigo-700 text-white shadow-md border border-sky-500 ring-2 ring-sky-500/25'
+                : 'text-sky-900 bg-sky-50/90 hover:bg-sky-100 border border-sky-200/80'
+            }`}
+          >
+            <ClipboardList className={`w-4 h-4 shrink-0 ${activeTab === 'exams' ? 'text-sky-200' : 'text-sky-700'}`} />
+            <span className="truncate">اختبارات</span>
           </button>
         </div>
       </div>
@@ -3349,6 +3364,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           onUpdateConfig={onUpdateConfig}
           onRefreshSummaries={onRefreshSummaries}
         />
+      )}
+
+      {/* TAB 8: MANAGER-ONLY AI EXAMS & QUESTION BANK BUILDER */}
+      {activeTab === 'exams' && (
+        <ExamBuilderStudio config={config} />
       )}
 
       {/* Reliable In-App Delete Confirmation Modal */}
