@@ -1,5 +1,10 @@
 import { ExamQuestion, ExamQuestionType, SchoolConfig } from '../types';
 
+export type ExamPaperTemplate = 'modern' | 'classic' | 'simple' | 'blue' | 'green' | 'official';
+export type ExamFontScale = 'small' | 'medium' | 'large' | 'huge';
+export type ExamColumnsCount = 1 | 2 | 3;
+export type ExamLanguageMode = 'ar' | 'en';
+
 export interface ExamSectionSelection {
   questionType: ExamQuestionType;
   label: string;
@@ -16,46 +21,81 @@ export interface ExamExportOptions {
   durationMinutes: string;
   teacherName: string;
   schoolName: string;
+  educationDept?: string;
+  educationOffice?: string;
+  period?: string;
   platformTitle: string;
   sections: ExamSectionSelection[];
   totalQuestions: number;
   totalMarks: number;
   includeAnswers?: boolean;
+  columns?: ExamColumnsCount;
+  fontSize?: ExamFontScale;
+  template?: ExamPaperTemplate;
+  language?: ExamLanguageMode;
+  arabicDigits?: boolean;
+  showMirrorCover?: boolean;
 }
 
 export const QUESTION_TYPE_META: Record<
   ExamQuestionType,
-  { label: string; instruction: string }
+  { label: string; instruction: string; instructionEn: string }
 > = {
   mcq: {
     label: 'اختيار من متعدد',
     instruction: 'اختر الإجابة الصحيحة فيما يلي:',
+    instructionEn: 'Choose the correct answer:',
   },
   true_false: {
     label: 'صح / خطأ',
     instruction: 'ضع علامة ( ✓ ) أمام العبارة الصحيحة وعلامة ( ✗ ) أمام العبارة الخاطئة:',
+    instructionEn: 'Put ( ✓ ) for true and ( ✗ ) for false:',
   },
   matching: {
     label: 'مزاوجة',
     instruction: 'صل العبارة في العمود (أ) بما يناسبها في العمود (ب):',
+    instructionEn: 'Match Column (A) with Column (B):',
   },
   fill_blank: {
     label: 'أكمل الفراغ',
     instruction: 'أكمل الفراغات التالية بما يناسبها:',
+    instructionEn: 'Fill in the blanks:',
   },
   essay: {
     label: 'مقالي',
     instruction: 'أجب عن الأسئلة التالية بوضوح:',
+    instructionEn: 'Answer the following questions:',
   },
   ordering: {
     label: 'ترتيب',
     instruction: 'رتب العناصر التالية بالترتيب الصحيح:',
+    instructionEn: 'Order the following items correctly:',
   },
   word_bank: {
     label: 'صندوق الكلمات',
     instruction: 'اختر الكلمة المناسبة مما بين القوسين لملء الفراغ:',
+    instructionEn: 'Choose the right word from the word bank:',
   },
 };
+
+const WESTERN_TO_ARABIC_DIGITS: Record<string, string> = {
+  '0': '٠',
+  '1': '١',
+  '2': '٢',
+  '3': '٣',
+  '4': '٤',
+  '5': '٥',
+  '6': '٦',
+  '7': '٧',
+  '8': '٨',
+  '9': '٩',
+};
+
+function formatDisplayDigits(input: string | number, useArabicDigits?: boolean): string {
+  const str = String(input ?? '');
+  if (!useArabicDigits) return str;
+  return str.replace(/[0-9]/g, (d) => WESTERN_TO_ARABIC_DIGITS[d] || d);
+}
 
 function sanitizePart(str: string, fallback = 'اختبار'): string {
   return (str || fallback).replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, '_').trim() || fallback;
@@ -73,7 +113,7 @@ function triggerDownload(blob: Blob, filename: string) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
-function wrapRtlLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
   const paragraphs = (text || '').replace(/\r\n/g, '\n').split('\n');
   const lines: string[] = [];
 
@@ -188,36 +228,206 @@ function buildPdfFromJpegPages(pages: Array<{ jpegBytes: Uint8Array; width: numb
   return new Blob([merged], { type: 'application/pdf' });
 }
 
-const ORDINAL_ARABIC = [
-  'الأول',
-  'الثاني',
-  'الثالث',
-  'الرابع',
-  'الخامس',
-  'السادس',
-  'السابع',
-  'الثامن',
-];
+const ORDINAL_ARABIC = ['الأول', 'الثاني', 'الثالث', 'الرابع', 'الخامس', 'السادس', 'السابع', 'الثامن'];
+const OPTION_LETTERS_AR = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
+const OPTION_LETTERS_EN = ['A', 'B', 'C', 'D', 'E', 'F'];
 
-const OPTION_LETTERS = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
-
-function formatMarksLabel(marks: number): string {
+function formatMarksLabel(marks: number, lang: ExamLanguageMode, arabicDigits?: boolean): string {
   const rounded = Math.round(marks * 10) / 10;
-  if (rounded === 1) return 'درجة واحدة';
+  const numStr = formatDisplayDigits(rounded, arabicDigits);
+  if (lang === 'en') {
+    return `${numStr} ${rounded === 1 ? 'Mark' : 'Marks'}`;
+  }
+  if (rounded === 1) return `${numStr} درجة`;
   if (rounded === 2) return 'درجتان';
-  if (rounded >= 3 && rounded <= 10) return `${rounded} درجات`;
-  return `${rounded} درجة`;
+  if (rounded >= 3 && rounded <= 10) return `${numStr} درجات`;
+  return `${numStr} درجة`;
 }
 
-export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
+function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: string): boolean {
+  if (!correctAnswer) return false;
+  const normAns = correctAnswer.normalize('NFKC').trim().toLowerCase();
+  const normOpt = opt.normalize('NFKC').trim().toLowerCase();
+  if (!normAns || !normOpt) return false;
+  if (normAns === normOpt || normAns.includes(normOpt) || (normOpt.length >= 4 && normOpt.includes(normAns))) {
+    return true;
+  }
+  const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
+  const enLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const stripped = normAns.replace(/[\(\)\.\-\:\s]/g, '');
+  if (stripped === letters[optIdx] || stripped === enLetters[optIdx]) return true;
+  return false;
+}
+
+interface TemplateTheme {
+  headerBg: string;
+  headerText: string;
+  subText: string;
+  accent: string;
+  sectionBg: string;
+  sectionBorder: string;
+  sectionText: string;
+  borderColor: string;
+  doubleFrame: boolean;
+  ministryStyle: boolean;
+}
+
+function getTemplateTheme(template: ExamPaperTemplate): TemplateTheme {
+  switch (template) {
+    case 'modern':
+      return {
+        headerBg: '#0f172a',
+        headerText: '#ffffff',
+        subText: '#cbd5e1',
+        accent: '#0284c7',
+        sectionBg: '#0f172a',
+        sectionBorder: '#0f172a',
+        sectionText: '#ffffff',
+        borderColor: '#94a3b8',
+        doubleFrame: false,
+        ministryStyle: false,
+      };
+    case 'classic':
+      return {
+        headerBg: '#f8fafc',
+        headerText: '#0f172a',
+        subText: '#334155',
+        accent: '#1e293b',
+        sectionBg: '#f1f5f9',
+        sectionBorder: '#1e293b',
+        sectionText: '#0f172a',
+        borderColor: '#334155',
+        doubleFrame: true,
+        ministryStyle: false,
+      };
+    case 'simple':
+      return {
+        headerBg: '#ffffff',
+        headerText: '#0f172a',
+        subText: '#475569',
+        accent: '#475569',
+        sectionBg: '#f8fafc',
+        sectionBorder: '#cbd5e1',
+        sectionText: '#0f172a',
+        borderColor: '#cbd5e1',
+        doubleFrame: false,
+        ministryStyle: false,
+      };
+    case 'blue':
+      return {
+        headerBg: '#1e3a8a',
+        headerText: '#ffffff',
+        subText: '#dbeafe',
+        accent: '#1d4ed8',
+        sectionBg: '#eff6ff',
+        sectionBorder: '#1d4ed8',
+        sectionText: '#1e3a8a',
+        borderColor: '#93c5fd',
+        doubleFrame: false,
+        ministryStyle: false,
+      };
+    case 'green':
+      return {
+        headerBg: '#064e3b',
+        headerText: '#ffffff',
+        subText: '#d1fae5',
+        accent: '#059669',
+        sectionBg: '#ecfdf5',
+        sectionBorder: '#059669',
+        sectionText: '#064e3b',
+        borderColor: '#6ee7b7',
+        doubleFrame: false,
+        ministryStyle: false,
+      };
+    case 'official':
+    default:
+      return {
+        headerBg: '#ffffff',
+        headerText: '#0f172a',
+        subText: '#334155',
+        accent: '#047857',
+        sectionBg: '#f1f5f9',
+        sectionBorder: '#334155',
+        sectionText: '#0f172a',
+        borderColor: '#475569',
+        doubleFrame: true,
+        ministryStyle: true,
+      };
+  }
+}
+
+function drawMinistryEmblem(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
+  ctx.save();
+  // Clean stylized Ministry waves/rays + book emblem matching Saudi MOE silhouette
+  ctx.strokeStyle = '#0d9488';
+  ctx.fillStyle = '#0d9488';
+  ctx.lineWidth = 2.6;
+  const dots = [
+    [-24, -10], [-16, -15], [-8, -18], [0, -19], [8, -18], [16, -15], [24, -10],
+    [-20, -2], [-12, -7], [-4, -10], [4, -10], [12, -7], [20, -2],
+    [-12, 4], [-4, 0], [4, 0], [12, 4],
+  ];
+  for (const [dx, dy] of dots) {
+    ctx.beginPath();
+    ctx.arc(cx + dx, cy + dy, 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // Open book base
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 16);
+  ctx.quadraticCurveTo(cx - 14, cy + 8, cx - 28, cy + 13);
+  ctx.moveTo(cx, cy + 16);
+  ctx.quadraticCurveTo(cx + 14, cy + 8, cx + 28, cy + 13);
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#0f766e';
+  ctx.font = 'bold 15px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText('وزارة التعليم', cx, cy + 34);
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px Tahoma, Arial, sans-serif';
+  ctx.fillText('Ministry of Education', cx, cy + 47);
+  ctx.restore();
+}
+
+export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promise<HTMLCanvasElement[]> {
   const pageW = 1240;
   const pageH = 1754;
-  const marginX = 64;
+  const marginX = 52;
   const contentW = pageW - marginX * 2;
-  const maxBodyY = pageH - 84;
+  const maxBodyY = pageH - 86;
+
+  const lang: ExamLanguageMode = opts.language === 'en' ? 'en' : 'ar';
+  const isRtl = lang === 'ar';
+  const columns: ExamColumnsCount = opts.columns === 2 || opts.columns === 3 ? opts.columns : 1;
+  const template: ExamPaperTemplate = opts.template || 'official';
+  const fontScale: ExamFontScale = opts.fontSize || 'medium';
+  const useArDigits = Boolean(opts.arabicDigits) && lang === 'ar';
   const isAnswerKey = Boolean(opts.includeAnswers);
+  const theme = getTemplateTheme(template);
+
+  const scaleFactor =
+    fontScale === 'small' ? 0.85 : fontScale === 'large' ? 1.15 : fontScale === 'huge' ? 1.3 : 1.0;
+
+  const qFontSize = Math.round((columns === 3 ? 17 : columns === 2 ? 19 : 21) * scaleFactor);
+  const optFontSize = Math.round((columns === 3 ? 15 : columns === 2 ? 17 : 19) * scaleFactor);
+  const lineStep = Math.round(qFontSize * 1.55);
+  const optLineStep = Math.round(optFontSize * 1.55);
+
+  const d = (val: string | number) => formatDisplayDigits(val, useArDigits);
+  const letters = lang === 'en' ? OPTION_LETTERS_EN : OPTION_LETTERS_AR;
 
   const pageCanvases: HTMLCanvasElement[] = [];
+
+  const drawPageFrame = (c: CanvasRenderingContext2D) => {
+    if (theme.doubleFrame) {
+      c.strokeStyle = theme.borderColor;
+      c.lineWidth = 2.5;
+      c.strokeRect(28, 28, pageW - 56, pageH - 56);
+      c.lineWidth = 1;
+      c.strokeRect(34, 34, pageW - 72, pageH - 72);
+    }
+  };
 
   const createNewPage = () => {
     const c = document.createElement('canvas');
@@ -226,8 +436,9 @@ export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
     const x = c.getContext('2d')!;
     x.fillStyle = '#ffffff';
     x.fillRect(0, 0, pageW, pageH);
-    x.direction = 'rtl';
-    x.textAlign = 'right';
+    x.direction = isRtl ? 'rtl' : 'ltr';
+    x.textAlign = isRtl ? 'right' : 'left';
+    drawPageFrame(x);
     return { canvas: c, ctx: x };
   };
 
@@ -235,371 +446,804 @@ export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
   pageCanvases.push(canvas);
 
   const hasTeacherName = Boolean(opts.teacherName && opts.teacherName.trim());
-  const headerHeight = isAnswerKey ? (hasTeacherName ? 228 : 196) : (hasTeacherName ? 276 : 246);
+  let cursorY = 50;
 
-  // Page 1 Official Formal Saudi Ministry Exam Header Box
-  ctx.strokeStyle = '#1e293b';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(marginX, 38, contentW, headerHeight);
-  ctx.strokeStyle = '#64748b';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(marginX + 5, 43, contentW - 10, headerHeight - 10);
+  // --- DRAW HEADER BLOCK ON PAGE 1 ---
+  const drawPageOneHeader = () => {
+    const startX = marginX;
+    const startY = 48;
 
-  // Top Header Row (3 official sections: Right = Ministry & School, Center = Exam Title, Left = Grade Box)
-  const topBandH = 112;
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(marginX + 5, 38 + topBandH);
-  ctx.lineTo(pageW - marginX - 5, 38 + topBandH);
-  ctx.stroke();
+    if (template === 'official' || template === 'classic') {
+      // Official 3-Column Header Table (Matching Saudi Ministry Exam Template)
+      const topH = 128;
+      ctx.fillStyle = theme.headerBg;
+      ctx.fillRect(startX, startY, contentW, topH);
+      ctx.strokeStyle = theme.borderColor;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(startX, startY, contentW, topH);
 
-  // Vertical dividers inside top band
-  const colRightX = pageW - marginX - 360;
-  const colLeftX = marginX + 270;
-  ctx.beginPath();
-  ctx.moveTo(colRightX, 43);
-  ctx.lineTo(colRightX, 38 + topBandH);
-  ctx.moveTo(colLeftX, 43);
-  ctx.lineTo(colLeftX, 38 + topBandH);
-  ctx.stroke();
+      // Right Info Column Lines
+      const rightEdge = pageW - marginX - 18;
+      const leftEdge = marginX + 18;
+      ctx.textAlign = isRtl ? 'right' : 'left';
+      ctx.fillStyle = theme.headerText;
+      ctx.font = '900 19px "Cairo", Tahoma, Arial, sans-serif';
+      const rightLines: string[] = [];
+      if (lang === 'ar') {
+        rightLines.push('المملكة العربية السعودية');
+        rightLines.push('وزارة التعليم');
+        if (opts.educationDept?.trim()) rightLines.push(opts.educationDept.trim());
+        if (opts.educationOffice?.trim()) rightLines.push(opts.educationOffice.trim());
+        if (opts.schoolName?.trim()) rightLines.push(opts.schoolName.trim());
+      } else {
+        rightLines.push('Kingdom of Saudi Arabia');
+        rightLines.push('Ministry of Education');
+        if (opts.schoolName?.trim()) rightLines.push(opts.schoolName.trim());
+      }
 
-  // Right Box: Kingdom & Ministry & School
-  ctx.fillStyle = '#0f172a';
-  ctx.textAlign = 'right';
-  ctx.font = '900 20px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText('المملكة العربية السعودية', pageW - marginX - 22, 72);
-  ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillStyle = '#334155';
-  ctx.fillText('وزارة التعليم', pageW - marginX - 22, 102);
-  ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillStyle = '#065f46';
-  ctx.fillText(opts.schoolName || 'مدرسة عبد الملك بن مروان', pageW - marginX - 22, 132);
+      const rStep = rightLines.length > 4 ? 22 : rightLines.length === 4 ? 26 : 31;
+      rightLines.slice(0, 5).forEach((ln, idx) => {
+        ctx.font = idx < 2 ? '900 18px "Cairo", Tahoma, Arial, sans-serif' : 'bold 16px "Cairo", Tahoma, Arial, sans-serif';
+        ctx.fillStyle = idx < 2 ? '#0f172a' : '#334155';
+        ctx.fillText(ln, isRtl ? rightEdge : leftEdge, startY + 28 + idx * rStep);
+      });
 
-  // Center Box: Official Exam Title + Subject/Grade
-  ctx.textAlign = 'center';
-  ctx.fillStyle = isAnswerKey ? '#065f46' : '#0f172a';
-  ctx.font = '900 27px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(
-    isAnswerKey ? `نموذج إجابة: ${opts.examTitle}` : opts.examTitle,
-    pageW / 2 + 45,
-    88
-  );
-  ctx.fillStyle = '#475569';
-  ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(`${opts.semester}`, pageW / 2 + 45, 126);
+      // Center Emblem
+      if (template === 'official') {
+        drawMinistryEmblem(ctx, pageW / 2, startY + 46);
+      } else {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '900 22px "Cairo", Tahoma, Arial, sans-serif';
+        ctx.fillText(opts.examTitle, pageW / 2, startY + 56);
+        ctx.fillStyle = '#475569';
+        ctx.font = 'bold 17px "Cairo", Tahoma, Arial, sans-serif';
+        ctx.fillText(opts.semester, pageW / 2, startY + 90);
+      }
 
-  // Left Box: Total Marks & Duration
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#0f172a';
-  ctx.font = '900 21px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(`الدرجة الكلية: ${opts.totalMarks}`, marginX + 135, 82);
-  ctx.fillStyle = '#334155';
-  ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(`الزمن: ${opts.durationMinutes} دقيقة`, marginX + 135, 122);
+      // Left / Opposite Metadata Lines (Subject, Grade, Time, Period)
+      const metaX = isRtl ? leftEdge + 260 : pageW - marginX - 270;
+      ctx.textAlign = isRtl ? 'right' : 'left';
+      const periodText = opts.period?.trim() || opts.semester;
+      const metaLines =
+        lang === 'ar'
+          ? [
+              `المادة: ${opts.subject}`,
+              `الصف: ${opts.grade}`,
+              `الزمن: ${d(opts.durationMinutes)}`,
+              `الفترة: ${d(periodText)}`,
+            ]
+          : [
+              `Subject: ${opts.subject}`,
+              `Grade: ${opts.grade}`,
+              `Time: ${opts.durationMinutes}`,
+              `Term: ${periodText}`,
+            ];
 
-  // Middle Row: Subject & Grade
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 21px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(
-    `المادة: ${opts.subject}      |      الصف الدراسي: ${opts.grade}`,
-    pageW / 2,
-    182
-  );
+      metaLines.forEach((ln, idx) => {
+        ctx.fillStyle = '#0f172a';
+        ctx.font = 'bold 17px "Cairo", Tahoma, Arial, sans-serif';
+        ctx.fillText(ln, metaX, startY + 29 + idx * 27);
+      });
 
-  // Student Info / Optional Teacher Name Row
-  if (!isAnswerKey) {
-    ctx.strokeStyle = '#cbd5e1';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(marginX + 5, 200);
-    ctx.lineTo(pageW - marginX - 5, 200);
-    ctx.stroke();
+      // Centered Title Strip directly under Header Box
+      cursorY = startY + topH + 14;
+      ctx.textAlign = 'center';
+      ctx.fillStyle = isAnswerKey ? '#065f46' : '#0f172a';
+      ctx.font = '900 25px "Cairo", Tahoma, Arial, sans-serif';
+      const titleDisplay = isAnswerKey
+        ? lang === 'en'
+          ? `Answer Key: ${opts.examTitle}`
+          : `نموذج إجابة: ${opts.examTitle}`
+        : opts.examTitle;
+      ctx.fillText(titleDisplay, pageW / 2, cursorY + 24);
+      cursorY += 42;
+    } else {
+      // Colored Banner Templates (modern, blue, green, simple)
+      const bannerH = 122;
+      ctx.fillStyle = theme.headerBg;
+      ctx.strokeStyle = theme.borderColor;
+      ctx.lineWidth = template === 'simple' ? 1.5 : 2;
+      ctx.beginPath();
+      ctx.roundRect(startX, startY, contentW, bannerH, 10);
+      ctx.fill();
+      if (template === 'simple') ctx.stroke();
 
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 20px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText('اسم الطالب: ...........................................................', pageW - marginX - 24, 240);
-    ctx.fillText('الفصل / الشعبة: ...................', marginX + 390, 240);
+      ctx.textAlign = isRtl ? 'right' : 'left';
+      ctx.fillStyle = theme.headerText;
+      ctx.font = '900 25px "Cairo", Tahoma, Arial, sans-serif';
+      const titleText = isAnswerKey
+        ? lang === 'en'
+          ? `Answer Key: ${opts.examTitle}`
+          : `نموذج إجابة: ${opts.examTitle}`
+        : opts.examTitle;
+      ctx.fillText(titleText, isRtl ? pageW - marginX - 24 : marginX + 24, startY + 46);
 
-    if (hasTeacherName) {
-      ctx.fillStyle = '#334155';
+      ctx.fillStyle = theme.subText;
       ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
-      ctx.fillText(`معلم المادة: ${opts.teacherName.trim()}`, pageW - marginX - 24, 282);
+      const subLine =
+        lang === 'en'
+          ? `${opts.schoolName}  •  ${opts.subject}  •  ${opts.grade}`
+          : `${opts.schoolName}  •  المادة: ${opts.subject}  •  الصف: ${opts.grade}`;
+      ctx.fillText(subLine, isRtl ? pageW - marginX - 24 : marginX + 24, startY + 86);
+
+      ctx.textAlign = isRtl ? 'left' : 'right';
+      ctx.fillStyle = theme.headerText;
+      ctx.font = 'bold 17px "Cairo", Tahoma, Arial, sans-serif';
+      const rightMeta1 = lang === 'en' ? `Marks: ${opts.totalMarks}` : `الدرجة: ${d(opts.totalMarks)}`;
+      const rightMeta2 = lang === 'en' ? `Time: ${opts.durationMinutes}` : `الزمن: ${d(opts.durationMinutes)}`;
+      ctx.fillText(rightMeta1, isRtl ? marginX + 24 : pageW - marginX - 24, startY + 46);
+      ctx.fillText(rightMeta2, isRtl ? marginX + 24 : pageW - marginX - 24, startY + 86);
+
+      cursorY = startY + bannerH + 16;
     }
-  } else if (hasTeacherName) {
-    ctx.strokeStyle = '#cbd5e1';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(marginX + 5, 200);
-    ctx.lineTo(pageW - marginX - 5, 200);
-    ctx.stroke();
 
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#334155';
-    ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText(`معلم المادة: ${opts.teacherName.trim()}`, pageW / 2, 236);
-  }
+    // Student Name + Seat Number + Grade Strip (in Non-Answer Key mode)
+    if (!isAnswerKey) {
+      const stripH = 44;
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = theme.borderColor;
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(marginX, cursorY, contentW, stripH);
 
-  let cursorY = 38 + headerHeight + 34;
+      // Dividers matching Student Name | Box | Seat | Box | Score | Total
+      const cells = isRtl
+        ? [
+            { w: 120, text: 'اسم الطالب', bg: '#f8fafc', bold: true },
+            { w: 420, text: '', bg: '#ffffff', bold: false },
+            { w: 125, text: 'رقم الجلوس', bg: '#f8fafc', bold: true },
+            { w: 185, text: '', bg: '#ffffff', bold: false },
+            { w: 95, text: 'الدرجة', bg: '#f8fafc', bold: true },
+            { w: 95, text: '', bg: '#ffffff', bold: false },
+            { w: contentW - 1040, text: `من ${d(opts.totalMarks)}`, bg: '#f8fafc', bold: true },
+          ]
+        : [
+            { w: 140, text: 'Student Name', bg: '#f8fafc', bold: true },
+            { w: 410, text: '', bg: '#ffffff', bold: false },
+            { w: 115, text: 'Seat No.', bg: '#f8fafc', bold: true },
+            { w: 175, text: '', bg: '#ffffff', bold: false },
+            { w: 95, text: 'Score', bg: '#f8fafc', bold: true },
+            { w: 95, text: '', bg: '#ffffff', bold: false },
+            { w: contentW - 1030, text: `/ ${opts.totalMarks}`, bg: '#f8fafc', bold: true },
+          ];
 
-  const ensureSpace = (neededHeight: number) => {
-    if (cursorY + neededHeight > maxBodyY) {
-      ({ canvas, ctx } = createNewPage());
-      pageCanvases.push(canvas);
-      cursorY = 74;
+      let cx = isRtl ? pageW - marginX : marginX;
+      for (const cell of cells) {
+        const cellX = isRtl ? cx - cell.w : cx;
+        ctx.fillStyle = cell.bg;
+        ctx.fillRect(cellX, cursorY, cell.w, stripH);
+        ctx.strokeRect(cellX, cursorY, cell.w, stripH);
+        if (cell.text) {
+          ctx.fillStyle = '#0f172a';
+          ctx.font = `${cell.bold ? 'bold' : ''} 17px "Cairo", Tahoma, Arial, sans-serif`;
+          ctx.textAlign = 'center';
+          ctx.fillText(cell.text, cellX + cell.w / 2, cursorY + 29);
+        }
+        cx = isRtl ? cx - cell.w : cx + cell.w;
+      }
+
+      cursorY += stripH + 14;
+    }
+
+    // Optional Mirror Grade Tally Table at Top of Exam (مرآية في أول الاختبار)
+    if (opts.showMirrorCover && !isAnswerKey) {
+      const activeSecs = opts.sections.filter((s) => s.questions.length > 0);
+      if (activeSecs.length > 0) {
+        const rowH = 38;
+        const headers =
+          lang === 'en'
+            ? ['Question', 'Max Mark', 'Written Mark', 'Grader', 'Reviewer']
+            : ['السؤال', 'الدرجة رقماً', 'الدرجة كتابة', 'المصحح', 'المراجع'];
+        const colWidths = [contentW * 0.24, contentW * 0.16, contentW * 0.24, contentW * 0.18, contentW * 0.18];
+
+        // Header Row
+        let cx = isRtl ? pageW - marginX : marginX;
+        ctx.strokeStyle = theme.borderColor;
+        ctx.lineWidth = 1.4;
+        for (let i = 0; i < headers.length; i++) {
+          const w = colWidths[i];
+          const x = isRtl ? cx - w : cx;
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillRect(x, cursorY, w, rowH);
+          ctx.strokeRect(x, cursorY, w, rowH);
+          ctx.fillStyle = '#0f172a';
+          ctx.font = '900 16px "Cairo", Tahoma, Arial, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(headers[i], x + w / 2, cursorY + 25);
+          cx = isRtl ? cx - w : cx + w;
+        }
+        cursorY += rowH;
+
+        activeSecs.forEach((sec, idx) => {
+          const secMarks = Math.round(sec.questions.length * sec.pointsPerQuestion * 10) / 10;
+          const qLabel =
+            lang === 'en' ? `Q${idx + 1} (${secMarks})` : `السؤال ${ORDINAL_ARABIC[idx] || d(idx + 1)} (${d(secMarks)})`;
+          const vals = [qLabel, '', '', '', ''];
+          let rx = isRtl ? pageW - marginX : marginX;
+          for (let i = 0; i < vals.length; i++) {
+            const w = colWidths[i];
+            const x = isRtl ? rx - w : rx;
+            ctx.fillStyle = i === 0 ? '#f8fafc' : '#ffffff';
+            ctx.fillRect(x, cursorY, w, rowH);
+            ctx.strokeRect(x, cursorY, w, rowH);
+            if (vals[i]) {
+              ctx.fillStyle = '#0f172a';
+              ctx.font = 'bold 15px "Cairo", Tahoma, Arial, sans-serif';
+              ctx.textAlign = 'center';
+              ctx.fillText(vals[i], x + w / 2, cursorY + 24);
+            }
+            rx = isRtl ? rx - w : rx + w;
+          }
+          cursorY += rowH;
+        });
+
+        // Total Row
+        let tx = isRtl ? pageW - marginX : marginX;
+        const totLabel =
+          lang === 'en' ? `Total (${opts.totalMarks})` : `المجموع الكلي (${d(opts.totalMarks)} درجة)`;
+        for (let i = 0; i < 5; i++) {
+          const w = colWidths[i];
+          const x = isRtl ? tx - w : tx;
+          ctx.fillStyle = '#f1f5f9';
+          ctx.fillRect(x, cursorY, w, rowH);
+          ctx.strokeRect(x, cursorY, w, rowH);
+          if (i === 0) {
+            ctx.fillStyle = '#0f172a';
+            ctx.font = '900 16px "Cairo", Tahoma, Arial, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(totLabel, x + w / 2, cursorY + 25);
+          }
+          tx = isRtl ? tx - w : tx + w;
+        }
+        cursorY += rowH + 18;
+      }
     }
   };
+
+  drawPageOneHeader();
+
+  const startFreshPage = (continuationTitle?: string) => {
+    ({ canvas, ctx } = createNewPage());
+    pageCanvases.push(canvas);
+    cursorY = 58;
+    if (continuationTitle) {
+      ctx.textAlign = isRtl ? 'right' : 'left';
+      ctx.fillStyle = '#475569';
+      ctx.font = 'bold 16px "Cairo", Tahoma, Arial, sans-serif';
+      ctx.fillText(continuationTitle, isRtl ? pageW - marginX - 6 : marginX + 6, cursorY);
+      cursorY += 22;
+    }
+  };
+
+  const ensureSpace = (neededHeight: number, continuationTitle?: string) => {
+    if (cursorY + neededHeight > maxBodyY) {
+      startFreshPage(continuationTitle);
+    }
+  };
+
+  // --- DRAW QUESTIONS SECTION BY SECTION ---
+  let globalQuestionNumber = 1;
 
   opts.sections.forEach((section, secIdx) => {
     if (!section.questions || section.questions.length === 0) return;
 
     const sectionMarks = Math.round(section.questions.length * section.pointsPerQuestion * 10) / 10;
-    const ord = ORDINAL_ARABIC[secIdx] || `رقم ${secIdx + 1}`;
+    const ord = ORDINAL_ARABIC[secIdx] || `${secIdx + 1}`;
+    const meta = QUESTION_TYPE_META[section.questionType];
+    const secInstr = lang === 'en' ? meta.instructionEn : section.instruction;
+    const secHeaderTitle =
+      lang === 'en' ? `Question ${secIdx + 1}: ${secInstr}` : `السؤال ${ord}: ${secInstr}`;
+    const continuationLabel =
+      lang === 'en' ? `Continued: Question ${secIdx + 1}` : `تابع السؤال ${ord}`;
 
-    ensureSpace(120);
+    ensureSpace(125);
 
-    // Section Header Bar
-    ctx.fillStyle = '#ecfdf5';
-    ctx.strokeStyle = '#059669';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.roundRect(marginX, cursorY, contentW, 56, 10);
-    ctx.fill();
-    ctx.stroke();
+    // Section Header Bar (Full Width Table Row)
+    const secHeaderH = 44;
+    ctx.fillStyle = theme.sectionBg;
+    ctx.strokeStyle = theme.sectionBorder;
+    ctx.lineWidth = 1.8;
+    ctx.fillRect(marginX, cursorY, contentW, secHeaderH);
+    ctx.strokeRect(marginX, cursorY, contentW, secHeaderH);
 
-    ctx.textAlign = 'right';
-    ctx.fillStyle = '#064e3b';
-    ctx.font = '900 23px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText(`السؤال ${ord}: ${section.instruction}`, pageW - marginX - 20, cursorY + 36);
+    // Marks badge cell on opposite end
+    const marksBoxW = 148;
+    const marksBoxX = isRtl ? marginX : pageW - marginX - marksBoxW;
+    ctx.strokeRect(marksBoxX, cursorY, marksBoxW, secHeaderH);
 
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#047857';
-    ctx.font = 'bold 20px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText(`(${formatMarksLabel(sectionMarks)})`, marginX + 20, cursorY + 36);
-    ctx.textAlign = 'right';
+    ctx.textAlign = isRtl ? 'right' : 'left';
+    ctx.fillStyle = theme.sectionText;
+    ctx.font = '900 20px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText(secHeaderTitle, isRtl ? pageW - marginX - 14 : marginX + 14, cursorY + 29);
 
-    cursorY += 80;
+    ctx.textAlign = 'center';
+    ctx.fillText(formatMarksLabel(sectionMarks, lang, useArDigits), marksBoxX + marksBoxW / 2, cursorY + 29);
 
-    section.questions.forEach((q, qIdx) => {
-      const qPrefix = `${qIdx + 1}- `;
-      ctx.font = 'bold 22px "Cairo", Tahoma, Arial, sans-serif';
-      const promptLines = wrapRtlLines(ctx, `${qPrefix}${q.prompt}`, contentW - 30);
+    cursorY += secHeaderH;
 
-      // Estimate height for clean pagination
-      const optCount = q.options?.length || 0;
-      const estHeight =
-        promptLines.length * 36 +
-        (optCount > 0 ? Math.ceil(optCount / 2) * 38 + 14 : 0) +
-        (section.questionType === 'essay' && !isAnswerKey ? 72 : 0) +
-        (isAnswerKey && q.correctAnswer ? 44 : 0) +
-        20;
+    // Helper to measure & draw a single question box cleanly inside (colX, colW)
+    const measureQuestionBlock = (q: ExamQuestion, qNum: number, boxW: number) => {
+      ctx.font = `bold ${qFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+      const qTitle = `${d(qNum)}- ${d(q.prompt)}`;
+      const promptLines = wrapLines(ctx, qTitle, boxW - 24);
 
-      ensureSpace(Math.min(estHeight, 360));
-
-      ctx.fillStyle = '#0f172a';
-      ctx.font = 'bold 22px "Cairo", Tahoma, Arial, sans-serif';
-      for (const line of promptLines) {
-        ensureSpace(40);
-        if (line) {
-          const suffix =
-            section.questionType === 'true_false' && line === promptLines[promptLines.length - 1]
-              ? '        (          )'
-              : '';
-          ctx.fillText(line + suffix, pageW - marginX - 10, cursorY);
+      const hasOpts = Boolean(q.options && q.options.length > 0);
+      const opts = q.options || [];
+      let optRowMode: '4col' | '2col' | '1col' = '1col';
+      if (hasOpts && section.questionType === 'mcq') {
+        if (columns === 1 && opts.length <= 4 && opts.every((o) => o.length <= 26)) {
+          optRowMode = '4col';
+        } else if (columns <= 2 && opts.length <= 4 && opts.every((o) => o.length <= 34)) {
+          optRowMode = '2col';
         }
-        cursorY += 36;
       }
 
-      // Options for MCQ / Ordering / Word Bank
-      if (q.options && q.options.length > 0) {
-        ctx.font = '20px "Cairo", Tahoma, Arial, sans-serif';
-        if (section.questionType === 'mcq' && q.options.length <= 4 && q.options.every((o) => o.length <= 28)) {
-          // Compact 2-column grid for short MCQ options
-          for (let i = 0; i < q.options.length; i += 2) {
-            ensureSpace(40);
-            const opt1 = `${OPTION_LETTERS[i] || i + 1}) ${q.options[i]}`;
-            const opt2 = q.options[i + 1] ? `${OPTION_LETTERS[i + 1] || i + 2}) ${q.options[i + 1]}` : '';
-            ctx.fillStyle = '#1e293b';
-            ctx.fillText(opt1, pageW - marginX - 42, cursorY);
-            if (opt2) {
-              ctx.fillText(opt2, pageW - marginX - contentW * 0.52, cursorY);
-            }
-            cursorY += 36;
-          }
+      const promptH = promptLines.length * lineStep + 14;
+      let optsH = 0;
+      if (hasOpts) {
+        if (optRowMode === '4col') {
+          optsH = Math.max(40, optLineStep + 14);
+        } else if (optRowMode === '2col') {
+          optsH = Math.ceil(opts.length / 2) * Math.max(36, optLineStep + 12);
         } else {
-          for (let i = 0; i < q.options.length; i++) {
-            const optText = `${OPTION_LETTERS[i] || i + 1}) ${q.options[i]}`;
-            const optLines = wrapRtlLines(ctx, optText, contentW - 60);
-            for (const ol of optLines) {
-              ensureSpace(36);
-              ctx.fillStyle = '#1e293b';
-              ctx.fillText(ol, pageW - marginX - 42, cursorY);
-              cursorY += 32;
-            }
-          }
+          optsH = opts.length * Math.max(32, optLineStep + 8);
         }
       }
 
-      // Matching right column items if provided
-      if (q.matchingRight && q.matchingRight.length > 0) {
-        ensureSpace(40);
-        ctx.fillStyle = '#334155';
-        ctx.font = '20px "Cairo", Tahoma, Arial, sans-serif';
-        ctx.fillText(`العمود (ب): ${q.matchingRight.join('   •   ')}`, pageW - marginX - 42, cursorY);
-        cursorY += 34;
+      const tfBarH = section.questionType === 'true_false' ? 38 : 0;
+      const matchH = q.matchingRight && q.matchingRight.length > 0 ? 34 : 0;
+      const essayH = section.questionType === 'essay' && !isAnswerKey ? 62 : 0;
+      const ansKeyNonMcqH =
+        isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false'
+          ? 36
+          : 0;
+
+      const totalH = promptH + optsH + tfBarH + matchH + essayH + ansKeyNonMcqH + 6;
+      return { promptLines, optRowMode, promptH, optsH, tfBarH, matchH, essayH, ansKeyNonMcqH, totalH };
+    };
+
+    const drawQuestionBlock = (
+      q: ExamQuestion,
+      qNum: number,
+      boxX: number,
+      boxY: number,
+      boxW: number,
+      measured: ReturnType<typeof measureQuestionBlock>
+    ) => {
+      // Draw subtle bordered card / table row
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1.2;
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(boxX, boxY, boxW, measured.totalH);
+      ctx.strokeRect(boxX, boxY, boxW, measured.totalH);
+
+      let y = boxY + Math.round(qFontSize * 1.2) + 4;
+      ctx.fillStyle = '#0f172a';
+      ctx.font = `bold ${qFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+      ctx.textAlign = isRtl ? 'right' : 'left';
+
+      for (const ln of measured.promptLines) {
+        if (ln) {
+          ctx.fillText(ln, isRtl ? boxX + boxW - 14 : boxX + 14, y);
+        }
+        y += lineStep;
       }
 
-      // Writing lines for essay questions in non-answer-key sheet
+      // True / False inline clean choice cells
+      if (section.questionType === 'true_false') {
+        const tfY = boxY + measured.promptH;
+        const tfH = measured.tfBarH;
+        const halfW = boxW / 2;
+        const ansClean = (q.correctAnswer || '').trim();
+        const isTrueAns = isAnswerKey && /^(صح|صواب|true|✓|✔|نعم)$/i.test(ansClean);
+        const isFalseAns = isAnswerKey && /^(خطأ|خطا|false|✗|✘|لا)$/i.test(ansClean);
+
+        const cell1X = isRtl ? boxX + halfW : boxX;
+        const cell2X = isRtl ? boxX : boxX + halfW;
+
+        ctx.fillStyle = isTrueAns ? '#bbf7d0' : '#f8fafc';
+        ctx.fillRect(cell1X, tfY, halfW, tfH);
+        ctx.strokeRect(cell1X, tfY, halfW, tfH);
+        ctx.fillStyle = isTrueAns ? '#065f46' : '#1e293b';
+        ctx.font = `${isTrueAns ? '900' : 'bold'} ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(lang === 'en' ? '(  ✓  )  True' : '(  ✓  )  صح', cell1X + halfW / 2, tfY + 25);
+
+        ctx.fillStyle = isFalseAns ? '#bbf7d0' : '#f8fafc';
+        ctx.fillRect(cell2X, tfY, halfW, tfH);
+        ctx.strokeRect(cell2X, tfY, halfW, tfH);
+        ctx.fillStyle = isFalseAns ? '#065f46' : '#1e293b';
+        ctx.font = `${isFalseAns ? '900' : 'bold'} ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        ctx.fillText(lang === 'en' ? '(  ✗  )  False' : '(  ✗  )  خطأ', cell2X + halfW / 2, tfY + 25);
+      }
+
+      // MCQ / WordBank / Ordering Options inside crisp bordered grid cells (just like Tahdeeri PDF!)
+      if (q.options && q.options.length > 0) {
+        const opts = q.options;
+        const optStartY = boxY + measured.promptH;
+        ctx.font = `${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+
+        if (measured.optRowMode === '4col') {
+          const cellW = boxW / opts.length;
+          const cellH = measured.optsH;
+          opts.forEach((opt, oIdx) => {
+            const cellX = isRtl ? boxX + boxW - (oIdx + 1) * cellW : boxX + oIdx * cellW;
+            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
+            ctx.fillRect(cellX, optStartY, cellW, cellH);
+            ctx.strokeStyle = '#94a3b8';
+            ctx.strokeRect(cellX, optStartY, cellW, cellH);
+
+            ctx.fillStyle = win ? '#065f46' : '#1e293b';
+            ctx.font = `${win ? '900' : '600'} ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+            ctx.textAlign = isRtl ? 'right' : 'left';
+            const labelStr = `(${letters[oIdx] || oIdx + 1}) ${d(opt)}`;
+            ctx.fillText(labelStr, isRtl ? cellX + cellW - 10 : cellX + 10, optStartY + Math.round(cellH * 0.65));
+          });
+        } else if (measured.optRowMode === '2col') {
+          const cellW = boxW / 2;
+          const rowH = Math.max(36, optLineStep + 12);
+          opts.forEach((opt, oIdx) => {
+            const row = Math.floor(oIdx / 2);
+            const col = oIdx % 2;
+            const cellY = optStartY + row * rowH;
+            const cellX = isRtl ? boxX + (1 - col) * cellW : boxX + col * cellW;
+            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
+            ctx.fillRect(cellX, cellY, cellW, rowH);
+            ctx.strokeStyle = '#94a3b8';
+            ctx.strokeRect(cellX, cellY, cellW, rowH);
+
+            ctx.fillStyle = win ? '#065f46' : '#1e293b';
+            ctx.font = `${win ? '900' : '600'} ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+            ctx.textAlign = isRtl ? 'right' : 'left';
+            const labelStr = `(${letters[oIdx] || oIdx + 1}) ${d(opt)}`;
+            ctx.fillText(labelStr, isRtl ? cellX + cellW - 10 : cellX + 10, cellY + Math.round(rowH * 0.66));
+          });
+        } else {
+          const rowH = Math.max(32, optLineStep + 8);
+          opts.forEach((opt, oIdx) => {
+            const cellY = optStartY + oIdx * rowH;
+            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
+            ctx.fillRect(boxX, cellY, boxW, rowH);
+            ctx.strokeStyle = '#94a3b8';
+            ctx.strokeRect(boxX, cellY, boxW, rowH);
+
+            ctx.fillStyle = win ? '#065f46' : '#1e293b';
+            ctx.font = `${win ? '900' : '600'} ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+            ctx.textAlign = isRtl ? 'right' : 'left';
+            ctx.fillText(
+              `(${letters[oIdx] || oIdx + 1}) ${d(opt)}`,
+              isRtl ? boxX + boxW - 14 : boxX + 14,
+              cellY + Math.round(rowH * 0.68)
+            );
+          });
+        }
+      }
+
+      if (q.matchingRight && q.matchingRight.length > 0) {
+        const mY = boxY + measured.promptH + measured.optsH + 22;
+        ctx.fillStyle = '#334155';
+        ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        ctx.textAlign = isRtl ? 'right' : 'left';
+        ctx.fillText(
+          `${lang === 'en' ? 'Column (B)' : 'العمود (ب)'}: ${q.matchingRight.map((r) => d(r)).join('  •  ')}`,
+          isRtl ? boxX + boxW - 14 : boxX + 14,
+          mY
+        );
+      }
+
       if (section.questionType === 'essay' && !isAnswerKey) {
-        ensureSpace(74);
+        const lStart = boxY + measured.promptH + 14;
         ctx.strokeStyle = '#cbd5e1';
         ctx.lineWidth = 1.2;
         for (let l = 0; l < 2; l++) {
           ctx.beginPath();
-          ctx.moveTo(marginX + 30, cursorY + 18 + l * 32);
-          ctx.lineTo(pageW - marginX - 30, cursorY + 18 + l * 32);
+          ctx.moveTo(boxX + 18, lStart + l * 26);
+          ctx.lineTo(boxX + boxW - 18, lStart + l * 26);
           ctx.stroke();
         }
-        cursorY += 68;
       }
 
-      // Show Answer Key if requested
-      if (isAnswerKey && q.correctAnswer) {
-        ensureSpace(44);
+      if (
+        isAnswerKey &&
+        q.correctAnswer &&
+        section.questionType !== 'mcq' &&
+        section.questionType !== 'true_false'
+      ) {
+        const aY = boxY + measured.totalH - 14;
         ctx.fillStyle = '#065f46';
-        ctx.font = 'bold 20px "Cairo", Tahoma, Arial, sans-serif';
-        const ansLines = wrapRtlLines(ctx, `✓ الإجابة: ${q.correctAnswer}`, contentW - 50);
-        for (const al of ansLines) {
-          ensureSpace(34);
-          ctx.fillText(al, pageW - marginX - 36, cursorY);
-          cursorY += 32;
-        }
+        ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        ctx.textAlign = isRtl ? 'right' : 'left';
+        ctx.fillText(
+          `${lang === 'en' ? '✓ Answer' : '✓ الإجابة'}: ${d(q.correctAnswer)}`,
+          isRtl ? boxX + boxW - 14 : boxX + 14,
+          aY
+        );
       }
+    };
 
-      cursorY += 14;
-    });
+    // Layout questions in 1, 2, or 3 columns
+    const gap = columns > 1 ? 10 : 0;
+    const colW = (contentW - gap * (columns - 1)) / columns;
 
-    cursorY += 16;
+    for (let i = 0; i < section.questions.length; i += columns) {
+      const rowSlice = section.questions.slice(i, i + columns);
+      const measuredList = rowSlice.map((q, cIdx) => measureQuestionBlock(q, globalQuestionNumber + cIdx, colW));
+      const rowMaxH = Math.max(...measuredList.map((m) => m.totalH));
+
+      ensureSpace(rowMaxH + 6, continuationLabel);
+
+      rowSlice.forEach((q, cIdx) => {
+        const colX = isRtl
+          ? pageW - marginX - (cIdx + 1) * colW - cIdx * gap
+          : marginX + cIdx * (colW + gap);
+        drawQuestionBlock(q, globalQuestionNumber + cIdx, colX, cursorY, colW, {
+          ...measuredList[cIdx],
+          totalH: rowMaxH,
+        });
+      });
+
+      globalQuestionNumber += rowSlice.length;
+      cursorY += rowMaxH + (columns > 1 ? 8 : 0);
+    }
+
+    cursorY += 18;
   });
 
+  // Optional Teacher Name ONLY if explicitly provided by manager (printed at end of last page)
+  if (hasTeacherName) {
+    ensureSpace(54);
+    ctx.textAlign = isRtl ? 'left' : 'right';
+    ctx.fillStyle = '#0f172a';
+    ctx.font = '900 19px "Cairo", Tahoma, Arial, sans-serif';
+    const teacherLabel =
+      lang === 'en' ? `Subject Teacher: ${opts.teacherName.trim()}` : `معلم/ة المادة: ${opts.teacherName.trim()}`;
+    ctx.fillText(teacherLabel, isRtl ? marginX + 12 : pageW - marginX - 12, cursorY + 26);
+  }
+
   // Footer on every page
-  const jpegPages: Array<{ jpegBytes: Uint8Array; width: number; height: number }> = [];
-  for (let i = 0; i < pageCanvases.length; i++) {
-    const pCanvas = pageCanvases[i];
+  pageCanvases.forEach((pCanvas, i) => {
     const pCtx = pCanvas.getContext('2d')!;
     pCtx.save();
-    pCtx.strokeStyle = '#e2e8f0';
-    pCtx.lineWidth = 1.5;
-    pCtx.beginPath();
-    pCtx.moveTo(marginX, pageH - 60);
-    pCtx.lineTo(pageW - marginX, pageH - 60);
-    pCtx.stroke();
+    pCtx.direction = isRtl ? 'rtl' : 'ltr';
+    pCtx.fillStyle = '#475569';
+    pCtx.font = 'bold 17px "Cairo", Tahoma, Arial, sans-serif';
 
-    pCtx.direction = 'rtl';
-    pCtx.fillStyle = '#64748b';
-    pCtx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
-    pCtx.textAlign = 'right';
-    pCtx.fillText(
-      `${opts.schoolName} • ${opts.subject} (${opts.grade})`,
-      pageW - marginX,
-      pageH - 28
-    );
-    pCtx.textAlign = 'left';
-    pCtx.fillText(`صفحة ${i + 1} من ${pageCanvases.length}`, marginX, pageH - 28);
+    const pageStr =
+      lang === 'en'
+        ? `Page ${i + 1} of ${pageCanvases.length}`
+        : `صفحة ${d(i + 1)} من ${d(pageCanvases.length)}`;
+    const nextStr =
+      i < pageCanvases.length - 1
+        ? lang === 'en'
+          ? 'Continued on next page'
+          : 'يتبع في الصفحة التالية'
+        : lang === 'en'
+        ? 'End of Questions'
+        : 'انتهت الأسئلة - مع تمنياتنا لكم بالتوفيق';
+
+    pCtx.textAlign = isRtl ? 'right' : 'left';
+    pCtx.fillText(pageStr, isRtl ? pageW - marginX : marginX, pageH - 42);
+
+    pCtx.textAlign = isRtl ? 'left' : 'right';
+    pCtx.fillText(nextStr, isRtl ? marginX : pageW - marginX, pageH - 42);
     pCtx.restore();
+  });
 
+  return pageCanvases;
+}
+
+export async function renderExamPreviewDataUrls(opts: ExamExportOptions): Promise<string[]> {
+  const canvases = await renderExamPagesToCanvases(opts);
+  return canvases.map((c) => c.toDataURL('image/jpeg', 0.88));
+}
+
+export async function createExamPdfBlob(opts: ExamExportOptions): Promise<{ blob: Blob; filename: string }> {
+  const pageCanvases = await renderExamPagesToCanvases(opts);
+  const jpegPages: Array<{ jpegBytes: Uint8Array; width: number; height: number }> = [];
+
+  for (const pCanvas of pageCanvases) {
     const jpegBlob = await new Promise<Blob>((resolve, reject) => {
       pCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed page conversion'))), 'image/jpeg', 0.9);
     });
     const arrBuf = await jpegBlob.arrayBuffer();
-    jpegPages.push({ jpegBytes: new Uint8Array(arrBuf), width: pageW, height: pageH });
+    jpegPages.push({ jpegBytes: new Uint8Array(arrBuf), width: pCanvas.width, height: pCanvas.height });
   }
 
-  const pdfBlob = buildPdfFromJpegPages(jpegPages);
-  const prefix = isAnswerKey ? 'نموذج_إجابة' : 'اختبار';
+  const blob = buildPdfFromJpegPages(jpegPages);
+  const prefix = opts.includeAnswers ? 'نموذج_إجابة' : 'اختبار';
   const filename = `${prefix}_${sanitizePart(opts.subject)}_${sanitizePart(opts.grade)}.pdf`;
-  triggerDownload(pdfBlob, filename);
+  return { blob, filename };
+}
+
+export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
+  const { blob, filename } = await createExamPdfBlob(opts);
+  triggerDownload(blob, filename);
+}
+
+export async function shareExamPdf(opts: ExamExportOptions): Promise<'shared' | 'downloaded'> {
+  const { blob, filename } = await createExamPdfBlob(opts);
+  try {
+    const file = new File([blob], filename, { type: 'application/pdf' });
+    if (typeof navigator !== 'undefined' && navigator.share && navigator.canShare?.({ files: [file] })) {
+      await navigator.share({
+        title: opts.includeAnswers ? `نموذج إجابة - ${opts.examTitle}` : opts.examTitle,
+        files: [file],
+      });
+      return 'shared';
+    }
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return 'shared';
+  }
+  triggerDownload(blob, filename);
+  return 'downloaded';
 }
 
 export function downloadExamWordDoc(opts: ExamExportOptions): void {
   const isAnswerKey = Boolean(opts.includeAnswers);
+  const lang: ExamLanguageMode = opts.language === 'en' ? 'en' : 'ar';
+  const isRtl = lang === 'ar';
+  const useArDigits = Boolean(opts.arabicDigits) && isRtl;
+  const d = (val: string | number) => formatDisplayDigits(val, useArDigits);
+  const letters = isRtl ? OPTION_LETTERS_AR : OPTION_LETTERS_EN;
+
   const esc = (s: string) =>
-    (s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;');
+    (s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   let sectionsHtml = '';
+  let qCounter = 1;
+
   opts.sections.forEach((section, secIdx) => {
     if (!section.questions.length) return;
     const sectionMarks = Math.round(section.questions.length * section.pointsPerQuestion * 10) / 10;
-    const ord = ORDINAL_ARABIC[secIdx] || `رقم ${secIdx + 1}`;
-    sectionsHtml += `
-      <div style="margin-top:18px;border:1.5px solid #059669;border-radius:8px;overflow:hidden;">
-        <div style="background:#ecfdf5;padding:8px 12px;font-weight:bold;color:#064e3b;border-bottom:1px solid #a7f3d0;">
-          <span>السؤال ${ord}: ${esc(section.instruction)}</span>
-          <span style="float:left;color:#047857;">(${esc(formatMarksLabel(sectionMarks))})</span>
-        </div>
-        <div style="padding:10px 14px;">`;
+    const ord = ORDINAL_ARABIC[secIdx] || d(secIdx + 1);
+    const meta = QUESTION_TYPE_META[section.questionType];
+    const secTitle = isRtl ? `السؤال ${ord}: ${section.instruction}` : `Question ${secIdx + 1}: ${meta.instructionEn}`;
 
-    section.questions.forEach((q, qIdx) => {
-      const suffix = section.questionType === 'true_false' ? ' &nbsp;&nbsp;&nbsp; ( &nbsp;&nbsp;&nbsp; )' : '';
-      sectionsHtml += `<p style="margin:8px 0 4px 0;font-weight:bold;">${qIdx + 1}- ${esc(q.prompt)}${suffix}</p>`;
-      if (q.options && q.options.length > 0) {
-        sectionsHtml += `<p style="margin:2px 18px 6px 0;color:#1e293b;">${q.options
-          .map((o, i) => `${OPTION_LETTERS[i] || i + 1}) ${esc(o)}`)
-          .join(' &nbsp;&nbsp;&nbsp; ')}</p>`;
+    sectionsHtml += `
+      <table style="width:100%;border-collapse:collapse;margin-top:14px;border:1.5px solid #334155;">
+        <tr style="background:#f1f5f9;">
+          <td style="padding:8px 12px;font-weight:bold;color:#0f172a;border:1px solid #64748b;">${esc(secTitle)}</td>
+          <td style="padding:8px 12px;font-weight:bold;color:#0f172a;border:1px solid #64748b;width:120px;text-align:center;">${esc(formatMarksLabel(sectionMarks, lang, useArDigits))}</td>
+        </tr>`;
+
+    section.questions.forEach((q) => {
+      const qNumStr = d(qCounter++);
+      sectionsHtml += `
+        <tr>
+          <td colspan="2" style="padding:8px 12px;border:1px solid #94a3b8;font-weight:bold;">
+            ${qNumStr}- ${esc(d(q.prompt))}
+          </td>
+        </tr>`;
+
+      if (section.questionType === 'true_false') {
+        const ansClean = (q.correctAnswer || '').trim();
+        const isT = isAnswerKey && /^(صح|صواب|true|✓|✔|نعم)$/i.test(ansClean);
+        const isF = isAnswerKey && /^(خطأ|خطا|false|✗|✘|لا)$/i.test(ansClean);
+        sectionsHtml += `
+          <tr>
+            <td colspan="2" style="padding:0;border:1px solid #94a3b8;">
+              <table style="width:100%;border-collapse:collapse;">
+                <tr>
+                  <td style="width:50%;padding:6px;text-align:center;border-left:1px solid #cbd5e1;${isT ? 'background:#bbf7d0;color:#065f46;font-weight:bold;' : ''}">( ✓ ) ${isRtl ? 'صح' : 'True'}</td>
+                  <td style="width:50%;padding:6px;text-align:center;${isF ? 'background:#bbf7d0;color:#065f46;font-weight:bold;' : ''}">( ✗ ) ${isRtl ? 'خطأ' : 'False'}</td>
+                </tr>
+              </table>
+            </td>
+          </tr>`;
+      } else if (q.options && q.options.length > 0) {
+        const cellW = Math.floor(100 / Math.min(4, q.options.length));
+        sectionsHtml += `
+          <tr>
+            <td colspan="2" style="padding:0;border:1px solid #94a3b8;">
+              <table style="width:100%;border-collapse:collapse;"><tr>`;
+        q.options.forEach((opt, oIdx) => {
+          const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+          sectionsHtml += `<td style="width:${cellW}%;padding:6px 8px;border:1px solid #cbd5e1;${
+            win ? 'background:#bbf7d0;color:#065f46;font-weight:bold;' : ''
+          }">(${letters[oIdx] || oIdx + 1}) ${esc(d(opt))}</td>`;
+        });
+        sectionsHtml += `</tr></table></td></tr>`;
       }
+
       if (q.matchingRight && q.matchingRight.length > 0) {
-        sectionsHtml += `<p style="margin:2px 18px 6px 0;color:#334155;">العمود (ب): ${q.matchingRight.map(esc).join(' • ')}</p>`;
+        sectionsHtml += `<tr><td colspan="2" style="padding:6px 14px;border:1px solid #cbd5e1;">${isRtl ? 'العمود (ب)' : 'Column (B)'}: ${q.matchingRight.map((r) => esc(d(r))).join(' • ')}</td></tr>`;
       }
+
       if (section.questionType === 'essay' && !isAnswerKey) {
-        sectionsHtml += `<p style="margin:8px 18px;color:#94a3b8;">................................................................................................</p>`;
+        sectionsHtml += `<tr><td colspan="2" style="padding:14px;border:1px solid #cbd5e1;color:#94a3b8;">................................................................................................</td></tr>`;
       }
-      if (isAnswerKey && q.correctAnswer) {
-        sectionsHtml += `<p style="margin:2px 18px 6px 0;color:#047857;font-weight:bold;">✓ الإجابة: ${esc(q.correctAnswer)}</p>`;
+
+      if (isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false') {
+        sectionsHtml += `<tr><td colspan="2" style="padding:6px 14px;background:#ecfdf5;color:#065f46;font-weight:bold;border:1px solid #94a3b8;">✓ ${isRtl ? 'الإجابة' : 'Answer'}: ${esc(d(q.correctAnswer))}</td></tr>`;
       }
     });
 
-    sectionsHtml += `</div></div>`;
+    sectionsHtml += `</table>`;
   });
 
+  let mirrorHtml = '';
+  if (opts.showMirrorCover && !isAnswerKey) {
+    const activeSecs = opts.sections.filter((s) => s.questions.length > 0);
+    if (activeSecs.length > 0) {
+      mirrorHtml = `
+        <table class="header-table" style="margin-bottom:14px;text-align:center;">
+          <tr style="background:#e2e8f0;font-weight:bold;">
+            <td>${isRtl ? 'السؤال' : 'Question'}</td>
+            <td>${isRtl ? 'الدرجة رقماً' : 'Mark'}</td>
+            <td>${isRtl ? 'الدرجة كتابة' : 'Written'}</td>
+            <td>${isRtl ? 'المصحح' : 'Grader'}</td>
+            <td>${isRtl ? 'المراجع' : 'Reviewer'}</td>
+          </tr>
+          ${activeSecs
+            .map((s, i) => {
+              const sm = Math.round(s.questions.length * s.pointsPerQuestion * 10) / 10;
+              return `<tr><td style="font-weight:bold;">${
+                isRtl ? `السؤال ${ORDINAL_ARABIC[i] || d(i + 1)} (${d(sm)})` : `Q${i + 1} (${sm})`
+              }</td><td></td><td></td><td></td><td></td></tr>`;
+            })
+            .join('')}
+          <tr style="background:#f1f5f9;font-weight:bold;">
+            <td>${isRtl ? `المجموع الكلي (${d(opts.totalMarks)})` : `Total (${opts.totalMarks})`}</td>
+            <td></td><td></td><td></td><td></td>
+          </tr>
+        </table>`;
+    }
+  }
+
   const hasTeacherName = Boolean(opts.teacherName && opts.teacherName.trim());
+  const periodText = opts.period?.trim() || opts.semester;
+
   const htmlDoc = `<!DOCTYPE html>
-<html dir="rtl" lang="ar">
+<html dir="${isRtl ? 'rtl' : 'ltr'}" lang="${lang}">
 <head>
 <meta charset="UTF-8" />
 <title>${esc(opts.examTitle)}</title>
 <style>
-  body { font-family: 'Cairo', 'Traditional Arabic', Tahoma, Arial, sans-serif; direction: rtl; color: #0f172a; line-height: 1.7; padding: 24px; }
-  .header-table { width: 100%; border-collapse: collapse; border: 2px solid #1e293b; margin-bottom: 16px; }
-  .header-table td { padding: 8px 12px; border: 1px solid #94a3b8; }
+  body { font-family: 'Cairo', 'Traditional Arabic', Tahoma, Arial, sans-serif; direction: ${isRtl ? 'rtl' : 'ltr'}; color: #0f172a; line-height: 1.6; padding: 20px; }
+  .header-table { width: 100%; border-collapse: collapse; border: 2px solid #1e293b; margin-bottom: 12px; }
+  .header-table td { padding: 7px 10px; border: 1px solid #64748b; }
 </style>
 </head>
 <body>
   <table class="header-table">
     <tr>
-      <td style="font-weight:bold;width:32%;">المملكة العربية السعودية<br/>وزارة التعليم<br/><span style="color:#065f46;">${esc(opts.schoolName)}</span></td>
-      <td style="text-align:center;font-weight:bold;font-size:18px;width:44%;">${esc(isAnswerKey ? `نموذج إجابة: ${opts.examTitle}` : opts.examTitle)}<br/><span style="font-size:13px;color:#475569;">${esc(opts.semester)}</span></td>
-      <td style="text-align:center;font-weight:bold;width:24%;">الدرجة الكلية: ${opts.totalMarks}<br/><span style="font-size:13px;color:#334155;">الزمن: ${esc(opts.durationMinutes)} دقيقة</span></td>
-    </tr>
-    <tr>
-      <td colspan="3" style="text-align:center;font-weight:bold;">المادة: ${esc(opts.subject)} &nbsp;&nbsp;|&nbsp;&nbsp; الصف الدراسي: ${esc(opts.grade)}</td>
+      <td style="font-weight:bold;width:36%;">
+        ${isRtl ? 'المملكة العربية السعودية<br/>وزارة التعليم' : 'Kingdom of Saudi Arabia<br/>Ministry of Education'}
+        ${opts.educationDept?.trim() ? `<br/>${esc(opts.educationDept.trim())}` : ''}
+        ${opts.educationOffice?.trim() ? `<br/>${esc(opts.educationOffice.trim())}` : ''}
+        ${opts.schoolName?.trim() ? `<br/><span style="color:#065f46;">${esc(opts.schoolName.trim())}</span>` : ''}
+      </td>
+      <td style="text-align:center;font-weight:bold;font-size:18px;width:34%;">
+        ${esc(isAnswerKey ? `${isRtl ? 'نموذج إجابة: ' : 'Answer Key: '}${opts.examTitle}` : opts.examTitle)}
+      </td>
+      <td style="font-weight:bold;width:30%;">
+        ${isRtl ? 'المادة' : 'Subject'}: ${esc(opts.subject)}<br/>
+        ${isRtl ? 'الصف' : 'Grade'}: ${esc(opts.grade)}<br/>
+        ${isRtl ? 'الزمن' : 'Time'}: ${esc(d(opts.durationMinutes))}<br/>
+        ${isRtl ? 'الفترة' : 'Term'}: ${esc(d(periodText))}
+      </td>
     </tr>
     ${
       !isAnswerKey
-        ? `<tr><td colspan="2">اسم الطالب: ....................................................</td><td>الفصل / الشعبة: ................</td></tr>`
-        : ''
-    }
-    ${
-      hasTeacherName
-        ? `<tr><td colspan="3" style="font-weight:bold;color:#334155;">معلم المادة: ${esc(opts.teacherName.trim())}</td></tr>`
+        ? `<tr>
+             <td colspan="2">${isRtl ? 'اسم الطالب:' : 'Student Name:'} ....................................................</td>
+             <td>${isRtl ? 'رقم الجلوس:' : 'Seat No.:'} ................ | ${isRtl ? `من ${d(opts.totalMarks)}` : `/ ${opts.totalMarks}`}</td>
+           </tr>`
         : ''
     }
   </table>
+  ${mirrorHtml}
   ${sectionsHtml}
+  ${
+    hasTeacherName
+      ? `<p style="margin-top:24px;text-align:${isRtl ? 'left' : 'right'};font-weight:bold;font-size:15px;">${
+          isRtl ? 'معلم/ة المادة:' : 'Subject Teacher:'
+        } ${esc(opts.teacherName.trim())}</p>`
+      : ''
+  }
 </body>
 </html>`;
 
@@ -617,8 +1261,18 @@ export function buildExamExportPayload(
     semester: string;
     durationMinutes: string;
     teacherName: string;
+    schoolName?: string;
+    educationDept?: string;
+    educationOffice?: string;
+    period?: string;
     config: SchoolConfig;
     includeAnswers?: boolean;
+    columns?: ExamColumnsCount;
+    fontSize?: ExamFontScale;
+    template?: ExamPaperTemplate;
+    language?: ExamLanguageMode;
+    arabicDigits?: boolean;
+    showMirrorCover?: boolean;
   }
 ): ExamExportOptions {
   const activeSections = sections.filter((s) => s.questions.length > 0);
@@ -633,13 +1287,22 @@ export function buildExamExportPayload(
     grade: meta.grade,
     subject: meta.subject,
     semester: meta.semester,
-    durationMinutes: meta.durationMinutes || '45',
+    durationMinutes: meta.durationMinutes || '45 دقيقة',
     teacherName: (meta.teacherName || '').trim(),
-    schoolName: meta.config.schoolName || 'مدرسة عبد الملك بن مروان',
+    schoolName: (meta.schoolName !== undefined ? meta.schoolName : meta.config.schoolName) || '',
+    educationDept: (meta.educationDept || '').trim(),
+    educationOffice: (meta.educationOffice || '').trim(),
+    period: (meta.period || '').trim(),
     platformTitle: meta.config.platformTitle || 'منصة البشير التعليمية',
     sections: activeSections,
     totalQuestions,
     totalMarks,
     includeAnswers: meta.includeAnswers,
+    columns: meta.columns || 1,
+    fontSize: meta.fontSize || 'medium',
+    template: meta.template || 'official',
+    language: meta.language || 'ar',
+    arabicDigits: Boolean(meta.arabicDigits),
+    showMirrorCover: Boolean(meta.showMirrorCover),
   };
 }

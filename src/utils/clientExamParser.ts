@@ -221,7 +221,7 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
     const cmapDict = new Map<string, string>();
     const streamContents: string[] = [];
 
-    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    const streamRegex = /stream(?:\r\n|\r|\n)([\s\S]*?)(?:\r\n|\r|\n)?endstream/g;
     let match: RegExpExecArray | null;
     while ((match = streamRegex.exec(latin1)) !== null) {
       const startIdx = match.index + match[0].indexOf(match[1]);
@@ -232,7 +232,9 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
       let decodedStr = '';
 
       if (/\/FlateDecode/i.test(headerContext)) {
-        const inflated = await inflateStreamBytes(rawSlice, 'deflate');
+        const inflated =
+          (await inflateStreamBytes(rawSlice, 'deflate')) ||
+          (await inflateStreamBytes(rawSlice, 'deflate-raw'));
         if (inflated) {
           decodedStr = new TextDecoder('latin1').decode(inflated);
         }
@@ -277,8 +279,11 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
       if (currentLine.trim()) lines.push(currentLine.trim());
     }
 
-    const joined = lines.join('\n').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim();
-    // Require meaningful Arabic/Latin letters so image-only PDFs aren't mistaken for text
+    const joined = lines
+      .join('\n')
+      .normalize('NFKC')
+      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+      .trim();
     const meaningfulChars = (joined.match(/[\u0600-\u06FFa-zA-Z]/g) || []).length;
     return meaningfulChars >= 20 ? joined : '';
   } catch (err) {
@@ -301,21 +306,21 @@ function detectSectionTypeHint(line: string): ExamQuestionType | null {
 }
 
 function isOptionLine(line: string): string | null {
-  const m = line.match(/^\s*(?:[\(\[]?\s*([أبجدهوa-dA-D])\s*[\)\.\-\:\/\]])\s+(.+)$/);
+  const m = line.match(/^\s*(?:[\(\[]?\s*([أابجدهوa-dA-D])\s*[\)\.\-\:\/\]])\s+(.+)$/);
   if (m) return m[2].trim();
   return null;
 }
 
 function extractInlineOptions(text: string): { prompt: string; options: string[] } {
-  const splitMatch = text.match(/(?:^|\s)[أا]\s*[\)\.\-\:]\s*.+?\s+ب\s*[\)\.\-\:]\s*.+/);
-  if (!splitMatch) return { prompt: text.trim(), options: [] };
-  const idx = text.search(/\s+[أا]\s*[\)\.\-\:]\s*/);
-  if (idx <= 3) return { prompt: text.trim(), options: [] };
+  const idx = text.search(/\s+[\(\[]?[أا]\s*[\)\.\-\:\]]\s+/);
+  if (idx <= 3 || !/\s+[\(\[]?ب\s*[\)\.\-\:\]]\s+/.test(text.slice(idx))) {
+    return { prompt: text.trim(), options: [] };
+  }
   const promptPart = text.slice(0, idx).trim();
   const optsPart = text.slice(idx).trim();
   const opts = optsPart
-    .split(/\s+(?=[أابجدهو]\s*[\)\.\-\:])/)
-    .map((o) => o.replace(/^[أابجدهو]\s*[\)\.\-\:]\s*/, '').trim())
+    .split(/\s+(?=[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s+)/)
+    .map((o) => o.replace(/^[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s*/, '').trim())
     .filter(Boolean);
   return opts.length >= 2 ? { prompt: promptPart, options: opts } : { prompt: text.trim(), options: [] };
 }
@@ -329,17 +334,17 @@ function classifyQuestion(
     const normalizedOpts = options.map((o) => o.trim());
     if (
       normalizedOpts.length === 2 &&
-      normalizedOpts.some((o) => /^(صح|صواب|true)$/i.test(o)) &&
-      normalizedOpts.some((o) => /^(خطأ|خطا|false)$/i.test(o))
+      normalizedOpts.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o)) &&
+      normalizedOpts.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o))
     ) {
       return 'true_false';
     }
-    return 'mcq';
+    return sectionHint === 'word_bank' ? 'word_bank' : 'mcq';
   }
   if (/(صح|صواب)\s*[/\\أو]*\s*(خطأ|خطا)|\(\s*[✓✗✔✘]?\s*\)\s*$/i.test(prompt)) {
     return 'true_false';
   }
-  if (sectionHint) return sectionHint;
+  if (sectionHint && sectionHint !== 'mcq') return sectionHint;
   if (/_{3,}|\.{4,}|…{2,}|أكمل/.test(prompt)) return 'fill_blank';
   if (/^(رتب|ما ترتيب)/.test(prompt)) return 'ordering';
   if (/^(صل|طابق|زاوج)/.test(prompt)) return 'matching';
@@ -347,12 +352,35 @@ function classifyQuestion(
   return 'essay';
 }
 
+function resolveCleanAnswer(qType: ExamQuestionType, rawAnswer: string, options: string[]): string {
+  const clean = rawAnswer.normalize('NFKC').trim();
+  if (!clean) return '';
+  if (qType === 'true_false') {
+    if (/^(صح|صواب|true|t|✓|✔|نعم)$/i.test(clean)) return 'صح';
+    if (/^(خطأ|خطا|false|f|✗|✘|لا)$/i.test(clean)) return 'خطأ';
+  }
+  if (qType === 'mcq' && options.length >= 2) {
+    const letter = clean.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+    const map: Record<string, number> = {
+      أ: 0, ا: 0, a: 0, '1': 0,
+      ب: 1, b: 1, '2': 1,
+      ج: 2, c: 2, '3': 2,
+      د: 3, d: 3, '4': 3,
+    };
+    if (letter in map && options[map[letter]]) {
+      return options[map[letter]];
+    }
+    return clean.replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim();
+  }
+  return clean;
+}
+
 /**
  * Parses raw Arabic/English document text into structured, deduplicated ExamQuestions
  * supporting 185-300+ questions cleanly in the browser when offline or on static hosting.
  */
 export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
-  const lines = normalizeDigits(rawText)
+  const lines = normalizeDigits(rawText.normalize('NFKC'))
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
@@ -369,22 +397,32 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
   const flushCurrent = () => {
     const cleanPrompt = currentPrompt.trim();
     if (cleanPrompt.length >= 6) {
-      const { prompt: finalPrompt, options: inlineOpts } =
+      const { prompt: extractedPrompt, options: extractedOpts } =
         currentOptions.length === 0 ? extractInlineOptions(cleanPrompt) : { prompt: cleanPrompt, options: currentOptions };
-      const dedupeKey = `${finalPrompt}::${inlineOpts.join('|')}`
+      const qType = classifyQuestion(extractedPrompt, extractedOpts, currentHint);
+      const finalOptions = qType === 'true_false' ? [] : extractedOpts;
+      const finalPrompt =
+        qType === 'true_false'
+          ? extractedPrompt
+              .replace(/\(\s*[✓✗✔✘]?\s*\)\s*$/g, '')
+              .replace(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/gi, '')
+              .trim()
+          : extractedPrompt;
+
+      const dedupeKey = `${finalPrompt}::${finalOptions.join('|')}`
         .replace(/[\u064B-\u065F\u0670]/g, '')
         .replace(/\s+/g, ' ')
         .trim()
         .toLowerCase();
-      if (!seen.has(dedupeKey)) {
+      if (!seen.has(dedupeKey) && finalPrompt.length >= 4) {
         seen.add(dedupeKey);
-        const qType = classifyQuestion(finalPrompt, inlineOpts, currentHint);
+        const cleanAns = resolveCleanAnswer(qType, currentAnswer, finalOptions);
         results.push({
           id: `q_${Date.now()}_${results.length}_${Math.random().toString(36).slice(2, 6)}`,
           questionType: qType,
           prompt: finalPrompt,
-          options: inlineOpts.length > 0 ? inlineOpts : undefined,
-          correctAnswer: currentAnswer.trim() || undefined,
+          options: finalOptions.length > 0 ? finalOptions : undefined,
+          correctAnswer: cleanAns || undefined,
           sourceNumber: currentSourceNumber,
         });
       }
@@ -396,7 +434,6 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
   };
 
   for (const line of lines) {
-    // Check if it's a section title
     const hint = detectSectionTypeHint(line);
     if (hint && !/^\d+/.test(line) && line.length < 95 && !line.includes('؟')) {
       flushCurrent();
@@ -404,21 +441,18 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       continue;
     }
 
-    // Check answer line
     const ansMatch = line.match(/^(?:الإجابة|الجواب|الحل|الإجابة الصحيحة|Answer)\s*[:\-]\s*(.+)$/i);
     if (ansMatch && currentPrompt) {
       currentAnswer = ansMatch[1].trim();
       continue;
     }
 
-    // Check option line
     const optVal = isOptionLine(line);
     if (optVal && currentPrompt) {
       currentOptions.push(optVal);
       continue;
     }
 
-    // Check numbered question start: 1- / 1. / (1) / س1: / Q1.
     const numMatch = line.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
     if (numMatch) {
       flushCurrent();
@@ -427,7 +461,6 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       continue;
     }
 
-    // Bullet or standalone question ending with ؟ or ?
     if (/^[•\-\*]\s+/.test(line) && (line.includes('؟') || line.includes('?') || line.length > 20)) {
       flushCurrent();
       currentPrompt = line.replace(/^[•\-\*]\s+/, '').trim();
@@ -439,7 +472,6 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       continue;
     }
 
-    // Continuation line of active question
     if (currentPrompt) {
       if ((line.endsWith('؟') || line.endsWith('?')) && currentPrompt.length > 25 && currentOptions.length === 0) {
         flushCurrent();

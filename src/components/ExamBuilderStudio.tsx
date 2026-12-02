@@ -9,9 +9,15 @@ import {
 import {
   QUESTION_TYPE_META,
   ExamSectionSelection,
+  ExamColumnsCount,
+  ExamFontScale,
+  ExamPaperTemplate,
+  ExamLanguageMode,
   buildExamExportPayload,
   downloadExamPdf,
+  shareExamPdf,
   downloadExamWordDoc,
+  renderExamPreviewDataUrls,
 } from '../utils/examExport';
 import {
   extractTextFromDocxFileBrowser,
@@ -47,6 +53,11 @@ import {
   FolderOpen,
   StopCircle,
   FileDown,
+  Share2,
+  SlidersHorizontal,
+  Columns3,
+  Type as TypeIcon,
+  Palette,
 } from 'lucide-react';
 
 interface ExamBuilderStudioProps {
@@ -84,6 +95,34 @@ const TYPE_ICONS: Record<ExamQuestionType, React.ReactNode> = {
   ordering: <ListOrdered className="w-6 h-6 text-sky-600" />,
   word_bank: <Package className="w-6 h-6 text-amber-700" />,
 };
+
+const TEMPLATE_OPTIONS: Array<{
+  id: ExamPaperTemplate;
+  label: string;
+  headerBg: string;
+  accentBar: string;
+  frameBorder: string;
+}> = [
+  { id: 'modern', label: 'حديث', headerBg: 'bg-slate-900', accentBar: 'bg-sky-500', frameBorder: 'border-slate-300' },
+  { id: 'classic', label: 'كلاسيكي', headerBg: 'bg-slate-200', accentBar: 'bg-slate-700', frameBorder: 'border-slate-700' },
+  { id: 'simple', label: 'بسيط', headerBg: 'bg-white border-b border-slate-300', accentBar: 'bg-slate-400', frameBorder: 'border-slate-300' },
+  { id: 'blue', label: 'أزرق', headerBg: 'bg-blue-900', accentBar: 'bg-blue-500', frameBorder: 'border-blue-400' },
+  { id: 'green', label: 'أخضر', headerBg: 'bg-emerald-900', accentBar: 'bg-emerald-500', frameBorder: 'border-emerald-400' },
+  { id: 'official', label: 'رسمي', headerBg: 'bg-emerald-50 border-b-2 border-slate-700', accentBar: 'bg-emerald-700', frameBorder: 'border-slate-800' },
+];
+
+const FONT_SIZE_OPTIONS: Array<{ id: ExamFontScale; label: string }> = [
+  { id: 'small', label: 'صغير' },
+  { id: 'medium', label: 'متوسط' },
+  { id: 'large', label: 'كبير' },
+  { id: 'huge', label: 'ضخم' },
+];
+
+const COLUMN_OPTIONS: Array<{ id: ExamColumnsCount; label: string }> = [
+  { id: 1, label: 'عمود واحد' },
+  { id: 2, label: 'عمودين' },
+  { id: 3, label: '٣ أعمدة' },
+];
 
 const LOCAL_EXAM_BANKS_KEY = 'al_basheer_exam_banks_cache_v1';
 
@@ -171,16 +210,32 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const [shuffleSeed, setShuffleSeed] = useState<number>(1);
   const [isRandomOrder, setIsRandomOrder] = useState<boolean>(false);
 
-  // Exam Metadata for Official Exam Sheet (Teacher name stays empty unless manager enters it)
-  const [examTitle, setExamTitle] = useState<string>('اختبار دوري');
-  const [examSemester, setExamSemester] = useState<string>('الفصل الدراسي الثاني ١٤٤٨ هـ');
-  const [examDuration, setExamDuration] = useState<string>('45');
+  // Exam Sheet Metadata & Official Formatting Controls (Tahdeeri Parity)
+  // Teacher name MUST stay empty unless manager explicitly enters it
+  const [showMirrorCover, setShowMirrorCover] = useState<boolean>(false);
+  const [examSchoolName, setExamSchoolName] = useState<string>(config.schoolName || '');
+  const [examEducationDept, setExamEducationDept] = useState<string>('');
+  const [examEducationOffice, setExamEducationOffice] = useState<string>('');
+  const [examGradeOverride, setExamGradeOverride] = useState<string>('');
+  const [examTitle, setExamTitle] = useState<string>('ورقة عمل');
+  const [examPeriod, setExamPeriod] = useState<string>('الأول ١٤٤٨');
+  const [examDuration, setExamDuration] = useState<string>('ساعتان');
   const [examTeacherName, setExamTeacherName] = useState<string>('');
+  const [arabicDigits, setArabicDigits] = useState<boolean>(true);
 
-  // Modals & Status
+  // PDF Layout & Design Settings (shared live with "معاينة PDF" modal)
+  const [pdfColumns, setPdfColumns] = useState<ExamColumnsCount>(1);
+  const [pdfFontSize, setPdfFontSize] = useState<ExamFontScale>('medium');
+  const [pdfTemplate, setPdfTemplate] = useState<ExamPaperTemplate>('official');
+  const [pdfLanguage, setPdfLanguage] = useState<ExamLanguageMode>('ar');
+
+  // Modals & Live Preview State
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [previewShowAnswers, setPreviewShowAnswers] = useState(false);
+  const [previewPageUrls, setPreviewPageUrls] = useState<string[]>([]);
+  const [isRenderingPreview, setIsRenderingPreview] = useState(false);
+
   const [inspectBankId, setInspectBankId] = useState<string | null>(null);
   const [inspectTypeFilter, setInspectTypeFilter] = useState<string>('all');
   const [inspectSearch, setInspectSearch] = useState<string>('');
@@ -244,7 +299,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     void fetchBanksFromServer();
   }, [managerCode]);
 
-  // Filter banks available for the Builder dropdown
   const filteredBuilderBanks = useMemo(() => {
     if (builderGradeFilter === 'الكل') return banks;
     return banks.filter((b) => b.grade === builderGradeFilter);
@@ -258,7 +312,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     );
   }, [filteredBuilderBanks, selectedBankId]);
 
-  // Keep selectedBankId synchronized when grade filter changes
   useEffect(() => {
     if (filteredBuilderBanks.length > 0) {
       if (!filteredBuilderBanks.some((b) => b.id === selectedBankId)) {
@@ -267,7 +320,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }
   }, [filteredBuilderBanks, selectedBankId]);
 
-  // Group available questions in activeBank by type
   const availableByType = useMemo(() => {
     const map: Record<ExamQuestionType, ExamQuestion[]> = {
       mcq: [],
@@ -286,7 +338,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     return map;
   }, [activeBank]);
 
-  // When switching to a different bank, initialize smart counts based on what exists in that bank
   useEffect(() => {
     if (!activeBank) return;
     setTypeCounts((prev) => {
@@ -305,10 +356,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       }
       return next;
     });
-    setExamTitle(`اختبار مادة ${activeBank.subject}`);
+    setExamGradeOverride(activeBank.grade);
   }, [activeBank?.id]);
 
-  // Compute selected questions deterministically (or deterministically shuffled via shuffleSeed)
   const selectedSections: ExamSectionSelection[] = useMemo(() => {
     const seededSort = (arr: ExamQuestion[], seedOffset: number) => {
       if (!isRandomOrder) return arr;
@@ -361,6 +411,70 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     [selectedSections]
   );
 
+  // Live PDF Preview Auto-Regeneration whenever preview modal is open or any PDF layout toggle changes!
+  useEffect(() => {
+    if (!previewModalOpen || !activeBank || selectedSections.length === 0) return;
+    let cancelled = false;
+    setIsRenderingPreview(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const payload = buildExamExportPayload(selectedSections, {
+          examTitle: examTitle.trim() || `اختبار مادة ${activeBank.subject}`,
+          grade: examGradeOverride.trim() || activeBank.grade,
+          subject: activeBank.subject,
+          semester: examPeriod,
+          period: examPeriod,
+          durationMinutes: examDuration,
+          teacherName: examTeacherName,
+          schoolName: examSchoolName,
+          educationDept: examEducationDept,
+          educationOffice: examEducationOffice,
+          config,
+          includeAnswers: previewShowAnswers,
+          columns: pdfColumns,
+          fontSize: pdfFontSize,
+          template: pdfTemplate,
+          language: pdfLanguage,
+          arabicDigits,
+          showMirrorCover,
+        });
+        const urls = await renderExamPreviewDataUrls(payload);
+        if (!cancelled) {
+          setPreviewPageUrls(urls);
+        }
+      } catch (err) {
+        console.warn('Preview render warning:', err);
+      } finally {
+        if (!cancelled) setIsRenderingPreview(false);
+      }
+    }, 80);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    previewModalOpen,
+    previewShowAnswers,
+    pdfColumns,
+    pdfFontSize,
+    pdfTemplate,
+    pdfLanguage,
+    arabicDigits,
+    showMirrorCover,
+    examTitle,
+    examPeriod,
+    examDuration,
+    examTeacherName,
+    examSchoolName,
+    examEducationDept,
+    examEducationOffice,
+    examGradeOverride,
+    selectedSections,
+    activeBank?.id,
+  ]);
+
   const handleFilesSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const list = Array.from(e.target.files || []);
     if (list.length === 0) return;
@@ -368,6 +482,86 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     if (!importTitle.trim() && list[0]) {
       setImportTitle(list[0].name.replace(/\.[^.]+$/, ''));
     }
+  };
+
+  const runBrowserExtractionFallback = async (
+    combinedRawText: string
+  ): Promise<ExamQuestionBank> => {
+    setExtractProgress({
+      stepCurrent: 1,
+      stepTotal: 3,
+      totalExtracted: 0,
+      bankId: '',
+      statusLabel: 'جارٍ قراءة واستخراج الأسئلة مباشرة...',
+    });
+
+    let localText = combinedRawText;
+    let hasUnreadableImages = false;
+
+    for (const file of selectedFiles) {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.docx')) {
+        const docxTxt = await extractTextFromDocxFileBrowser(file);
+        if (docxTxt) localText = localText ? `${localText}\n\n${docxTxt}` : docxTxt;
+      } else if (lower.endsWith('.pdf')) {
+        const pdfTxt = await extractTextFromPdfFileBrowser(file);
+        if (pdfTxt) {
+          localText = localText ? `${localText}\n\n${pdfTxt}` : pdfTxt;
+        } else {
+          hasUnreadableImages = true;
+        }
+      } else if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lower)) {
+        hasUnreadableImages = true;
+      }
+    }
+
+    if (!localText.trim()) {
+      throw new Error(
+        hasUnreadableImages
+          ? 'الملف المرفوع عبارة عن صور ممسوحة ضوئياً ويحتاج لخادم الذكاء الاصطناعي. يمكنك رفع ملف Word (.docx) أو PDF نصي أو لصق الأسئلة.'
+          : 'لم يتم العثور على نص مقروء داخل الملف. تأكد من سلامة الملف أو الصق النص مباشرة.'
+      );
+    }
+
+    setExtractProgress({
+      stepCurrent: 2,
+      stepTotal: 3,
+      totalExtracted: 0,
+      bankId: '',
+      statusLabel: 'جارٍ تصنيف الأسئلة ووضع كل سؤال في قسمه الصحيح...',
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    const extractedQs = parseQuestionsFromText(localText);
+    if (extractedQs.length === 0) {
+      throw new Error('لم يتم التعرف على أسئلة واضحة داخل الملف. تأكد من ترقيم الأسئلة ثم أعد المحاولة.');
+    }
+
+    const cleanTitle =
+      importTitle.trim() ||
+      (selectedFiles[0]?.name || '').replace(/\.[^.]+$/, '') ||
+      `بنك أسئلة ${importSubject} - ${importGrade}`;
+
+    const bank: ExamQuestionBank = {
+      id: `bank_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      title: cleanTitle,
+      grade: importGrade,
+      subject: importSubject,
+      sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      questions: extractedQs,
+      extractionComplete: true,
+    };
+
+    setBanks((prev) => {
+      const updated = [bank, ...prev];
+      syncLocalCache(updated);
+      return updated;
+    });
+    setSelectedBankId(bank.id);
+    setBuilderGradeFilter('الكل');
+    return bank;
   };
 
   const handleStartAiExtraction = async (e: React.FormEvent) => {
@@ -391,7 +585,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         stepTotal: 1,
         totalExtracted: 0,
         bankId: '',
-        statusLabel: 'جارٍ قراءة الملف وتجهيز دفعات الاستخراج بالذكاء الاصطناعي...',
+        statusLabel: 'جارٍ قراءة الملف وتجهيز الاستخراج السريع بالذكاء الاصطناعي...',
       });
 
       const payloadFiles: Array<{ fileName: string; mimeType: string; base64Data: string }> = [];
@@ -408,7 +602,13 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           const b64 = await readFileAsBase64(file);
           payloadFiles.push({
             fileName: file.name,
-            mimeType: file.type || (lower.endsWith('.pdf') ? 'application/pdf' : lower.endsWith('.docx') ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'application/octet-stream'),
+            mimeType:
+              file.type ||
+              (lower.endsWith('.pdf')
+                ? 'application/pdf'
+                : lower.endsWith('.docx')
+                ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                : 'application/octet-stream'),
             base64Data: b64,
           });
         }
@@ -438,83 +638,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         startParsed = { isStaticHost: true, data: null };
       }
 
-      // If running on static hosting (e.g., Netlify) without a Node backend, parse files directly in browser
       let latestBank: ExamQuestionBank;
       if (!startRes || startParsed.isStaticHost) {
-        setExtractProgress({
-          stepCurrent: 1,
-          stepTotal: 3,
-          totalExtracted: 0,
-          bankId: '',
-          statusLabel: 'جاري قراءة واستخراج الأسئلة مباشرة في المتصفح بدون تعليق...',
-        });
-
-        let localText = combinedRawText;
-        let hasUnreadableImages = false;
-
-        for (const file of selectedFiles) {
-          const lower = file.name.toLowerCase();
-          if (lower.endsWith('.docx')) {
-            const docxTxt = await extractTextFromDocxFileBrowser(file);
-            if (docxTxt) localText = localText ? `${localText}\n\n${docxTxt}` : docxTxt;
-          } else if (lower.endsWith('.pdf')) {
-            const pdfTxt = await extractTextFromPdfFileBrowser(file);
-            if (pdfTxt) {
-              localText = localText ? `${localText}\n\n${pdfTxt}` : pdfTxt;
-            } else {
-              hasUnreadableImages = true;
-            }
-          } else if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(lower)) {
-            hasUnreadableImages = true;
-          }
-        }
-
-        if (!localText.trim()) {
-          throw new Error(
-            hasUnreadableImages
-              ? 'الملف المرفوع عبارة عن صور ممسوحة ضوئياً ويحتاج لخادم الذكاء الاصطناعي الكامل. على رابط Netlify الثابت يمكنك رفع ملف Word (.docx) أو PDF نصي أو لصق نص الأسئلة وسيتم استخراجها فوراً.'
-              : 'لم يتم العثور على نص مقروء داخل الملف. جرب حفظ الملف بصيغة Word (.docx) أو لصق الأسئلة مباشرة.'
-          );
-        }
-
-        setExtractProgress({
-          stepCurrent: 2,
-          stepTotal: 3,
-          totalExtracted: 0,
-          bankId: '',
-          statusLabel: 'جاري تحليل وتصنيف الأسئلة واستخراج الخيارات...',
-        });
-
-        await new Promise((r) => setTimeout(r, 30));
-        const extractedQs = parseQuestionsFromText(localText);
-        if (extractedQs.length === 0) {
-          throw new Error('لم يتم التعرف على أسئلة واضحة داخل الملف. تأكد من ترقيم الأسئلة ثم أعد المحاولة.');
-        }
-
-        const cleanTitle =
-          importTitle.trim() ||
-          (selectedFiles[0]?.name || '').replace(/\.[^.]+$/, '') ||
-          `بنك أسئلة ${importSubject} - ${importGrade}`;
-
-        latestBank = {
-          id: `bank_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-          title: cleanTitle,
-          grade: importGrade,
-          subject: importSubject,
-          sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-          questions: extractedQs,
-          extractionComplete: true,
-        };
-
-        setBanks((prev) => {
-          const updated = [latestBank, ...prev];
-          syncLocalCache(updated);
-          return updated;
-        });
-        setSelectedBankId(latestBank.id);
-        setBuilderGradeFilter('الكل');
+        latestBank = await runBrowserExtractionFallback(combinedRawText);
       } else {
         if (!startRes.ok) {
           throw new Error(startParsed.data?.error || 'تعذر بدء استخراج الأسئلة من الملف.');
@@ -525,6 +651,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
         const jobId: string = startParsed.data.jobId;
         const newBankId: string = startParsed.data.bankId;
+        const mode: string = startParsed.data.mode || 'file_iterative';
         latestBank = startParsed.data.bank;
         let stepTotal: number = startParsed.data.totalStepsEstimated || 1;
 
@@ -536,55 +663,120 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         setSelectedBankId(newBankId);
         setBuilderGradeFilter('الكل');
 
-        let hasMore = true;
-        let stepCurrent = 0;
-
-        while (hasMore && !cancelExtractionRef.current) {
-          setExtractProgress({
-            stepCurrent,
-            stepTotal,
-            totalExtracted: latestBank.questions?.length || 0,
-            bankId: newBankId,
-            statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
-          });
-
-          const batchRes = await fetch('/api/exams/extract-next-batch', {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-manager-code': managerCode,
-            },
-            body: JSON.stringify({ jobId }),
-          });
-
-          const batchParsed = await safeReadJsonResponse(batchRes);
-          if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
-            throw new Error(
-              batchParsed.data?.error ||
-                `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
+        if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
+          // Run deterministic chunks 2-at-a-time in parallel for ultra-fast extraction!
+          let completedCount = 0;
+          const concurrency = 2;
+          for (let startIdx = 0; startIdx < stepTotal && !cancelExtractionRef.current; startIdx += concurrency) {
+            const batchIndices = Array.from(
+              { length: Math.min(concurrency, stepTotal - startIdx) },
+              (_, k) => startIdx + k
             );
+
+            setExtractProgress({
+              stepCurrent: completedCount,
+              stepTotal,
+              totalExtracted: latestBank.questions?.length || 0,
+              bankId: newBankId,
+              statusLabel: `الذكاء الاصطناعي يستخرج الدفعات السريعة (${completedCount + 1} من ${stepTotal})...`,
+            });
+
+            const responses = await Promise.all(
+              batchIndices.map(async (bIdx) => {
+                const batchRes = await fetch('/api/exams/extract-next-batch', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-manager-code': managerCode,
+                  },
+                  body: JSON.stringify({ jobId, batchIndex: bIdx }),
+                });
+                const batchParsed = await safeReadJsonResponse(batchRes);
+                return { batchRes, batchParsed };
+              })
+            );
+
+            for (const { batchRes, batchParsed } of responses) {
+              if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
+                throw new Error(
+                  batchParsed.data?.error ||
+                    `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
+                );
+              }
+              latestBank = batchParsed.data.bank;
+              completedCount = Number(batchParsed.data.stepCurrent || completedCount + 1);
+              stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+            }
+
+            setBanks((prev) => {
+              const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
+              syncLocalCache(updated);
+              return updated;
+            });
+
+            setExtractProgress({
+              stepCurrent: completedCount,
+              stepTotal,
+              totalExtracted: latestBank.questions?.length || 0,
+              bankId: newBankId,
+              statusLabel:
+                completedCount < stepTotal
+                  ? `تم استخراج وتصنيف ${latestBank.questions?.length || 0} سؤالاً...`
+                  : `اكتمل استخراج جميع الأسئلة (${latestBank.questions?.length || 0} سؤالاً)!`,
+            });
           }
+        } else {
+          // Iterative continuation loop (for single chunk or scanned PDF)
+          let hasMore = true;
+          let stepCurrent = 0;
 
-          latestBank = batchParsed.data.bank;
-          hasMore = Boolean(batchParsed.data.hasMore);
-          stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
-          stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+          while (hasMore && !cancelExtractionRef.current) {
+            setExtractProgress({
+              stepCurrent,
+              stepTotal,
+              totalExtracted: latestBank.questions?.length || 0,
+              bankId: newBankId,
+              statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
+            });
 
-          setBanks((prev) => {
-            const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
-            syncLocalCache(updated);
-            return updated;
-          });
+            const batchRes = await fetch('/api/exams/extract-next-batch', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-manager-code': managerCode,
+              },
+              body: JSON.stringify({ jobId }),
+            });
 
-          setExtractProgress({
-            stepCurrent,
-            stepTotal,
-            totalExtracted: latestBank.questions?.length || 0,
-            bankId: newBankId,
-            statusLabel: hasMore
-              ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جاري إكمال البقية دون تعليق`
-              : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
-          });
+            const batchParsed = await safeReadJsonResponse(batchRes);
+            if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
+              throw new Error(
+                batchParsed.data?.error ||
+                  `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
+              );
+            }
+
+            latestBank = batchParsed.data.bank;
+            hasMore = Boolean(batchParsed.data.hasMore);
+            stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
+            stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+
+            setBanks((prev) => {
+              const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
+              syncLocalCache(updated);
+              return updated;
+            });
+
+            setExtractProgress({
+              stepCurrent,
+              stepTotal,
+              totalExtracted: latestBank.questions?.length || 0,
+              bankId: newBankId,
+              statusLabel: hasMore
+                ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جارٍ إكمال البقية`
+                : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
+            });
+          }
         }
       }
 
@@ -600,7 +792,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           finalCount > 0
             ? cancelExtractionRef.current
               ? `تم إيقاف الاستخراج وحفظ ${finalCount} سؤالاً في بنك «${latestBank.title}».`
-              : `تم استخراج وحفظ ${finalCount} سؤالاً بنجاح لصف (${latestBank.grade} - ${latestBank.subject})! يمكنك الآن اختيار الأسئلة وتنزيل الاختبار.`
+              : `تم استخراج وتصنيف ${finalCount} سؤالاً بدقة لصف (${latestBank.grade} - ${latestBank.subject})!`
             : 'لم يتم العثور على أسئلة واضحة داخل الملف. تأكد من وضوح النص وحاول مرة أخرى.',
       });
 
@@ -661,9 +853,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         method: 'DELETE',
         headers: { 'x-manager-code': managerCode },
       });
-    } catch {
-      // Already deleted locally on static hosts
-    }
+    } catch {}
   };
 
   const handleDeleteQuestionFromBank = async (bank: ExamQuestionBank, qId: string) => {
@@ -712,45 +902,78 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }).catch(() => {});
   };
 
-  const handleDownloadExam = async (mode: 'exam_pdf' | 'answer_pdf' | 'exam_word' | 'answer_word') => {
+  const buildPayloadForMode = (includeAnswers: boolean) => {
+    if (!activeBank) return null;
+    return buildExamExportPayload(selectedSections, {
+      examTitle: examTitle.trim() || `اختبار مادة ${activeBank.subject}`,
+      grade: examGradeOverride.trim() || activeBank.grade,
+      subject: activeBank.subject,
+      semester: examPeriod,
+      period: examPeriod,
+      durationMinutes: examDuration,
+      teacherName: examTeacherName,
+      schoolName: examSchoolName,
+      educationDept: examEducationDept,
+      educationOffice: examEducationOffice,
+      config,
+      includeAnswers,
+      columns: pdfColumns,
+      fontSize: pdfFontSize,
+      template: pdfTemplate,
+      language: pdfLanguage,
+      arabicDigits,
+      showMirrorCover,
+    });
+  };
+
+  const handleExportAction = async (
+    mode: 'exam_pdf' | 'answer_pdf' | 'exam_word' | 'answer_word' | 'share_pdf' | 'share_answer_pdf'
+  ) => {
     if (!activeBank || selectedSections.length === 0) {
       setStatusBanner({
         type: 'error',
-        message: 'اختر عدداً من الأسئلة أولاً (اضغط + في البطاقات) قبل التنزيل.',
+        message: 'اختر عدداً من الأسئلة أولاً (اضغط + في البطاقات) قبل التنزيل أو المشاركة.',
       });
       return;
     }
 
-    const payload = buildExamExportPayload(selectedSections, {
-      examTitle,
-      grade: activeBank.grade,
-      subject: activeBank.subject,
-      semester: examSemester,
-      durationMinutes: examDuration,
-      teacherName: examTeacherName,
-      config,
-      includeAnswers: mode === 'answer_pdf' || mode === 'answer_word',
-    });
+    const isAnswerMode = mode === 'answer_pdf' || mode === 'answer_word' || mode === 'share_answer_pdf';
+    const payload = buildPayloadForMode(isAnswerMode);
+    if (!payload) return;
 
     if (mode === 'exam_word' || mode === 'answer_word') {
       downloadExamWordDoc(payload);
       setStatusBanner({
         type: 'success',
-        message: mode === 'answer_word' ? 'تم تنزيل نموذج الإجابة بصيغة Word (.doc) للمدير.' : 'تم تنزيل الاختبار بصيغة Word (.doc) القابل للتعديل.',
+        message:
+          mode === 'answer_word'
+            ? 'تم تنزيل نموذج الإجابة بصيغة Word (.doc).'
+            : 'تم تنزيل ورقة الاختبار بصيغة Word (.doc) القابل للتعديل.',
       });
       return;
     }
 
     setIsExportingPdf(true);
     try {
-      await downloadExamPdf(payload);
-      setStatusBanner({
-        type: 'success',
-        message:
-          mode === 'answer_pdf'
-            ? 'تم تجهيز وتنزيل ملف نموذج الإجابة PDF للمدير بنجاح.'
-            : `تم تجهيز وتنزيل ورقة الاختبار PDF (${totalSelectedQuestions} سؤالاً / ${totalExamMarks} درجة) بنجاح!`,
-      });
+      if (mode === 'share_pdf' || mode === 'share_answer_pdf') {
+        const res = await shareExamPdf(payload);
+        setStatusBanner({
+          type: 'success',
+          message:
+            res === 'shared'
+              ? 'تمت مشاركة ملف الـ PDF بنجاح.'
+              : 'تم تنزيل ملف الـ PDF على جهازك للمشاركة.',
+        });
+      } else {
+        await downloadExamPdf(payload);
+        setStatusBanner({
+          type: 'success',
+          message:
+            mode === 'answer_pdf'
+              ? 'تم تنزيل ملف إجابات PDF بنجاح.'
+              : `تم تنزيل ورقة الاختبار PDF (${totalSelectedQuestions} سؤالاً / ${totalExamMarks} درجة) بنجاح.`,
+        });
+      }
     } catch (e) {
       setStatusBanner({ type: 'error', message: 'حدث خطأ أثناء تجهيز ملف الـ PDF.' });
     } finally {
@@ -781,7 +1004,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 </span>
               </div>
               <p className="text-xs text-sky-100/85 leading-relaxed max-w-2xl">
-                ارفع ملفاً يحتوي على 185 إلى 300+ سؤال (PDF أو Word .docx أو صور أو نص)، وسيستخرج الذكاء الاصطناعي جميع الأسئلة ويصنفها ويحفظها حسب الصف والمادة لتعود إليها في أي وقت وتختار الأنواع والدرجات وتُنزّل الاختبار جاهزاً.
+                ارفع ملفاً يحتوي على 185 إلى 300+ سؤال (PDF أو Word .docx أو صور أو نص)، وسيستخرج الذكاء الاصطناعي كل سؤال ويضعه في نوعه الصحيح مع معاينة حية لورقة الاختبار وتنزيل Word وPDF رسمي.
               </p>
             </div>
           </div>
@@ -829,7 +1052,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         </div>
       </div>
 
-      {/* Inline Status / Feedback Alert */}
+      {/* Inline Status Alert */}
       {statusBanner && (
         <div
           className={`p-4 rounded-2xl border flex items-start justify-between gap-3 text-xs font-bold ${
@@ -858,7 +1081,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         </div>
       )}
 
-      {/* VIEW 1: AI IMPORT & CHUNKED QUESTION EXTRACTION */}
+      {/* VIEW 1: AI IMPORT & CHUNKED EXTRACTION */}
       {subView === 'import' && (
         <div className="bg-white p-5 sm:p-6 rounded-2xl border-2 border-sky-200 shadow-xs space-y-5">
           <div className="flex items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -871,7 +1094,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   استخراج بنك الأسئلة من الملف بالذكاء الاصطناعي (185 إلى 300+ سؤال)
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  يعمل بنظام الدفعات السريعة حتى لا يعلق المتصفح ويحفظ الأسئلة فورياً حسب الصف والمادة.
+                  استخراج سريع ومتوازي يضع كل سؤال في مكانه الصحيح دون تعليق.
                 </p>
               </div>
             </div>
@@ -930,15 +1153,14 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
               </div>
             </div>
 
-            {/* File Dropzone */}
             <div className="p-5 rounded-2xl border-2 border-dashed border-sky-300 bg-sky-50/50 space-y-3 text-center">
               <Upload className="w-8 h-8 text-sky-600 mx-auto" />
               <div className="space-y-1">
                 <p className="text-xs sm:text-sm font-black text-slate-900">
-                  اختر ملف الأسئلة (PDF، Word .docx، ملف نصي TXT، أو عدة صور لصفحات الأسئلة)
+                  اختر ملف الأسئلة (PDF، Word .docx، ملف نصي TXT، أو صور صفحات)
                 </p>
                 <p className="text-[11px] text-slate-500">
-                  يدعم استخراج مئات الأسئلة دفعة تلو الأخرى وحفظها أوتوماتيكياً دون فقدان أي سؤال.
+                  يستخرج جميع الأسئلة بدقة ويحفظها حسب الصف والمادة تلقائياً.
                 </p>
               </div>
 
@@ -1000,13 +1222,12 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   value={pastedText}
                   onChange={(e) => setPastedText(e.target.value)}
                   disabled={isExtracting}
-                  placeholder="الصق الأسئلة هنا وسيقوم الذكاء الاصطناعي بتصنيف كل سؤال تلقائياً (اختيار من متعدد، صح وخطأ، مقالي، أكمل الفراغ، مزاوجة...)"
+                  placeholder="الصق الأسئلة هنا وسيقوم النظام بتصنيف كل سؤال تلقائياً في مكانه الصحيح..."
                   className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs leading-relaxed focus:bg-white focus:border-sky-600"
                 />
               </div>
             )}
 
-            {/* Real-Time Batch Progress Indicator */}
             {isExtracting && extractProgress && (
               <div className="bg-sky-950 text-white p-4 sm:p-5 rounded-2xl border border-sky-700 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1036,7 +1257,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
                 <div className="flex items-center justify-between text-[11px] text-sky-200">
                   <span>
-                    الدفعة: {extractProgress.stepCurrent} من {extractProgress.stepTotal}
+                    التقدم: {extractProgress.stepCurrent} من {extractProgress.stepTotal}
                   </span>
                   <button
                     type="button"
@@ -1061,7 +1282,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 <Sparkles className="w-4 h-4" />
                 <span>
                   {isExtracting
-                    ? 'جاري استخراج الأسئلة دفعة بدفعة...'
+                    ? 'جارٍ الاستخراج السريع وتصنيف الأسئلة...'
                     : 'بدء استخراج جميع الأسئلة وحفظها'}
                 </span>
               </button>
@@ -1070,7 +1291,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         </div>
       )}
 
-      {/* VIEW 2: SAVED QUESTION BANKS LIST */}
+      {/* VIEW 2: SAVED QUESTION BANKS */}
       {subView === 'banks' && (
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
@@ -1079,7 +1300,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 بنوك الأسئلة المستخرجة والمحفوظة للمدير
               </h3>
               <p className="text-[11px] text-slate-500">
-                يمكنك العودة لأي ملف استخرجته مسبقاً حسب الصف والمادة وتوليد اختبار جديد منه في أي وقت.
+                اختر أي ملف مرفوع حسب الصف والمادة لتعديل أسئلته أو تصميم اختبار جديد منه.
               </p>
             </div>
 
@@ -1111,7 +1332,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           </div>
 
           {isLoadingBanks && banks.length === 0 ? (
-            <div className="py-12 text-center text-xs text-slate-500">جاري تحميل بنوك الأسئلة...</div>
+            <div className="py-12 text-center text-xs text-slate-500">جارٍ تحميل بنوك الأسئلة...</div>
           ) : banks.length === 0 ? (
             <div className="py-12 text-center space-y-3">
               <FolderOpen className="w-10 h-10 text-slate-300 mx-auto" />
@@ -1146,24 +1367,16 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                       key={bank.id}
                       className="p-4 rounded-2xl border border-slate-200 bg-slate-50/70 hover:border-sky-300 transition-all space-y-3"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="space-y-1 min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-black">
-                            <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-900">
-                              {bank.grade}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900">
-                              {bank.subject}
-                            </span>
-                            <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-800">
-                              {bank.questions?.length || 0} سؤال
-                            </span>
-                          </div>
-                          <h4 className="font-black text-sm text-slate-900 truncate">{bank.title}</h4>
-                          <p className="text-[10px] text-slate-400 truncate">
-                            المصدر: {bank.sourceFileName}
-                          </p>
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-black">
+                          <span className="px-2 py-0.5 rounded-md bg-sky-100 text-sky-900">{bank.grade}</span>
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900">{bank.subject}</span>
+                          <span className="px-2 py-0.5 rounded-md bg-slate-200 text-slate-800">
+                            {bank.questions?.length || 0} سؤال
+                          </span>
                         </div>
+                        <h4 className="font-black text-sm text-slate-900 truncate">{bank.title}</h4>
+                        <p className="text-[10px] text-slate-400 truncate">المصدر: {bank.sourceFileName}</p>
                       </div>
 
                       {typeSummary.length > 0 && (
@@ -1248,7 +1461,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   ابدأ برفع ملف الأسئلة ليقوم الذكاء الاصطناعي بتجهيزها
                 </h3>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  أرسل أي ملف (185 إلى 300+ سؤال) بصيغة PDF أو Word أو نص أو صور، واختر الصف والمادة، وستظهر لك جميع الأنواع (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) جاهزة للاختيار والتنزيل في أي وقت.
+                  أرسل أي ملف (185 إلى 300+ سؤال) بصيغة PDF أو Word أو نص أو صور، واختر الصف والمادة، وستظهر لك جميع الأنواع جاهزة للاختيار والمعاينة والتنزيل في أي وقت.
                 </p>
               </div>
               <button
@@ -1316,75 +1529,30 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     </button>
                   </div>
                 </div>
-
-                {/* Exam Sheet Header Customization */}
-                {activeBank && (
-                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-100">
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 mb-1">عنوان ورقة الاختبار</label>
-                      <input
-                        type="text"
-                        value={examTitle}
-                        onChange={(e) => setExamTitle(e.target.value)}
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 mb-1">الفصل الدراسي</label>
-                      <input
-                        type="text"
-                        value={examSemester}
-                        onChange={(e) => setExamSemester(e.target.value)}
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 mb-1">الزمن (بالدقائق)</label>
-                      <input
-                        type="text"
-                        value={examDuration}
-                        onChange={(e) => setExamDuration(e.target.value)}
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[11px] font-bold text-slate-500 mb-1">اسم المعلم (اختياري)</label>
-                      <input
-                        type="text"
-                        value={examTeacherName}
-                        onChange={(e) => setExamTeacherName(e.target.value)}
-                        placeholder="اتركه فارغاً لعدم إظهاره"
-                        className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
-                      />
-                    </div>
-                  </div>
-                )}
               </div>
 
-              {/* TAHDEERI-STYLE QUESTION TYPE CARDS GRID (Matching Uploaded Reference Screenshot) */}
               {activeBank && (
                 <>
+                  {/* TAHDEERI 2-COLUMN QUESTION TYPE CARDS GRID */}
                   <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                     <div className="text-xs font-bold text-slate-600">
                       حدد عدد الأسئلة ودرجة كل سؤال من المتوفر في <strong className="text-slate-900">{activeBank.title}</strong>:
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsRandomOrder(!isRandomOrder);
-                          setShuffleSeed((s) => s + 1);
-                        }}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 cursor-pointer ${
-                          isRandomOrder
-                            ? 'bg-sky-600 text-white border-sky-700 shadow-xs'
-                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-                        }`}
-                      >
-                        <Shuffle className="w-3.5 h-3.5" />
-                        <span>{isRandomOrder ? 'ترتيب عشوائي مفعّل (اضغط لتغيير النماذج)' : 'ترتيب تسلسلي (اضغط للعشوائي)'}</span>
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsRandomOrder(!isRandomOrder);
+                        setShuffleSeed((s) => s + 1);
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all flex items-center gap-1.5 cursor-pointer ${
+                        isRandomOrder
+                          ? 'bg-sky-600 text-white border-sky-700 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Shuffle className="w-3.5 h-3.5" />
+                      <span>{isRandomOrder ? 'ترتيب عشوائي مفعّل (اضغط للتغيير)' : 'ترتيب تسلسلي (اضغط للعشوائي)'}</span>
+                    </button>
                   </div>
 
                   <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4">
@@ -1406,23 +1574,18 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               : 'border-slate-200 hover:border-sky-300'
                           }`}
                         >
-                          {/* Top Type Icon */}
                           <div className="mb-1.5 sm:mb-2">{TYPE_ICONS[qType]}</div>
-
-                          {/* Type Name & Available Count */}
                           <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-tight">{meta.label}</h4>
                           <p className="text-[11px] sm:text-xs text-slate-500 font-semibold mt-0.5">
                             {availableCount} متوفر
                           </p>
 
-                          {/* Main Question Count Controls (+ [count] -) */}
                           <div className="flex items-center justify-center gap-1.5 sm:gap-3 my-3 sm:my-4">
                             <button
                               type="button"
                               disabled={!isAvailable || selectedCount >= availableCount}
                               onClick={() => handleAdjustCount(qType, 1)}
                               className="w-9 h-9 sm:w-11 sm:h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center font-black transition-all cursor-pointer active:scale-95 shrink-0"
-                              aria-label={`زيادة عدد أسئلة ${meta.label}`}
                             >
                               <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                             </button>
@@ -1441,7 +1604,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               disabled={!isAvailable || selectedCount <= 0}
                               onClick={() => handleAdjustCount(qType, -1)}
                               className="w-9 h-9 sm:w-11 sm:h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center font-black transition-all cursor-pointer active:scale-95 shrink-0"
-                              aria-label={`إنقاص عدد أسئلة ${meta.label}`}
                             >
                               <Minus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                             </button>
@@ -1467,10 +1629,8 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                             </div>
                           )}
 
-                          {/* Divider */}
                           <div className="w-full border-t border-slate-100 my-1.5 sm:my-2" />
 
-                          {/* Marks Per Question Section (Orange Star + Orange Controls) */}
                           <div className="flex items-center justify-center gap-1 text-[11px] sm:text-xs font-black text-amber-600 mt-1 mb-2">
                             <span>الدرجة لكل سؤال</span>
                             <Star className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-amber-500 text-amber-500 shrink-0" />
@@ -1482,7 +1642,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               disabled={!isAvailable}
                               onClick={() => handleAdjustMarks(qType, 0.5)}
                               className="w-8 h-8 sm:w-9 sm:h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95 shrink-0"
-                              aria-label={`زيادة درجة ${meta.label}`}
                             >
                               <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                             </button>
@@ -1501,7 +1660,6 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               disabled={!isAvailable || pointsEach <= 0.5}
                               onClick={() => handleAdjustMarks(qType, -0.5)}
                               className="w-8 h-8 sm:w-9 sm:h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95 shrink-0"
-                              aria-label={`إنقاص درجة ${meta.label}`}
                             >
                               <Minus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                             </button>
@@ -1511,61 +1669,319 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     })}
                   </div>
 
-                  {/* Sticky Summary & Manager-Only Export Bar */}
-                  <div className="bg-slate-900 text-white p-4 sm:p-5 rounded-2xl border border-slate-700 shadow-lg flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-4">
-                    <div className="flex flex-wrap items-center gap-4">
-                      <div className="bg-slate-800 px-4 py-2 rounded-xl border border-slate-700">
-                        <div className="text-[11px] text-slate-400">إجمالي الأسئلة المختارة</div>
-                        <div className="text-lg font-black text-sky-400">{totalSelectedQuestions} سؤال</div>
-                      </div>
-                      <div className="bg-slate-800 px-4 py-2 rounded-xl border border-slate-700">
-                        <div className="text-[11px] text-slate-400">مجموع درجات الاختبار</div>
-                        <div className="text-lg font-black text-amber-400">{totalExamMarks} درجة</div>
+                  {/* TAHDEERI EXTRA OPTIONS & OFFICIAL PDF CUSTOMIZATION */}
+                  <div className="bg-white rounded-2xl border border-slate-200 shadow-xs p-5 space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                      <h3 className="text-sm sm:text-base font-black text-slate-900">خيارات إضافية</h3>
+                      <div className="flex items-center gap-3 text-xs font-black">
+                        <span className="px-3 py-1 rounded-xl bg-sky-50 text-sky-900 border border-sky-200">
+                          {totalSelectedQuestions} سؤالاً
+                        </span>
+                        <span className="px-3 py-1 rounded-xl bg-amber-50 text-amber-900 border border-amber-200">
+                          {totalExamMarks} درجة
+                        </span>
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    {/* Mirror Cover Toggle */}
+                    <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer hover:bg-slate-100/70">
+                      <span className="text-xs sm:text-sm font-bold text-slate-800">
+                        مرآية في أول الاختبار (جدول رصد الدرجات)
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={showMirrorCover}
+                        onChange={(e) => setShowMirrorCover(e.target.checked)}
+                        className="w-5 h-5 accent-sky-600 rounded cursor-pointer"
+                      />
+                    </label>
+
+                    {/* Header Metadata Fields (Matching Tahdeeri Screenshot) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">اسم المدرسة</label>
+                        <input
+                          type="text"
+                          value={examSchoolName}
+                          onChange={(e) => setExamSchoolName(e.target.value)}
+                          placeholder="اختياري (مثال: متوسطة ...)"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">إدارة التعليم</label>
+                        <input
+                          type="text"
+                          value={examEducationDept}
+                          onChange={(e) => setExamEducationDept(e.target.value)}
+                          placeholder="اختياري (مثال: تعليم الرياض)"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">مكتب التعليم</label>
+                        <input
+                          type="text"
+                          value={examEducationOffice}
+                          onChange={(e) => setExamEducationOffice(e.target.value)}
+                          placeholder="اختياري"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">الصف</label>
+                        <input
+                          type="text"
+                          value={examGradeOverride}
+                          onChange={(e) => setExamGradeOverride(e.target.value)}
+                          placeholder={activeBank.grade}
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">عنوان الاختبار</label>
+                        <input
+                          type="text"
+                          value={examTitle}
+                          onChange={(e) => setExamTitle(e.target.value)}
+                          placeholder="ورقة عمل أو اختبار فتري أو اختبار نهائي ..."
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">الفترة</label>
+                        <input
+                          type="text"
+                          value={examPeriod}
+                          onChange={(e) => setExamPeriod(e.target.value)}
+                          placeholder="الأول ١٤٤٨"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">الزمن</label>
+                        <input
+                          type="text"
+                          value={examDuration}
+                          onChange={(e) => setExamDuration(e.target.value)}
+                          placeholder="ساعتان"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          اسم المعلم/ة (يُكتب في آخر الورقة فقط إن أدخلته)
+                        </label>
+                        <input
+                          type="text"
+                          value={examTeacherName}
+                          onChange={(e) => setExamTeacherName(e.target.value)}
+                          placeholder="اتركه فارغاً لعدم إظهاره"
+                          className="w-full px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs font-bold focus:border-sky-600 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Arabic Numerals Switch (أرقام ورموز عربية ٠١٢) */}
+                    <button
+                      type="button"
+                      onClick={() => setArabicDigits(!arabicDigits)}
+                      className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border transition-all cursor-pointer ${
+                        arabicDigits
+                          ? 'bg-emerald-50 border-emerald-400 text-emerald-950'
+                          : 'bg-slate-50 border-slate-200 text-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="px-2.5 py-1 rounded-lg bg-emerald-700 text-white text-xs font-black">
+                          ٠١٢
+                        </span>
+                        <span className="text-xs sm:text-sm font-black">أرقام ورموز عربية</span>
+                      </div>
+                      <div
+                        className={`w-11 h-6 rounded-full p-0.5 transition-colors flex items-center ${
+                          arabicDigits ? 'bg-emerald-600 justify-start' : 'bg-slate-300 justify-end'
+                        }`}
+                      >
+                        <span className="w-5 h-5 rounded-full bg-white shadow-xs" />
+                      </div>
+                    </button>
+
+                    {/* PDF Settings Card (Columns + Font Size + 6 Paper Designs + Preview PDF Button) */}
+                    <div className="p-4 sm:p-5 rounded-2xl border border-slate-200 bg-slate-50/80 space-y-4">
+                      <div className="flex items-center justify-center gap-2 text-slate-900 font-black text-sm">
+                        <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
+                        <span>إعدادات ملف الـ PDF</span>
+                      </div>
+
+                      {/* Columns Selector */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
+                        <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5 px-1">
+                          <Columns3 className="w-3.5 h-3.5 text-slate-500" />
+                          <span>عدد الأعمدة</span>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {COLUMN_OPTIONS.map((c) => (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => setPdfColumns(c.id)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                                pdfColumns === c.id
+                                  ? 'bg-indigo-600 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
+                            >
+                              {c.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Font Scale Selector */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-2.5 rounded-xl border border-slate-200">
+                        <span className="text-xs font-bold text-slate-700 flex items-center gap-1.5 px-1">
+                          <TypeIcon className="w-3.5 h-3.5 text-slate-500" />
+                          <span>الحجم في الـ PDF</span>
+                        </span>
+                        <div className="flex items-center gap-1">
+                          {FONT_SIZE_OPTIONS.map((fs) => (
+                            <button
+                              key={fs.id}
+                              type="button"
+                              onClick={() => setPdfFontSize(fs.id)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                                pdfFontSize === fs.id
+                                  ? 'bg-indigo-600 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
+                            >
+                              {fs.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* 6 Visual Paper Design Templates */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-center gap-1.5 text-xs font-bold text-slate-700">
+                          <Palette className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>تصميم الورقة</span>
+                        </div>
+                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                          {TEMPLATE_OPTIONS.map((tpl) => {
+                            const active = pdfTemplate === tpl.id;
+                            return (
+                              <button
+                                key={tpl.id}
+                                type="button"
+                                onClick={() => setPdfTemplate(tpl.id)}
+                                className={`p-2 rounded-xl border-2 flex flex-col items-center gap-1.5 transition-all cursor-pointer ${
+                                  active
+                                    ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                                    : 'bg-white text-slate-800 border-slate-200 hover:border-indigo-300'
+                                }`}
+                              >
+                                <div className={`w-10 h-12 rounded-md bg-white border ${tpl.frameBorder} overflow-hidden flex flex-col p-0.5`}>
+                                  <div className={`h-2.5 w-full rounded-2xs ${tpl.headerBg}`} />
+                                  <div className="mt-1 space-y-0.5 px-0.5">
+                                    <div className={`h-1 w-full rounded-full ${tpl.accentBar} opacity-80`} />
+                                    <div className="h-1 w-4/5 bg-slate-200 rounded-full" />
+                                    <div className="h-1 w-full bg-slate-200 rounded-full" />
+                                    <div className="h-1 w-3/4 bg-slate-200 rounded-full" />
+                                  </div>
+                                </div>
+                                <span className="text-[11px] font-black">{tpl.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Live Preview Button */}
+                      <div className="pt-1 flex justify-center">
+                        <button
+                          type="button"
+                          disabled={totalSelectedQuestions === 0}
+                          onClick={() => {
+                            setPreviewShowAnswers(false);
+                            setPreviewModalOpen(true);
+                          }}
+                          className="w-full sm:w-auto px-8 py-3 bg-sky-600 hover:bg-sky-700 disabled:opacity-40 text-white text-sm font-black rounded-xl shadow-sm flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Eye className="w-4 h-4" />
+                          <span>معاينة PDF</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Word / PDF / Share Action Buttons Grid */}
+                    <div className="grid grid-cols-2 gap-2.5">
                       <button
                         type="button"
                         disabled={totalSelectedQuestions === 0}
-                        onClick={() => {
-                          setPreviewShowAnswers(false);
-                          setPreviewModalOpen(true);
-                        }}
-                        className="px-4 py-2.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-white text-xs font-bold rounded-xl border border-slate-600 cursor-pointer flex items-center gap-1.5"
-                      >
-                        <Eye className="w-4 h-4 text-sky-400" />
-                        <span>معاينة الاختبار</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
-                        onClick={() => handleDownloadExam('exam_pdf')}
-                        className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-black rounded-xl shadow-sm cursor-pointer flex items-center gap-1.5"
-                      >
-                        <Download className="w-4 h-4" />
-                        <span>{isExportingPdf ? 'جاري التجهيز...' : 'تنزيل ورقة الاختبار (PDF)'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
-                        onClick={() => handleDownloadExam('answer_pdf')}
-                        className="px-4 py-2.5 bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 text-xs font-black rounded-xl shadow-sm cursor-pointer flex items-center gap-1.5"
-                      >
-                        <CheckCircle2 className="w-4 h-4" />
-                        <span>نموذج الإجابة (PDF)</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        disabled={totalSelectedQuestions === 0}
-                        onClick={() => handleDownloadExam('exam_word')}
-                        className="px-4 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-black rounded-xl shadow-sm cursor-pointer flex items-center gap-1.5"
+                        onClick={() => handleExportAction('exam_word')}
+                        className="px-4 py-3 bg-sky-800 hover:bg-sky-900 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <FileDown className="w-4 h-4" />
-                        <span>تنزيل Word (.doc)</span>
+                        <span>تنزيل Word</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={totalSelectedQuestions === 0}
+                        onClick={() => handleExportAction('answer_word')}
+                        className="px-4 py-3 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <FileText className="w-4 h-4" />
+                        <span>إجابات Word</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
+                        onClick={() => handleExportAction('exam_pdf')}
+                        className="px-4 py-3 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>{isExportingPdf ? 'جارٍ التجهيز...' : 'تنزيل PDF'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
+                        onClick={() => handleExportAction('answer_pdf')}
+                        className="px-4 py-3 bg-sky-500 hover:bg-sky-600 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>إجابات PDF</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
+                        onClick={() => handleExportAction('share_pdf')}
+                        className="px-4 py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Share2 className="w-4 h-4" />
+                        <span>مشاركة PDF</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={totalSelectedQuestions === 0 || isExportingPdf}
+                        onClick={() => handleExportAction('share_answer_pdf')}
+                        className="px-4 py-3 bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl shadow-xs flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        <Share2 className="w-4 h-4" />
+                        <span>مشاركة إجابات PDF</span>
                       </button>
                     </div>
                   </div>
@@ -1576,116 +1992,193 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         </div>
       )}
 
-      {/* PREVIEW EXAM MODAL (MANAGER ONLY) */}
+      {/* INTERACTIVE LIVE «معاينة PDF» MODAL (EXACT VIDEO PARITY) */}
       {previewModalOpen && activeBank && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/70 backdrop-blur-xs"
+          className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-slate-900/75 backdrop-blur-xs"
           onClick={() => setPreviewModalOpen(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 shadow-2xl"
+            className="bg-white rounded-2xl max-w-4xl w-full max-h-[94vh] flex flex-col overflow-hidden border border-slate-200 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="bg-slate-900 text-white p-4 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="font-black text-sm sm:text-base">{examTitle} — معاينة سريعة للمدير</h3>
-                <p className="text-[11px] text-slate-300">
-                  {activeBank.grade} · {activeBank.subject} · {totalSelectedQuestions} سؤال · {totalExamMarks} درجة
-                </p>
-              </div>
+            {/* Modal Header */}
+            <div className="px-4 py-3 bg-white border-b border-slate-200 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setPreviewModalOpen(false)}
+                className="w-8 h-8 rounded-full bg-rose-600 hover:bg-rose-700 text-white flex items-center justify-center cursor-pointer shrink-0"
+                aria-label="إغلاق المعاينة"
+              >
+                <X className="w-4 h-4" />
+              </button>
+
               <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPreviewShowAnswers(!previewShowAnswers)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
-                    previewShowAnswers ? 'bg-amber-400 text-slate-950' : 'bg-slate-800 text-slate-200'
-                  }`}
-                >
-                  {previewShowAnswers ? 'إخفاء الإجابات' : 'إظهار نموذج الإجابة'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewModalOpen(false)}
-                  className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 cursor-pointer"
-                >
-                  <X className="w-5 h-5" />
-                </button>
+                <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 text-xs font-bold">
+                  {previewPageUrls.length || 1} صفحة
+                </span>
+                <h3 className="font-black text-sm sm:text-base text-slate-900">معاينة PDF</h3>
               </div>
+
+              <div className="w-8" />
             </div>
 
-            <div className="p-5 overflow-y-auto space-y-5 bg-slate-50 flex-1 text-slate-900">
-              {selectedSections.map((sec, secIdx) => (
-                <div key={sec.questionType} className="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
-                  <div className="flex items-center justify-between pb-2 border-b border-emerald-200 text-emerald-900 font-black text-xs sm:text-sm">
-                    <span>
-                      السؤال {secIdx + 1}: {sec.instruction}
-                    </span>
-                    <span className="bg-emerald-100 px-2.5 py-0.5 rounded-lg text-xs">
-                      ({Math.round(sec.questions.length * sec.pointsPerQuestion * 10) / 10} درجة)
-                    </span>
-                  </div>
+            {/* Interactive Controls Strip Inside Preview Modal */}
+            <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 space-y-2.5 text-xs">
+              {/* Row 1: Columns */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-600">الأعمدة</span>
+                <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200">
+                  {COLUMN_OPTIONS.map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => setPdfColumns(c.id)}
+                      className={`px-3 py-1 rounded-lg font-black transition-all cursor-pointer ${
+                        pdfColumns === c.id ? 'bg-indigo-600 text-white' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
 
-                  <div className="space-y-3">
-                    {sec.questions.map((q, qIdx) => (
-                      <div key={q.id} className="text-xs sm:text-sm space-y-1.5 pb-2 border-b border-slate-100 last:border-0">
-                        <p className="font-bold text-slate-900">
-                          {qIdx + 1}- {q.prompt}
-                        </p>
-                        {q.options && q.options.length > 0 && (
-                          <div className="flex flex-wrap gap-3 pr-4 text-xs text-slate-700">
-                            {q.options.map((opt, oIdx) => (
-                              <span key={oIdx} className="bg-slate-100 px-2.5 py-1 rounded-lg">
-                                {['أ', 'ب', 'ج', 'د', 'هـ', 'و'][oIdx] || oIdx + 1}) {opt}
-                              </span>
-                            ))}
+              {/* Row 2: Font Size */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-600">الحجم</span>
+                <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200">
+                  {FONT_SIZE_OPTIONS.map((fs) => (
+                    <button
+                      key={fs.id}
+                      type="button"
+                      onClick={() => setPdfFontSize(fs.id)}
+                      className={`px-3 py-1 rounded-lg font-black transition-all cursor-pointer ${
+                        pdfFontSize === fs.id ? 'bg-indigo-600 text-white' : 'text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      {fs.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Row 3: 6 Paper Templates */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-600">التصميم</span>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                  {TEMPLATE_OPTIONS.map((tpl) => {
+                    const active = pdfTemplate === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        onClick={() => setPdfTemplate(tpl.id)}
+                        className={`p-1.5 rounded-xl border-2 transition-all cursor-pointer shrink-0 ${
+                          active ? 'border-indigo-600 bg-indigo-50 ring-2 ring-indigo-500/20' : 'border-slate-200 bg-white'
+                        }`}
+                        title={tpl.label}
+                      >
+                        <div className={`w-7 h-9 rounded-sm bg-white border ${tpl.frameBorder} overflow-hidden flex flex-col p-0.5`}>
+                          <div className={`h-2 w-full ${tpl.headerBg}`} />
+                          <div className="mt-0.5 space-y-0.5">
+                            <div className={`h-0.5 w-full ${tpl.accentBar}`} />
+                            <div className="h-0.5 w-4/5 bg-slate-200" />
+                            <div className="h-0.5 w-full bg-slate-200" />
                           </div>
-                        )}
-                        {q.matchingRight && q.matchingRight.length > 0 && (
-                          <div className="pr-4 text-xs text-indigo-800 font-semibold">
-                            العمود (ب): {q.matchingRight.join(' • ')}
-                          </div>
-                        )}
-                        {previewShowAnswers && q.correctAnswer && (
-                          <div className="pr-4 text-xs font-black text-emerald-700">
-                            ✓ الإجابة الصحيحة: {q.correctAnswer}
-                          </div>
-                        )}
-                      </div>
-                    ))}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Row 4: Language + Show Answers + Download / Share Buttons */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-slate-600">اللغة</span>
+                  <div className="flex items-center gap-1 bg-white p-1 rounded-xl border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => setPdfLanguage('ar')}
+                      className={`px-3 py-1 rounded-lg font-black cursor-pointer ${
+                        pdfLanguage === 'ar' ? 'bg-indigo-600 text-white' : 'text-slate-700'
+                      }`}
+                    >
+                      العربية
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPdfLanguage('en')}
+                      className={`px-3 py-1 rounded-lg font-black cursor-pointer ${
+                        pdfLanguage === 'en' ? 'bg-indigo-600 text-white' : 'text-slate-700'
+                      }`}
+                    >
+                      English
+                    </button>
                   </div>
                 </div>
-              ))}
+
+                <label className="flex items-center gap-2 font-black text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={previewShowAnswers}
+                    onChange={(e) => setPreviewShowAnswers(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                  />
+                  <span>إظهار الإجابات</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={isExportingPdf}
+                  onClick={() => handleExportAction(previewShowAnswers ? 'answer_pdf' : 'exam_pdf')}
+                  className="px-4 py-2.5 bg-sky-700 hover:bg-sky-800 disabled:opacity-40 text-white text-xs sm:text-sm font-black rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>تنزيل PDF</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isExportingPdf}
+                  onClick={() => handleExportAction(previewShowAnswers ? 'share_answer_pdf' : 'share_pdf')}
+                  className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-sky-900 border border-slate-300 text-xs sm:text-sm font-black rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Share2 className="w-4 h-4" />
+                  <span>مشاركة</span>
+                </button>
+              </div>
             </div>
 
-            <div className="p-4 bg-white border-t border-slate-200 flex flex-wrap items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => handleDownloadExam('exam_pdf')}
-                className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5"
-              >
-                <Download className="w-4 h-4" />
-                <span>تنزيل ورقة الاختبار PDF</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownloadExam('answer_pdf')}
-                className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-black rounded-xl cursor-pointer"
-              >
-                تنزيل نموذج الإجابة PDF
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDownloadExam('exam_word')}
-                className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white text-xs font-black rounded-xl cursor-pointer"
-              >
-                تنزيل Word (.doc)
-              </button>
+            {/* Live Rendered PDF Pages Viewer */}
+            <div className="p-3 sm:p-5 overflow-y-auto bg-slate-200 flex-1 space-y-4">
+              {isRenderingPreview ? (
+                <div className="h-72 flex flex-col items-center justify-center gap-3 text-slate-600">
+                  <RefreshCw className="w-7 h-7 animate-spin text-sky-600" />
+                  <span className="text-xs font-black">جارٍ تجهيز المعاينة...</span>
+                </div>
+              ) : (
+                previewPageUrls.map((url, idx) => (
+                  <div
+                    key={idx}
+                    className="bg-white rounded-xl shadow-md overflow-hidden border border-slate-300 max-w-2xl mx-auto"
+                  >
+                    <img
+                      src={url}
+                      alt={`صفحة ${idx + 1}`}
+                      className="w-full h-auto block select-none"
+                    />
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* INSPECT / EDIT ALL QUESTIONS IN A BANK MODAL */}
+      {/* INSPECT / EDIT ALL QUESTIONS MODAL */}
       {inspectedBank && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/70 backdrop-blur-xs"

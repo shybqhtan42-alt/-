@@ -1832,7 +1832,161 @@ async function startServer() {
     }
   };
 
-  const splitExamTextIntoChunks = (text: string, maxChars = 4000): string[] => {
+  // Fast server-side PDF text extractor for text-based PDFs (avoids re-sending huge PDFs per batch)
+  const extractTextFromPdfBuffer = (buf: Buffer): string => {
+    try {
+      const latin1 = buf.toString('latin1');
+      const cmapDict = new Map<string, string>();
+      const streamContents: string[] = [];
+
+      const parseCMap = (cmapStr: string) => {
+        const charBlocks = cmapStr.match(/beginbfchar([\s\S]*?)endbfchar/g) || [];
+        for (const blk of charBlocks) {
+          const pairs = blk.matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g);
+          for (const m of pairs) {
+            const src = m[1].toUpperCase();
+            const dstHex = m[2];
+            let decoded = '';
+            for (let i = 0; i < dstHex.length; i += 4) {
+              const code = parseInt(dstHex.slice(i, i + 4), 16);
+              if (!Number.isNaN(code) && code > 0) decoded += String.fromCharCode(code);
+            }
+            if (decoded) cmapDict.set(src, decoded);
+          }
+        }
+        const rangeBlocks = cmapStr.match(/beginbfrange([\s\S]*?)endbfrange/g) || [];
+        for (const blk of rangeBlocks) {
+          const lines = blk.split(/\r?\n/);
+          for (const line of lines) {
+            const m = line.match(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/);
+            if (m) {
+              const start = parseInt(m[1], 16);
+              const end = parseInt(m[2], 16);
+              const hexLen = m[1].length;
+              let dstStart = parseInt(m[3], 16);
+              for (let code = start; code <= end && code - start < 512; code++, dstStart++) {
+                const srcKey = code.toString(16).toUpperCase().padStart(hexLen, '0');
+                cmapDict.set(srcKey, String.fromCharCode(dstStart));
+              }
+            }
+          }
+        }
+      };
+
+      const decodeHex = (hex: string): string => {
+        const clean = hex.replace(/\s+/g, '').toUpperCase();
+        if (!clean) return '';
+        if (clean.startsWith('FEFF')) {
+          let out = '';
+          for (let i = 4; i + 3 < clean.length; i += 4) {
+            out += String.fromCharCode(parseInt(clean.slice(i, i + 4), 16));
+          }
+          return out;
+        }
+        if (cmapDict.size > 0 && clean.length % 4 === 0) {
+          let mapped = '';
+          let hits = 0;
+          for (let i = 0; i < clean.length; i += 4) {
+            const key = clean.slice(i, i + 4);
+            const val = cmapDict.get(key) ?? cmapDict.get(key.slice(2));
+            if (val !== undefined) {
+              mapped += val;
+              hits++;
+            }
+          }
+          if (hits > 0) return mapped;
+        }
+        let out = '';
+        for (let i = 0; i + 1 < clean.length; i += 2) {
+          const bHex = clean.slice(i, i + 2);
+          if (cmapDict.has(bHex)) {
+            out += cmapDict.get(bHex);
+          } else {
+            const b = parseInt(bHex, 16);
+            if (b >= 32 && b <= 126) out += String.fromCharCode(b);
+          }
+        }
+        return out;
+      };
+
+      const decodeLit = (raw: string): string =>
+        raw
+          .replace(/\\n/g, '\n')
+          .replace(/\\r/g, '\r')
+          .replace(/\\t/g, ' ')
+          .replace(/\\\(/g, '(')
+          .replace(/\\\)/g, ')')
+          .replace(/\\\\/g, '\\')
+          .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+
+      const streamRegex = /stream(?:\r\n|\r|\n)([\s\S]*?)(?:\r\n|\r|\n)?endstream/g;
+      let match: RegExpExecArray | null;
+      while ((match = streamRegex.exec(latin1)) !== null) {
+        const prefixLen = match[0].indexOf(match[1]);
+        const startIdx = match.index + prefixLen;
+        const endIdx = startIdx + match[1].length;
+        const rawSlice = buf.subarray(startIdx, endIdx);
+        const headerContext = latin1.slice(Math.max(0, match.index - 240), match.index);
+        let decodedStr = '';
+
+        if (/\/FlateDecode/i.test(headerContext)) {
+          try {
+            decodedStr = zlib.inflateSync(rawSlice).toString('latin1');
+          } catch {
+            try {
+              decodedStr = zlib.inflateRawSync(rawSlice).toString('latin1');
+            } catch {
+              decodedStr = '';
+            }
+          }
+        } else {
+          decodedStr = match[1];
+        }
+
+        if (!decodedStr) continue;
+        if (decodedStr.includes('beginbfchar') || decodedStr.includes('beginbfrange')) {
+          parseCMap(decodedStr);
+        } else if (decodedStr.includes('BT') && (decodedStr.includes('Tj') || decodedStr.includes('TJ'))) {
+          streamContents.push(decodedStr);
+        }
+      }
+
+      const lines: string[] = [];
+      for (const content of streamContents) {
+        let currentLine = '';
+        const tokenRegex = /(\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>)\s*(Tj|'|")|\[((?:[^\]])*)\]\s*TJ|\bT\*|\bET/g;
+        let tok: RegExpExecArray | null;
+        while ((tok = tokenRegex.exec(content)) !== null) {
+          if (tok[0] === 'T*' || tok[0] === 'ET') {
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            currentLine = '';
+            continue;
+          }
+          if (tok[1]) {
+            currentLine += tok[1].startsWith('<') ? decodeHex(tok[1].slice(1, -1)) : decodeLit(tok[1].slice(1, -1));
+          } else if (tok[3]) {
+            const arrItems = tok[3].matchAll(/\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>/g);
+            for (const it of arrItems) {
+              currentLine += it[0].startsWith('<') ? decodeHex(it[0].slice(1, -1)) : decodeLit(it[0].slice(1, -1));
+            }
+          }
+        }
+        if (currentLine.trim()) lines.push(currentLine.trim());
+      }
+
+      const joined = lines
+        .join('\n')
+        .normalize('NFKC')
+        .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
+        .trim();
+      const meaningful = (joined.match(/[\u0600-\u06FFa-zA-Z]/g) || []).length;
+      return meaningful >= 120 ? joined : '';
+    } catch {
+      return '';
+    }
+  };
+
+  const splitExamTextIntoChunks = (text: string, maxChars = 7200): string[] => {
     const clean = text.replace(/\r\n/g, '\n').trim();
     if (!clean) return [];
     const lines = clean.split('\n');
@@ -1840,7 +1994,7 @@ async function startServer() {
     let current = '';
 
     for (const line of lines) {
-      if (current.length + line.length + 1 > maxChars && current.trim().length > 400) {
+      if (current.length + line.length + 1 > maxChars && current.trim().length > 600) {
         chunks.push(current.trim());
         current = line;
       } else {
@@ -1853,14 +2007,128 @@ async function startServer() {
     return chunks;
   };
 
-  const normalizeExamPromptKey = (prompt: string): string => {
-    return (prompt || '')
+  const normalizeExamPromptKey = (prompt: string, options?: string[]): string => {
+    const base = (prompt || '')
+      .normalize('NFKC')
       .replace(/[\u064B-\u065F\u0670]/g, '')
-      .replace(/^[\s\d\-\.\)\(:س]+/g, '')
+      .replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
       .replace(/\s+/g, ' ')
       .trim()
-      .toLowerCase()
-      .slice(0, 140);
+      .toLowerCase();
+    const optsKey = Array.isArray(options) && options.length > 0 ? '::' + options.join('|').toLowerCase() : '';
+    return base + optsKey;
+  };
+
+  const normalizeAndClassifyQuestion = (rawQ: any) => {
+    const validTypes = new Set(['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank']);
+    let qType = validTypes.has(String(rawQ?.questionType)) ? String(rawQ.questionType) : 'essay';
+
+    let prompt = String(rawQ?.prompt || '')
+      .normalize('NFKC')
+      .replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (prompt.length < 3) return null;
+
+    let options: string[] = Array.isArray(rawQ?.options)
+      ? rawQ.options
+          .map((o: any) =>
+            String(o || '')
+              .normalize('NFKC')
+              .replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '')
+              .trim()
+          )
+          .filter(Boolean)
+      : [];
+
+    let matchingRight: string[] = Array.isArray(rawQ?.matchingRight)
+      ? rawQ.matchingRight.map((o: any) => String(o || '').normalize('NFKC').trim()).filter(Boolean)
+      : [];
+
+    let correctAnswer = String(rawQ?.correctAnswer || '').normalize('NFKC').trim();
+
+    // Extract inline options if stuck in prompt for MCQ
+    if ((qType === 'mcq' || options.length === 0) && options.length < 2) {
+      const idx = prompt.search(/\s+[\(\[]?[أا]\s*[\)\.\-\:\]]\s+/);
+      if (idx > 4 && /\s+[\(\[]?ب\s*[\)\.\-\:\]]\s+/.test(prompt.slice(idx))) {
+        const inlineOpts = prompt
+          .slice(idx)
+          .trim()
+          .split(/\s+(?=[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s+)/)
+          .map((o) => o.replace(/^[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s*/, '').trim())
+          .filter(Boolean);
+        if (inlineOpts.length >= 2) {
+          prompt = prompt.slice(0, idx).trim();
+          options = inlineOpts;
+          qType = 'mcq';
+        }
+      }
+    }
+
+    // Detect True/False misclassified as MCQ
+    const isTfOptions =
+      options.length === 2 &&
+      options.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o)) &&
+      options.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o));
+
+    if (
+      isTfOptions ||
+      qType === 'true_false' ||
+      (/\(\s*[✓✗✔✘]?\s*\)\s*$/.test(prompt) && options.length === 0) ||
+      /(صح\s*(?:أو|و|\/)\s*خطأ|صواب\s*(?:أو|و|\/)\s*خطأ)/i.test(prompt)
+    ) {
+      qType = 'true_false';
+      options = [];
+      prompt = prompt
+        .replace(/\(\s*[✓✗✔✘]?\s*\)\s*$/g, '')
+        .replace(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/gi, '')
+        .trim();
+      if (/^(صح|صواب|true|t|✓|✔|نعم)$/i.test(correctAnswer)) {
+        correctAnswer = 'صح';
+      } else if (/^(خطأ|خطا|false|f|✗|✘|لا)$/i.test(correctAnswer)) {
+        correctAnswer = 'خطأ';
+      }
+    }
+
+    // Map single-letter MCQ correctAnswer ('أ','ب','ج','د' or 'a','b','c','d') to exact option text
+    if (qType === 'mcq' && options.length >= 2) {
+      const cleanLetter = correctAnswer.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+      const letterMap: Record<string, number> = {
+        أ: 0, ا: 0, a: 0, '1': 0,
+        ب: 1, b: 1, '2': 1,
+        ج: 2, c: 2, '3': 2,
+        د: 3, d: 3, '4': 3,
+      };
+      if (cleanLetter in letterMap && options[letterMap[cleanLetter]]) {
+        correctAnswer = options[letterMap[cleanLetter]];
+      } else {
+        correctAnswer = correctAnswer.replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim();
+      }
+    }
+
+    // If marked MCQ but still has fewer than 2 options, reclassify cleanly
+    if (qType === 'mcq' && options.length < 2) {
+      qType = /_{2,}|\.{3,}|…{2,}|أكمل/.test(prompt) ? 'fill_blank' : 'essay';
+    }
+
+    // Reclassify fill_blank vs word_bank accurately
+    if (qType === 'fill_blank' && options.length >= 2) {
+      qType = 'word_bank';
+    }
+    if (qType === 'essay' && /_{3,}|\.{4,}/.test(prompt) && options.length === 0) {
+      qType = 'fill_blank';
+    }
+
+    return {
+      id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      questionType: qType,
+      prompt,
+      options: options.length > 0 ? options : undefined,
+      matchingRight: matchingRight.length > 0 ? matchingRight : undefined,
+      correctAnswer,
+      sourceNumber: typeof rawQ?.sourceNumber === 'number' ? rawQ.sourceNumber : undefined,
+    };
   };
 
   interface ExamExtractionJob {
@@ -1870,6 +2138,7 @@ async function startServer() {
     textChunks?: string[];
     files?: Array<{ mimeType: string; base64Data: string; fileName: string }>;
     nextIndex: number;
+    completedSteps: number;
     totalStepsEstimated: number;
     lastQuestionHint: string;
     consecutiveEmpty: number;
@@ -1933,7 +2202,7 @@ async function startServer() {
     return res.json({ success: true, banks: db.examBanks });
   });
 
-  // Step 1: Initialize chunked AI extraction job for 185-300+ questions without blocking
+  // Step 1: Initialize fast AI extraction job for 185-300+ questions
   app.post('/api/exams/start-extraction', (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
@@ -1944,7 +2213,6 @@ async function startServer() {
         });
       }
 
-      // Clean up jobs older than 45 minutes
       const now = Date.now();
       for (const [k, j] of examExtractionJobs.entries()) {
         if (now - j.createdAt > 45 * 60 * 1000) {
@@ -1976,10 +2244,7 @@ async function startServer() {
         const b64Clean = String(f.base64Data).includes(',') ? String(f.base64Data).split(',')[1] : String(f.base64Data);
         const buf = Buffer.from(b64Clean, 'base64');
 
-        if (
-          fName.toLowerCase().endsWith('.docx') ||
-          mime.includes('wordprocessingml')
-        ) {
+        if (fName.toLowerCase().endsWith('.docx') || mime.includes('wordprocessingml')) {
           const docxText = extractTextFromDocxBuffer(buf);
           if (docxText) {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${docxText}` : docxText;
@@ -1988,20 +2253,23 @@ async function startServer() {
               error: `تعذر قراءة ملف الوورد (${fName}). تأكد أنه بصيغة .docx صالحة أو احفظه بصيغة PDF ثم أعد المحاولة.`,
             });
           }
-        } else if (
-          mime.startsWith('text/') ||
-          /\.(txt|csv|md|json)$/i.test(fName)
-        ) {
+        } else if (mime.startsWith('text/') || /\.(txt|csv|md|json)$/i.test(fName)) {
           const decoded = buf.toString('utf-8').trim();
           if (decoded) {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
           }
         } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
-          nonTextBinaryFiles.push({
-            mimeType: 'application/pdf',
-            base64Data: b64Clean,
-            fileName: fName,
-          });
+          // Try super-fast server text extraction first; if scanned/image PDF, use Gemini multimodal PDF reader
+          const fastPdfText = extractTextFromPdfBuffer(buf);
+          if (fastPdfText) {
+            combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${fastPdfText}` : fastPdfText;
+          } else {
+            nonTextBinaryFiles.push({
+              mimeType: 'application/pdf',
+              base64Data: b64Clean,
+              fileName: fName,
+            });
+          }
         } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fName)) {
           nonTextBinaryFiles.push({
             mimeType: mime.startsWith('image/') ? mime : 'image/png',
@@ -2023,7 +2291,7 @@ async function startServer() {
 
       if (bank) {
         for (const existingQ of bank.questions || []) {
-          seenPrompts.add(normalizeExamPromptKey(existingQ.prompt));
+          seenPrompts.add(normalizeExamPromptKey(existingQ.prompt, existingQ.options));
         }
         bank.extractionComplete = false;
         bank.updatedAt = new Date().toISOString();
@@ -2050,13 +2318,14 @@ async function startServer() {
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       if (combinedExtractedText && nonTextBinaryFiles.length === 0) {
-        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 4000);
+        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 7200);
         examExtractionJobs.set(jobId, {
           jobId,
           bankId: bank.id,
           mode: 'text_chunks',
           textChunks,
           nextIndex: 0,
+          completedSteps: 0,
           totalStepsEstimated: Math.max(1, textChunks.length),
           lastQuestionHint: '',
           consecutiveEmpty: 0,
@@ -2073,7 +2342,6 @@ async function startServer() {
         });
       }
 
-      // Check if all binary files are images (batch 2 images at a time cleanly)
       const allImages = nonTextBinaryFiles.every((f) => f.mimeType.startsWith('image/'));
       if (allImages) {
         const totalSteps = Math.max(1, Math.ceil(nonTextBinaryFiles.length / 2));
@@ -2083,6 +2351,7 @@ async function startServer() {
           mode: 'image_batches',
           files: nonTextBinaryFiles,
           nextIndex: 0,
+          completedSteps: 0,
           totalStepsEstimated: totalSteps,
           lastQuestionHint: '',
           consecutiveEmpty: 0,
@@ -2099,16 +2368,17 @@ async function startServer() {
         });
       }
 
-      // PDF iterative continuation mode (extracts ~45 questions per fast batch without hanging or truncation)
+      // PDF iterative continuation mode (55 questions per fast batch)
       const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
-      const estimatedPdfBatches = Math.max(2, Math.min(10, Math.ceil(pdfSizeMb * 2.5) + 3));
+      const estimatedPdfBatches = Math.max(2, Math.min(10, Math.ceil(pdfSizeMb * 2) + 2));
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
         mode: 'file_iterative',
-        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 4000) : undefined,
+        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 7200) : undefined,
         files: nonTextBinaryFiles,
         nextIndex: 0,
+        completedSteps: 0,
         totalStepsEstimated: estimatedPdfBatches,
         lastQuestionHint: '',
         consecutiveEmpty: 0,
@@ -2130,7 +2400,7 @@ async function startServer() {
     }
   });
 
-  // Step 2: Process one fast batch (~25-45 questions) and persist immediately
+  // Step 2: Process a batch cleanly (supports parallel batchIndex for text_chunks & image_batches)
   app.post('/api/exams/extract-next-batch', async (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
@@ -2139,7 +2409,7 @@ async function startServer() {
         return res.status(500).json({ error: 'مفتاح الذكاء الاصطناعي غير متوفر.' });
       }
 
-      const { jobId } = req.body || {};
+      const { jobId, batchIndex } = req.body || {};
       const job = examExtractionJobs.get(String(jobId || ''));
       if (!job) {
         return res.status(404).json({ error: 'انتهت جلسة الاستخراج أو لم يتم العثور عليها.' });
@@ -2174,12 +2444,12 @@ async function startServer() {
                 },
                 prompt: {
                   type: Type.STRING,
-                  description: 'نص السؤال كاملاً بالضبط كما ورد في الملف دون حذف أو اختصار',
+                  description: 'نص السؤال كاملاً بالضبط دون ترقيم في البداية أو اختصار',
                 },
                 options: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
-                  description: 'الخيارات لأسئلة الاختيار من متعدد أو كلمات الصندوق أو عناصر الترتيب أو العمود الأول للمزاوجة',
+                  description: 'خيارات الاختيار من متعدد فقط (بدون حرف أ، ب، ج، د) أو كلمات الصندوق أو عناصر الترتيب أو العمود الأول للمزاوجة',
                 },
                 matchingRight: {
                   type: Type.ARRAY,
@@ -2188,7 +2458,7 @@ async function startServer() {
                 },
                 correctAnswer: {
                   type: Type.STRING,
-                  description: 'الإجابة الصحيحة إذا كانت مذكورة أو مميزة في الملف، وإلا سلسلة فارغة',
+                  description: 'نص الإجابة الصحيحة بالضبط (ولصح/خطأ اكتب صح أو خطأ فقط) إذا كانت مذكورة في الملف، وإلا سلسلة فارغة',
                 },
                 sourceNumber: {
                   type: Type.INTEGER,
@@ -2204,7 +2474,7 @@ async function startServer() {
           },
           lastQuestionSnippet: {
             type: Type.STRING,
-            description: 'نص مختصر لآخر سؤال تم استخراجه في هذه الدفعة (آخر 8-12 كلمة من السؤال)',
+            description: 'نص مختصر لآخر سؤال تم استخراجه في هذه الدفعة',
           },
         },
         required: ['questions', 'hasMore'],
@@ -2212,47 +2482,60 @@ async function startServer() {
 
       const systemInstruction = `أنت نظام ذكي متخصص في استخراج وتصنيف أسئلة الاختبارات المدرسية بدقة 100% من الملفات العربية والإنجليزية.
 القواعد الصارمة:
-1. استخرج كل سؤال حرفياً وكاملاً مع جميع خياراته (أ، ب، ج، د أو غيرها) ولا تختصر أو تلخص أي سؤال.
-2. صنف نوع كل سؤال بدقة في أحد الأنواع السبعة فقط:
-   - mcq: اختيار من متعدد
-   - true_false: صح / خطأ (أو ضع علامة صح أو خطأ)
-   - matching: مزاوجة / صل العمود أ بالعمود ب
-   - fill_blank: أكمل الفراغ التالي
-   - essay: أسئلة مقالية (عرف، علل، اشرح، اذكر، قارن، أحسب، مسألة، أجب عن...)
-   - ordering: رتب الأحداث أو الخطوات أو الكلمات
-   - word_bank: اختر من صندوق الكلمات / الكلمات المساعدة لملء الفراغات
-3. إذا وُجد نموذج إجابة أو علامة تحديد للإجابة الصحيحة في الملف فاكتبها في correctAnswer، وإلا اتركه فارغاً "".
+1. استخرج كل سؤال حرفياً وكاملاً ولا تختصر أو تحذف أي سؤال. لا تضع رقم السؤال في بداية prompt ولا تضع (أ / ب / ج / د) في بداية كل خيار داخل options.
+2. صنف نوع كل سؤال بدقة في مكانه الصحيح فقط:
+   - mcq: أسئلة الاختيار من متعدد فقط (يجب أن تحتوي options على 3 أو 4 خيارات متميزة).
+   - true_false: أسئلة الصواب والخطأ فقط (ضع علامة صح أو خطأ). اترك options فارغة، واكتب في correctAnswer إما "صح" أو "خطأ" فقط إن وُجد الحل.
+   - matching: أسئلة التوصيل / المزاوجة (ضع عناصر العمود الأول في options وعناصر العمود الثاني في matchingRight).
+   - fill_blank: أسئلة إكمال الفراغ (التي تحتوي على فراغ ..... أو ____ بدون قائمة كلمات مساعدة).
+   - word_bank: أسئلة اختيار الكلمة المناسبة من صندوق الكلمات / القوسين (ضع الكلمات المساعدة في options).
+   - ordering: أسئلة الترتيب (ترتيب الأحداث أو الخطوات أو الأعداد).
+   - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، استنتج، أجب).
+3. إذا وُجد نموذج إجابة أو علامة تحديد للإجابة الصحيحة في الملف فاكتب نص الإجابة الكامل في correctAnswer، وإلا اتركه فارغاً "".
 4. لا تخترع أسئلة من عندك أبداً — استخرج فقط ما هو موجود فعلياً في المحتوى المرسل إليك.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
 
       if (job.mode === 'text_chunks' && job.textChunks) {
-        const chunkText = job.textChunks[job.nextIndex] || '';
-        hasMoreDeterministic = job.nextIndex + 1 < job.textChunks.length;
-        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (دفعة ${job.nextIndex + 1} من ${job.textChunks.length}) دون ترك أي سؤال:\n\n${chunkText}`;
-        job.nextIndex += 1;
+        const targetIdx = typeof batchIndex === 'number' ? batchIndex : job.nextIndex++;
+        const chunkText = job.textChunks[targetIdx] || '';
+        if (!chunkText) {
+          return res.json({
+            success: true,
+            bank,
+            addedCount: 0,
+            totalCount: bank.questions.length,
+            hasMore: false,
+            stepCurrent: job.completedSteps,
+            stepTotal: job.totalStepsEstimated,
+          });
+        }
+        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) وصنف كل سؤال في نوعه الصحيح بدقة:\n\n${chunkText}`;
+        hasMoreDeterministic = true; // finalized below based on completedSteps
       } else if (job.mode === 'image_batches' && job.files) {
-        const batchFiles = job.files.slice(job.nextIndex, job.nextIndex + 2);
-        job.nextIndex += batchFiles.length;
-        hasMoreDeterministic = job.nextIndex < job.files.length;
+        const targetStep = typeof batchIndex === 'number' ? batchIndex : Math.floor(job.nextIndex / 2);
+        const startOffset = targetStep * 2;
+        if (typeof batchIndex !== 'number') job.nextIndex += 2;
+        const batchFiles = job.files.slice(startOffset, startOffset + 2);
         const parts: any[] = batchFiles.map((f) => ({
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         parts.push({
-          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل مع تصنيف نوع كل سؤال وخياراته وإجابته إن وُجدت.',
+          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل وصنف كل سؤال في مكانه الصحيح مع خياراته وإجابته إن وُجدت.',
         });
         contentsPayload = { parts };
+        hasMoreDeterministic = true;
       } else {
-        // file_iterative (PDF)
+        // file_iterative (scanned/complex PDF)
         const parts: any[] = (job.files || []).map((f) => ({
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         const isFirst = job.nextIndex === 0;
         const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج الأسئلة من البداية (من أول سؤال حتى 45 سؤالاً كحد أقصى لهذه الدفعة لضمان اكتمال النص دون انقطاع). إذا بقيت أسئلة أخرى بعد السؤال الأخير في هذه الدفعة فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
+          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج الأسئلة من البداية (من أول سؤال حتى 55 سؤالاً في هذه الدفعة لضمان اكتمال النص دون انقطاع). إذا بقيت أسئلة أخرى بعد السؤال الأخير في هذه الدفعة فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
           : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 45 سؤالاً كحد أقصى في هذه الدفعة، وتجاهل كل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 55 سؤالاً في هذه الدفعة، وتجاهل كل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
         parts.push({ text: batchPrompt });
         contentsPayload = { parts };
         job.nextIndex += 1;
@@ -2277,7 +2560,7 @@ async function startServer() {
             const msg = String(err?.message || '');
             const transient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
             if (!transient || attempt === 2) break;
-            await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
           }
         }
         throw lastErr;
@@ -2293,7 +2576,6 @@ async function startServer() {
       try {
         parsed = JSON.parse(rawJson);
       } catch {
-        // Attempt graceful recovery if array got slightly truncated near end
         const lastObjEnd = rawJson.lastIndexOf('}');
         if (lastObjEnd > 0) {
           try {
@@ -2305,31 +2587,19 @@ async function startServer() {
         }
       }
 
-      const validTypes = new Set(['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank']);
       const incoming = Array.isArray(parsed.questions) ? parsed.questions : [];
       const newlyAdded: any[] = [];
 
-      for (const q of incoming) {
-        const promptText = String(q?.prompt || '').trim();
-        if (promptText.length < 3) continue;
-        const key = normalizeExamPromptKey(promptText);
+      for (const rawQ of incoming) {
+        const cleanedQ = normalizeAndClassifyQuestion(rawQ);
+        if (!cleanedQ) continue;
+        const key = normalizeExamPromptKey(cleanedQ.prompt, cleanedQ.options);
         if (job.seenPrompts.has(key)) continue;
         job.seenPrompts.add(key);
-
-        const qType = validTypes.has(String(q?.questionType)) ? String(q.questionType) : 'essay';
-        newlyAdded.push({
-          id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          questionType: qType,
-          prompt: promptText,
-          options: Array.isArray(q?.options) ? q.options.map((o: any) => String(o).trim()).filter(Boolean) : undefined,
-          matchingRight: Array.isArray(q?.matchingRight)
-            ? q.matchingRight.map((o: any) => String(o).trim()).filter(Boolean)
-            : undefined,
-          correctAnswer: q?.correctAnswer ? String(q.correctAnswer).trim() : '',
-          sourceNumber: typeof q?.sourceNumber === 'number' ? q.sourceNumber : undefined,
-        });
+        newlyAdded.push(cleanedQ);
       }
 
+      job.completedSteps += 1;
       if (newlyAdded.length > 0) {
         bank.questions.push(...newlyAdded);
         job.consecutiveEmpty = 0;
@@ -2341,7 +2611,7 @@ async function startServer() {
 
       let hasMore = false;
       if (hasMoreDeterministic !== null) {
-        hasMore = hasMoreDeterministic;
+        hasMore = job.completedSteps < job.totalStepsEstimated;
       } else {
         const maxPdfBatches = 14;
         hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 2 && job.nextIndex < maxPdfBatches;
@@ -2352,6 +2622,12 @@ async function startServer() {
       saveDatabase();
 
       if (!hasMore) {
+        bank.questions.sort((a: any, b: any) => {
+          const na = typeof a?.sourceNumber === 'number' ? a.sourceNumber : 999999;
+          const nb = typeof b?.sourceNumber === 'number' ? b.sourceNumber : 999999;
+          return na - nb;
+        });
+        saveDatabase();
         examExtractionJobs.delete(job.jobId);
       }
 
@@ -2361,8 +2637,8 @@ async function startServer() {
         addedCount: newlyAdded.length,
         totalCount: bank.questions.length,
         hasMore,
-        stepCurrent: job.nextIndex,
-        stepTotal: Math.max(job.totalStepsEstimated, job.nextIndex),
+        stepCurrent: job.completedSteps,
+        stepTotal: Math.max(job.totalStepsEstimated, job.completedSteps),
       });
     } catch (err: any) {
       console.error('Error in /api/exams/extract-next-batch:', err);
@@ -2378,6 +2654,11 @@ async function startServer() {
           : 'تعذر إكمال الدفعة الحالية من الاستخراج، تم حفظ الأسئلة السابقة بأمان.',
       });
     }
+  });
+
+  // Never serve HTML for unknown /api/* endpoints
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
   });
 
   // --- VITE DEV OR PRODUCTION STATIC SERVING ---
