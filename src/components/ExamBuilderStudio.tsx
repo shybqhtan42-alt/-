@@ -66,12 +66,12 @@ const SUBJECTS_LIST = [
 ];
 
 const CARD_ORDER: ExamQuestionType[] = [
-  'true_false',
   'mcq',
-  'ordering',
+  'true_false',
   'matching',
-  'word_bank',
+  'ordering',
   'fill_blank',
+  'word_bank',
   'essay',
 ];
 
@@ -171,13 +171,11 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const [shuffleSeed, setShuffleSeed] = useState<number>(1);
   const [isRandomOrder, setIsRandomOrder] = useState<boolean>(false);
 
-  // Exam Metadata for Manager Download
-  const [examTitle, setExamTitle] = useState<string>('اختبار دوري معتمد');
-  const [examSemester, setExamSemester] = useState<string>('الفصل الدراسي الثاني 1448 هـ');
+  // Exam Metadata for Official Exam Sheet (Teacher name stays empty unless manager enters it)
+  const [examTitle, setExamTitle] = useState<string>('اختبار دوري');
+  const [examSemester, setExamSemester] = useState<string>('الفصل الدراسي الثاني ١٤٤٨ هـ');
   const [examDuration, setExamDuration] = useState<string>('45');
-  const [examTeacherName, setExamTeacherName] = useState<string>(
-    config.defaultTeacherName || config.authorName || 'صهيب القحطاني'
-  );
+  const [examTeacherName, setExamTeacherName] = useState<string>('');
 
   // Modals & Status
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(null);
@@ -1350,11 +1348,12 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-slate-500 mb-1">اسم المعلم</label>
+                      <label className="block text-[11px] font-bold text-slate-500 mb-1">اسم المعلم (اختياري)</label>
                       <input
                         type="text"
                         value={examTeacherName}
                         onChange={(e) => setExamTeacherName(e.target.value)}
+                        placeholder="اتركه فارغاً لعدم إظهاره"
                         className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold"
                       />
                     </div>
@@ -1388,7 +1387,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 sm:gap-4">
                     {CARD_ORDER.map((qType) => {
                       const availableCount = availableByType[qType].length;
                       const isAvailable = availableCount > 0;
@@ -1399,31 +1398,33 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                       return (
                         <div
                           key={qType}
-                          className={`bg-white rounded-2xl border p-5 flex flex-col items-center text-center transition-all shadow-xs ${
-                            isAvailable
-                              ? 'border-slate-200 hover:border-sky-300'
-                              : 'border-slate-100 opacity-50 bg-slate-50/70'
+                          className={`bg-white rounded-2xl border p-3.5 sm:p-5 flex flex-col items-center text-center transition-all shadow-xs ${
+                            !isAvailable
+                              ? 'border-slate-100 opacity-50 bg-slate-50/70'
+                              : selectedCount > 0
+                              ? 'border-sky-500 ring-2 ring-sky-500/15 shadow-sm'
+                              : 'border-slate-200 hover:border-sky-300'
                           }`}
                         >
                           {/* Top Type Icon */}
-                          <div className="mb-2">{TYPE_ICONS[qType]}</div>
+                          <div className="mb-1.5 sm:mb-2">{TYPE_ICONS[qType]}</div>
 
                           {/* Type Name & Available Count */}
-                          <h4 className="text-sm font-black text-slate-900">{meta.label}</h4>
-                          <p className="text-xs text-slate-500 font-semibold mt-0.5">
+                          <h4 className="text-xs sm:text-sm font-black text-slate-900 leading-tight">{meta.label}</h4>
+                          <p className="text-[11px] sm:text-xs text-slate-500 font-semibold mt-0.5">
                             {availableCount} متوفر
                           </p>
 
                           {/* Main Question Count Controls (+ [count] -) */}
-                          <div className="flex items-center justify-center gap-3 my-4">
+                          <div className="flex items-center justify-center gap-1.5 sm:gap-3 my-3 sm:my-4">
                             <button
                               type="button"
                               disabled={!isAvailable || selectedCount >= availableCount}
                               onClick={() => handleAdjustCount(qType, 1)}
-                              className="w-11 h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center text-lg font-black transition-all cursor-pointer active:scale-95"
+                              className="w-9 h-9 sm:w-11 sm:h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center font-black transition-all cursor-pointer active:scale-95 shrink-0"
                               aria-label={`زيادة عدد أسئلة ${meta.label}`}
                             >
-                              <Plus className="w-4 h-4" />
+                              <Plus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                             </button>
 
                             <input
@@ -1432,28 +1433,28 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               disabled={!isAvailable}
                               value={selectedCount}
                               onChange={(e) => handleSetCountDirect(qType, e.target.value)}
-                              className="w-14 h-10 text-center rounded-xl border border-slate-300 text-sm font-black text-slate-900 bg-white focus:border-sky-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                              className="w-11 sm:w-14 h-9 sm:h-10 text-center rounded-xl border border-slate-300 text-xs sm:text-sm font-black text-slate-900 bg-white focus:border-sky-600 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
                             />
 
                             <button
                               type="button"
                               disabled={!isAvailable || selectedCount <= 0}
                               onClick={() => handleAdjustCount(qType, -1)}
-                              className="w-11 h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center text-lg font-black transition-all cursor-pointer active:scale-95"
+                              className="w-9 h-9 sm:w-11 sm:h-11 rounded-full border-2 border-sky-800 text-sky-900 hover:bg-sky-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center font-black transition-all cursor-pointer active:scale-95 shrink-0"
                               aria-label={`إنقاص عدد أسئلة ${meta.label}`}
                             >
-                              <Minus className="w-4 h-4" />
+                              <Minus className="w-3.5 h-3.5 sm:w-4 sm:h-4" />
                             </button>
                           </div>
 
                           {isAvailable && (
-                            <div className="flex items-center gap-3 text-[11px] mb-2">
+                            <div className="flex items-center gap-2 sm:gap-3 text-[10px] sm:text-[11px] mb-1.5 sm:mb-2">
                               <button
                                 type="button"
                                 onClick={() => setTypeCounts((p) => ({ ...p, [qType]: availableCount }))}
                                 className="text-sky-700 hover:underline font-bold cursor-pointer"
                               >
-                                اختيار الكل ({availableCount})
+                                الكل ({availableCount})
                               </button>
                               <span className="text-slate-300">|</span>
                               <button
@@ -1467,23 +1468,23 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                           )}
 
                           {/* Divider */}
-                          <div className="w-full border-t border-slate-100 my-2" />
+                          <div className="w-full border-t border-slate-100 my-1.5 sm:my-2" />
 
                           {/* Marks Per Question Section (Orange Star + Orange Controls) */}
-                          <div className="flex items-center justify-center gap-1.5 text-xs font-black text-amber-600 mt-1 mb-2.5">
+                          <div className="flex items-center justify-center gap-1 text-[11px] sm:text-xs font-black text-amber-600 mt-1 mb-2">
                             <span>الدرجة لكل سؤال</span>
-                            <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
+                            <Star className="w-3 h-3 sm:w-3.5 sm:h-3.5 fill-amber-500 text-amber-500 shrink-0" />
                           </div>
 
-                          <div className="flex items-center justify-center gap-3">
+                          <div className="flex items-center justify-center gap-1.5 sm:gap-3">
                             <button
                               type="button"
                               disabled={!isAvailable}
                               onClick={() => handleAdjustMarks(qType, 0.5)}
-                              className="w-9 h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95"
+                              className="w-8 h-8 sm:w-9 sm:h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95 shrink-0"
                               aria-label={`زيادة درجة ${meta.label}`}
                             >
-                              <Plus className="w-3.5 h-3.5" />
+                              <Plus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                             </button>
 
                             <input
@@ -1492,17 +1493,17 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               disabled={!isAvailable}
                               value={pointsEach}
                               onChange={(e) => handleSetMarksDirect(qType, e.target.value)}
-                              className="w-14 h-9 text-center rounded-xl border border-slate-300 text-sm font-black text-slate-900 bg-white focus:border-amber-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
+                              className="w-11 sm:w-14 h-8 sm:h-9 text-center rounded-xl border border-slate-300 text-xs sm:text-sm font-black text-slate-900 bg-white focus:border-amber-500 focus:outline-none disabled:bg-slate-100 disabled:text-slate-400"
                             />
 
                             <button
                               type="button"
                               disabled={!isAvailable || pointsEach <= 0.5}
                               onClick={() => handleAdjustMarks(qType, -0.5)}
-                              className="w-9 h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95"
+                              className="w-8 h-8 sm:w-9 sm:h-9 rounded-full border-2 border-amber-500 text-amber-600 hover:bg-amber-50 disabled:border-slate-200 disabled:text-slate-300 flex items-center justify-center transition-all cursor-pointer active:scale-95 shrink-0"
                               aria-label={`إنقاص درجة ${meta.label}`}
                             >
-                              <Minus className="w-3.5 h-3.5" />
+                              <Minus className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                             </button>
                           </div>
                         </div>

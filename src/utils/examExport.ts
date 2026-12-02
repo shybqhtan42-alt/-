@@ -234,73 +234,115 @@ export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
   let { canvas, ctx } = createNewPage();
   pageCanvases.push(canvas);
 
-  // Page 1 Official Saudi Exam Header Box
-  ctx.strokeStyle = '#065f46';
+  const hasTeacherName = Boolean(opts.teacherName && opts.teacherName.trim());
+  const headerHeight = isAnswerKey ? (hasTeacherName ? 228 : 196) : (hasTeacherName ? 276 : 246);
+
+  // Page 1 Official Formal Saudi Ministry Exam Header Box
+  ctx.strokeStyle = '#1e293b';
   ctx.lineWidth = 3;
-  ctx.strokeRect(marginX, 42, contentW, isAnswerKey ? 215 : 275);
+  ctx.strokeRect(marginX, 38, contentW, headerHeight);
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(marginX + 5, 43, contentW - 10, headerHeight - 10);
 
-  ctx.fillStyle = isAnswerKey ? '#064e3b' : '#0f172a';
-  ctx.fillRect(marginX, 42, contentW, 74);
-
-  ctx.fillStyle = '#ffffff';
-  ctx.textAlign = 'right';
-  ctx.font = 'bold 23px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(`المملكة العربية السعودية • وزارة التعليم`, pageW - marginX - 24, 78);
-  ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillStyle = '#a7f3d0';
-  ctx.fillText(opts.schoolName || 'مدرسة عبد الملك بن مروان', pageW - marginX - 24, 104);
-
-  // Left total marks pill inside header
-  ctx.fillStyle = '#f59e0b';
+  // Top Header Row (3 official sections: Right = Ministry & School, Center = Exam Title, Left = Grade Box)
+  const topBandH = 112;
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  ctx.roundRect(marginX + 20, 54, 180, 50, 10);
-  ctx.fill();
-  ctx.textAlign = 'center';
-  ctx.fillStyle = '#0f172a';
-  ctx.font = '900 22px "Cairo", Tahoma, Arial, sans-serif';
-  ctx.fillText(`الدرجة: ${opts.totalMarks}`, marginX + 110, 87);
+  ctx.moveTo(marginX + 5, 38 + topBandH);
+  ctx.lineTo(pageW - marginX - 5, 38 + topBandH);
+  ctx.stroke();
 
+  // Vertical dividers inside top band
+  const colRightX = pageW - marginX - 360;
+  const colLeftX = marginX + 270;
+  ctx.beginPath();
+  ctx.moveTo(colRightX, 43);
+  ctx.lineTo(colRightX, 38 + topBandH);
+  ctx.moveTo(colLeftX, 43);
+  ctx.lineTo(colLeftX, 38 + topBandH);
+  ctx.stroke();
+
+  // Right Box: Kingdom & Ministry & School
+  ctx.fillStyle = '#0f172a';
+  ctx.textAlign = 'right';
+  ctx.font = '900 20px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText('المملكة العربية السعودية', pageW - marginX - 22, 72);
+  ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillStyle = '#334155';
+  ctx.fillText('وزارة التعليم', pageW - marginX - 22, 102);
+  ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillStyle = '#065f46';
+  ctx.fillText(opts.schoolName || 'مدرسة عبد الملك بن مروان', pageW - marginX - 22, 132);
+
+  // Center Box: Official Exam Title + Subject/Grade
   ctx.textAlign = 'center';
-  ctx.fillStyle = isAnswerKey ? '#047857' : '#0f172a';
-  ctx.font = '900 30px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillStyle = isAnswerKey ? '#065f46' : '#0f172a';
+  ctx.font = '900 27px "Cairo", Tahoma, Arial, sans-serif';
   ctx.fillText(
     isAnswerKey ? `نموذج إجابة: ${opts.examTitle}` : opts.examTitle,
-    pageW / 2,
-    158
+    pageW / 2 + 45,
+    88
   );
+  ctx.fillStyle = '#475569';
+  ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText(`${opts.semester}`, pageW / 2 + 45, 126);
 
+  // Left Box: Total Marks & Duration
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '900 21px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText(`الدرجة الكلية: ${opts.totalMarks}`, marginX + 135, 82);
   ctx.fillStyle = '#334155';
+  ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
+  ctx.fillText(`الزمن: ${opts.durationMinutes} دقيقة`, marginX + 135, 122);
+
+  // Middle Row: Subject & Grade
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#0f172a';
   ctx.font = 'bold 21px "Cairo", Tahoma, Arial, sans-serif';
   ctx.fillText(
-    `المادة: ${opts.subject}   |   الصف: ${opts.grade}   |   ${opts.semester}   |   الزمن: ${opts.durationMinutes} دقيقة`,
+    `المادة: ${opts.subject}      |      الصف الدراسي: ${opts.grade}`,
     pageW / 2,
-    198
+    182
   );
 
+  // Student Info / Optional Teacher Name Row
   if (!isAnswerKey) {
     ctx.strokeStyle = '#cbd5e1';
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(marginX + 20, 224);
-    ctx.lineTo(pageW - marginX - 20, 224);
+    ctx.moveTo(marginX + 5, 200);
+    ctx.lineTo(pageW - marginX - 5, 200);
     ctx.stroke();
 
     ctx.textAlign = 'right';
     ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 21px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText('اسم الطالب: ...............................................................', pageW - marginX - 24, 264);
-    ctx.fillText('الصف / الشعبة: ....................', marginX + 420, 264);
-    ctx.fillStyle = '#475569';
-    ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText(`إعداد المعلم: ${opts.teacherName}`, pageW - marginX - 24, 300);
-  } else {
-    ctx.textAlign = 'center';
-    ctx.fillStyle = '#065f46';
     ctx.font = 'bold 20px "Cairo", Tahoma, Arial, sans-serif';
-    ctx.fillText(`نسخة سرية للمدير والمعلم • إعداد: ${opts.teacherName}`, pageW / 2, 236);
+    ctx.fillText('اسم الطالب: ...........................................................', pageW - marginX - 24, 240);
+    ctx.fillText('الفصل / الشعبة: ...................', marginX + 390, 240);
+
+    if (hasTeacherName) {
+      ctx.fillStyle = '#334155';
+      ctx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
+      ctx.fillText(`معلم المادة: ${opts.teacherName.trim()}`, pageW - marginX - 24, 282);
+    }
+  } else if (hasTeacherName) {
+    ctx.strokeStyle = '#cbd5e1';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(marginX + 5, 200);
+    ctx.lineTo(pageW - marginX - 5, 200);
+    ctx.stroke();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#334155';
+    ctx.font = 'bold 19px "Cairo", Tahoma, Arial, sans-serif';
+    ctx.fillText(`معلم المادة: ${opts.teacherName.trim()}`, pageW / 2, 236);
   }
 
-  let cursorY = isAnswerKey ? 286 : 348;
+  let cursorY = 38 + headerHeight + 34;
 
   const ensureSpace = (neededHeight: number) => {
     if (cursorY + neededHeight > maxBodyY) {
@@ -460,7 +502,7 @@ export async function downloadExamPdf(opts: ExamExportOptions): Promise<void> {
     pCtx.font = 'bold 18px "Cairo", Tahoma, Arial, sans-serif';
     pCtx.textAlign = 'right';
     pCtx.fillText(
-      `${opts.schoolName} • ${opts.subject} (${opts.grade}) • خاص بالمدير`,
+      `${opts.schoolName} • ${opts.subject} (${opts.grade})`,
       pageW - marginX,
       pageH - 28
     );
@@ -524,6 +566,7 @@ export function downloadExamWordDoc(opts: ExamExportOptions): void {
     sectionsHtml += `</div></div>`;
   });
 
+  const hasTeacherName = Boolean(opts.teacherName && opts.teacherName.trim());
   const htmlDoc = `<!DOCTYPE html>
 <html dir="rtl" lang="ar">
 <head>
@@ -531,26 +574,29 @@ export function downloadExamWordDoc(opts: ExamExportOptions): void {
 <title>${esc(opts.examTitle)}</title>
 <style>
   body { font-family: 'Cairo', 'Traditional Arabic', Tahoma, Arial, sans-serif; direction: rtl; color: #0f172a; line-height: 1.7; padding: 24px; }
-  .header-table { width: 100%; border-collapse: collapse; border: 2px solid #065f46; margin-bottom: 14px; }
-  .header-table td { padding: 8px 12px; border: 1px solid #cbd5e1; }
+  .header-table { width: 100%; border-collapse: collapse; border: 2px solid #1e293b; margin-bottom: 16px; }
+  .header-table td { padding: 8px 12px; border: 1px solid #94a3b8; }
 </style>
 </head>
 <body>
   <table class="header-table">
     <tr>
-      <td style="background:#0f172a;color:#fff;font-weight:bold;">المملكة العربية السعودية • وزارة التعليم<br/>${esc(opts.schoolName)}</td>
-      <td style="text-align:center;font-weight:bold;font-size:18px;">${esc(isAnswerKey ? `نموذج إجابة: ${opts.examTitle}` : opts.examTitle)}</td>
-      <td style="text-align:center;background:#fef3c7;font-weight:bold;">الدرجة الكلية<br/>${opts.totalMarks}</td>
+      <td style="font-weight:bold;width:32%;">المملكة العربية السعودية<br/>وزارة التعليم<br/><span style="color:#065f46;">${esc(opts.schoolName)}</span></td>
+      <td style="text-align:center;font-weight:bold;font-size:18px;width:44%;">${esc(isAnswerKey ? `نموذج إجابة: ${opts.examTitle}` : opts.examTitle)}<br/><span style="font-size:13px;color:#475569;">${esc(opts.semester)}</span></td>
+      <td style="text-align:center;font-weight:bold;width:24%;">الدرجة الكلية: ${opts.totalMarks}<br/><span style="font-size:13px;color:#334155;">الزمن: ${esc(opts.durationMinutes)} دقيقة</span></td>
     </tr>
     <tr>
-      <td>المادة: ${esc(opts.subject)}</td>
-      <td>الصف: ${esc(opts.grade)} • ${esc(opts.semester)}</td>
-      <td>الزمن: ${esc(opts.durationMinutes)} دقيقة</td>
+      <td colspan="3" style="text-align:center;font-weight:bold;">المادة: ${esc(opts.subject)} &nbsp;&nbsp;|&nbsp;&nbsp; الصف الدراسي: ${esc(opts.grade)}</td>
     </tr>
     ${
-      isAnswerKey
-        ? `<tr><td colspan="3" style="text-align:center;color:#065f46;font-weight:bold;">نسخة نموذج الإجابة للمعلم والمدير • إعداد: ${esc(opts.teacherName)}</td></tr>`
-        : `<tr><td colspan="2">اسم الطالب: ....................................................</td><td>الصف / الشعبة: ................</td></tr>`
+      !isAnswerKey
+        ? `<tr><td colspan="2">اسم الطالب: ....................................................</td><td>الفصل / الشعبة: ................</td></tr>`
+        : ''
+    }
+    ${
+      hasTeacherName
+        ? `<tr><td colspan="3" style="font-weight:bold;color:#334155;">معلم المادة: ${esc(opts.teacherName.trim())}</td></tr>`
+        : ''
     }
   </table>
   ${sectionsHtml}
@@ -588,7 +634,7 @@ export function buildExamExportPayload(
     subject: meta.subject,
     semester: meta.semester,
     durationMinutes: meta.durationMinutes || '45',
-    teacherName: meta.teacherName || meta.config.defaultTeacherName || meta.config.authorName,
+    teacherName: (meta.teacherName || '').trim(),
     schoolName: meta.config.schoolName || 'مدرسة عبد الملك بن مروان',
     platformTitle: meta.config.platformTitle || 'منصة البشير التعليمية',
     sections: activeSections,
