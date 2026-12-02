@@ -246,16 +246,38 @@ function formatMarksLabel(marks: number, lang: ExamLanguageMode, arabicDigits?: 
 
 function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: string): boolean {
   if (!correctAnswer) return false;
-  const normAns = correctAnswer.normalize('NFKC').trim().toLowerCase();
-  const normOpt = opt.normalize('NFKC').trim().toLowerCase();
-  if (!normAns || !normOpt) return false;
-  if (normAns === normOpt || normAns.includes(normOpt) || (normOpt.length >= 4 && normOpt.includes(normAns))) {
+  const cleanAns = correctAnswer
+    .normalize('NFKC')
+    .replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '')
+    .trim()
+    .toLowerCase();
+  const rawAns = correctAnswer.normalize('NFKC').trim().toLowerCase();
+  const normOpt = opt
+    .normalize('NFKC')
+    .replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '')
+    .trim()
+    .toLowerCase();
+
+  if (!normOpt || (!cleanAns && !rawAns)) return false;
+  if (
+    cleanAns === normOpt ||
+    rawAns === normOpt ||
+    (cleanAns.length >= 2 && (cleanAns.includes(normOpt) || (normOpt.length >= 3 && normOpt.includes(cleanAns))))
+  ) {
     return true;
   }
   const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
+  const altLetters = ['ا', 'ب', 'ج', 'د', 'ه', 'و'];
   const enLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const stripped = normAns.replace(/[\(\)\.\-\:\s]/g, '');
-  if (stripped === letters[optIdx] || stripped === enLetters[optIdx]) return true;
+  const stripped = rawAns.replace(/[\(\)\.\-\:\s]/g, '');
+  if (
+    stripped === letters[optIdx] ||
+    stripped === altLetters[optIdx] ||
+    stripped === enLetters[optIdx] ||
+    stripped === String(optIdx + 1)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -356,9 +378,47 @@ function getTemplateTheme(template: ExamPaperTemplate): TemplateTheme {
   }
 }
 
+let cachedMoeLogoPromise: Promise<HTMLImageElement | null> | null = null;
+let cachedMoeDataUrlPromise: Promise<string | null> | null = null;
+
+function loadMinistryLogoDataUrl(): Promise<string | null> {
+  if (cachedMoeDataUrlPromise) return cachedMoeDataUrlPromise;
+  cachedMoeDataUrlPromise = (async () => {
+    try {
+      const res = await fetch('/images/moe_logo.png', { cache: 'force-cache' });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  })();
+  return cachedMoeDataUrlPromise;
+}
+
+function loadMinistryLogoImage(): Promise<HTMLImageElement | null> {
+  if (cachedMoeLogoPromise) return cachedMoeLogoPromise;
+  cachedMoeLogoPromise = new Promise((resolve) => {
+    try {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = '/images/moe_logo.png';
+    } catch {
+      resolve(null);
+    }
+  });
+  return cachedMoeLogoPromise;
+}
+
 function drawMinistryEmblem(ctx: CanvasRenderingContext2D, cx: number, cy: number) {
   ctx.save();
-  // Clean stylized Ministry waves/rays + book emblem matching Saudi MOE silhouette
+  // Fallback stylized Ministry waves/rays + book emblem if raster logo hasn't loaded
   ctx.strokeStyle = '#0d9488';
   ctx.fillStyle = '#0d9488';
   ctx.lineWidth = 2.6;
@@ -372,7 +432,6 @@ function drawMinistryEmblem(ctx: CanvasRenderingContext2D, cx: number, cy: numbe
     ctx.arc(cx + dx, cy + dy, 2.5, 0, Math.PI * 2);
     ctx.fill();
   }
-  // Open book base
   ctx.beginPath();
   ctx.moveTo(cx, cy + 16);
   ctx.quadraticCurveTo(cx - 14, cy + 8, cx - 28, cy + 13);
@@ -391,6 +450,7 @@ function drawMinistryEmblem(ctx: CanvasRenderingContext2D, cx: number, cy: numbe
 }
 
 export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promise<HTMLCanvasElement[]> {
+  const moeLogoImg = await loadMinistryLogoImage();
   const pageW = 1240;
   const pageH = 1754;
   const marginX = 52;
@@ -488,9 +548,18 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
         ctx.fillText(ln, isRtl ? rightEdge : leftEdge, startY + 28 + idx * rStep);
       });
 
-      // Center Emblem
+      // Center Emblem (Official Ministry of Education PNG Logo)
       if (template === 'official') {
-        drawMinistryEmblem(ctx, pageW / 2, startY + 46);
+        if (moeLogoImg && moeLogoImg.naturalWidth > 0) {
+          const maxLogoH = 114;
+          const maxLogoW = 160;
+          const ratio = Math.min(maxLogoW / moeLogoImg.naturalWidth, maxLogoH / moeLogoImg.naturalHeight);
+          const drawW = Math.round(moeLogoImg.naturalWidth * ratio);
+          const drawH = Math.round(moeLogoImg.naturalHeight * ratio);
+          ctx.drawImage(moeLogoImg, pageW / 2 - drawW / 2, startY + (topH - drawH) / 2, drawW, drawH);
+        } else {
+          drawMinistryEmblem(ctx, pageW / 2, startY + 46);
+        }
       } else {
         ctx.textAlign = 'center';
         ctx.fillStyle = '#0f172a';
@@ -1081,7 +1150,8 @@ export async function shareExamPdf(opts: ExamExportOptions): Promise<'shared' | 
   return 'downloaded';
 }
 
-export function downloadExamWordDoc(opts: ExamExportOptions): void {
+export async function downloadExamWordDoc(opts: ExamExportOptions): Promise<void> {
+  const logoDataUrl = await loadMinistryLogoDataUrl();
   const isAnswerKey = Boolean(opts.includeAnswers);
   const lang: ExamLanguageMode = opts.language === 'en' ? 'en' : 'ar';
   const isRtl = lang === 'ar';
@@ -1216,8 +1286,9 @@ export function downloadExamWordDoc(opts: ExamExportOptions): void {
         ${opts.educationOffice?.trim() ? `<br/>${esc(opts.educationOffice.trim())}` : ''}
         ${opts.schoolName?.trim() ? `<br/><span style="color:#065f46;">${esc(opts.schoolName.trim())}</span>` : ''}
       </td>
-      <td style="text-align:center;font-weight:bold;font-size:18px;width:34%;">
-        ${esc(isAnswerKey ? `${isRtl ? 'نموذج إجابة: ' : 'Answer Key: '}${opts.examTitle}` : opts.examTitle)}
+      <td style="text-align:center;font-weight:bold;font-size:16px;width:34%;">
+        ${logoDataUrl ? `<img src="${logoDataUrl}" width="76" height="76" style="display:block;margin:0 auto 4px;" alt="شعار وزارة التعليم" />` : ''}
+        <div>${esc(isAnswerKey ? `${isRtl ? 'نموذج إجابة: ' : 'Answer Key: '}${opts.examTitle}` : opts.examTitle)}</div>
       </td>
       <td style="font-weight:bold;width:30%;">
         ${isRtl ? 'المادة' : 'Subject'}: ${esc(opts.subject)}<br/>

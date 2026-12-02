@@ -211,6 +211,37 @@ function decodePdfLiteralString(raw: string): string {
 }
 
 /**
+ * Detects encoded/Identity-H PDF glyph streams (e.g. "Q@<y+3;U_l7u!pW%kZ") so corrupted text is rejected cleanly.
+ */
+export function isGarbageExtractedText(text: string): boolean {
+  const clean = (text || '').trim();
+  if (!clean) return true;
+  const nonWs = clean.replace(/\s+/g, '');
+  if (nonWs.length < 20) return true;
+
+  const arabicCount = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
+  const weirdSymbolsCount = (nonWs.match(/[@#$%^&*~\\`|_=+<>]/g) || []).length;
+
+  // Check tokens mixing ASCII letters with punctuation/symbols like Q@<y+3;U_l7u!
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  let gibberishTokens = 0;
+  for (const tok of tokens) {
+    if (/[a-zA-Z]/.test(tok) && /[@#$%^&*<>~`|_=+!?;{}\[\]]/.test(tok) && !/^https?:\/\//i.test(tok)) {
+      gibberishTokens++;
+    }
+  }
+
+  if (tokens.length > 0 && gibberishTokens / tokens.length > 0.14) return true;
+  if (weirdSymbolsCount / nonWs.length > 0.08 && arabicCount / nonWs.length < 0.35) return true;
+
+  const meaningfulArabic = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
+  const cleanAsciiWords = (clean.match(/\b[a-zA-Z]{2,}\b/g) || []).length;
+  if (meaningfulArabic < 15 && cleanAsciiWords < 8) return true;
+
+  return false;
+}
+
+/**
  * Extracts readable Arabic/English text from text-based PDF files directly in the browser.
  */
 export async function extractTextFromPdfFileBrowser(file: File): Promise<string> {
@@ -284,8 +315,10 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
       .normalize('NFKC')
       .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
       .trim();
-    const meaningfulChars = (joined.match(/[\u0600-\u06FFa-zA-Z]/g) || []).length;
-    return meaningfulChars >= 20 ? joined : '';
+    if (!joined || isGarbageExtractedText(joined)) {
+      return '';
+    }
+    return joined;
   } catch (err) {
     console.warn('Browser PDF extraction error:', err);
     return '';
@@ -306,21 +339,27 @@ function detectSectionTypeHint(line: string): ExamQuestionType | null {
 }
 
 function isOptionLine(line: string): string | null {
-  const m = line.match(/^\s*(?:[\(\[]?\s*([أابجدهوa-dA-D])\s*[\)\.\-\:\/\]])\s+(.+)$/);
-  if (m) return m[2].trim();
+  const m = line.match(/^\s*(?:[\(\[]?\s*([أابجدهوa-dA-D])\s*[\)\.\-\:\/\]])\s*(.+)$/);
+  if (m && m[2].trim().length > 0) return m[2].trim();
   return null;
 }
 
 function extractInlineOptions(text: string): { prompt: string; options: string[] } {
-  const idx = text.search(/\s+[\(\[]?[أا]\s*[\)\.\-\:\]]\s+/);
-  if (idx <= 3 || !/\s+[\(\[]?ب\s*[\)\.\-\:\]]\s+/.test(text.slice(idx))) {
+  const optStartRegex = /\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\]]\s*/;
+  const idx = text.search(optStartRegex);
+  if (idx <= 3) {
+    return { prompt: text.trim(), options: [] };
+  }
+  const tail = text.slice(idx);
+  const hasSecond = /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]]\s*/.test(tail);
+  if (!hasSecond) {
     return { prompt: text.trim(), options: [] };
   }
   const promptPart = text.slice(0, idx).trim();
-  const optsPart = text.slice(idx).trim();
+  const optsPart = tail.trim();
   const opts = optsPart
-    .split(/\s+(?=[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s+)/)
-    .map((o) => o.replace(/^[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s*/, '').trim())
+    .split(/\s+(?=[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*)/)
+    .map((o) => o.replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim())
     .filter(Boolean);
   return opts.length >= 2 ? { prompt: promptPart, options: opts } : { prompt: text.trim(), options: [] };
 }
@@ -486,4 +525,66 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
 
   flushCurrent();
   return results;
+}
+
+/**
+ * Applies a manager-provided answer key (e.g. "1- أ\n2- ب\n3- صح" or "1. أ 2. ج 3. خطأ" or line-by-line)
+ * directly to a question array cleanly in-browser.
+ */
+export function applyManualAnswerKeyToQuestions(
+  questions: ExamQuestion[],
+  answerKeyText: string
+): { updatedQuestions: ExamQuestion[]; matchedCount: number } {
+  const norm = normalizeDigits((answerKeyText || '').normalize('NFKC'))
+    .replace(/[،,;]+/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .trim();
+
+  if (!norm || questions.length === 0) {
+    return { updatedQuestions: questions, matchedCount: 0 };
+  }
+
+  const numberedMap = new Map<number, string>();
+  const numberedRegex = /(?:^|\s)(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:\s+(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = numberedRegex.exec(norm)) !== null) {
+    const qNum = parseInt(m[1], 10);
+    const val = m[2].trim();
+    if (!Number.isNaN(qNum) && qNum >= 1 && val) {
+      numberedMap.set(qNum, val);
+    }
+  }
+
+  let matchedCount = 0;
+
+  if (numberedMap.size > 0) {
+    const updatedQuestions = questions.map((q, idx) => {
+      const candidate =
+        numberedMap.get(idx + 1) ??
+        (typeof q.sourceNumber === 'number' ? numberedMap.get(q.sourceNumber) : undefined);
+      if (!candidate) return q;
+      const resolved = resolveCleanAnswer(q.questionType, candidate, q.options || []);
+      if (!resolved) return q;
+      matchedCount++;
+      return { ...q, correctAnswer: resolved };
+    });
+    return { updatedQuestions, matchedCount };
+  }
+
+  // Sequential line-by-line mapping (1 answer per line)
+  const rawLines = norm
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const updatedQuestions = questions.map((q, idx) => {
+    const candidate = rawLines[idx];
+    if (!candidate) return q;
+    const resolved = resolveCleanAnswer(q.questionType, candidate, q.options || []);
+    if (!resolved) return q;
+    matchedCount++;
+    return { ...q, correctAnswer: resolved };
+  });
+
+  return { updatedQuestions, matchedCount };
 }

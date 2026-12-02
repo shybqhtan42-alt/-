@@ -2046,17 +2046,17 @@ async function startServer() {
       ? rawQ.matchingRight.map((o: any) => String(o || '').normalize('NFKC').trim()).filter(Boolean)
       : [];
 
-    let correctAnswer = String(rawQ?.correctAnswer || '').normalize('NFKC').trim();
+    let rawAnswer = String(rawQ?.correctAnswer || '').normalize('NFKC').trim();
 
     // Extract inline options if stuck in prompt for MCQ
     if ((qType === 'mcq' || options.length === 0) && options.length < 2) {
-      const idx = prompt.search(/\s+[\(\[]?[أا]\s*[\)\.\-\:\]]\s+/);
-      if (idx > 4 && /\s+[\(\[]?ب\s*[\)\.\-\:\]]\s+/.test(prompt.slice(idx))) {
+      const idx = prompt.search(/\s+[\(\[]?[أاaA]\s*[\)\.\-\:\]]\s*/);
+      if (idx > 4 && /\s+[\(\[]?[بbB]\s*[\)\.\-\:\]]\s*/.test(prompt.slice(idx))) {
         const inlineOpts = prompt
           .slice(idx)
           .trim()
-          .split(/\s+(?=[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s+)/)
-          .map((o) => o.replace(/^[\(\[]?[أابجدهو]\s*[\)\.\-\:\]]\s*/, '').trim())
+          .split(/\s+(?=[\(\[]?[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*)/)
+          .map((o) => o.replace(/^[\(\[]?[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim())
           .filter(Boolean);
         if (inlineOpts.length >= 2) {
           prompt = prompt.slice(0, idx).trim();
@@ -2084,28 +2084,9 @@ async function startServer() {
         .replace(/\(\s*[✓✗✔✘]?\s*\)\s*$/g, '')
         .replace(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/gi, '')
         .trim();
-      if (/^(صح|صواب|true|t|✓|✔|نعم)$/i.test(correctAnswer)) {
-        correctAnswer = 'صح';
-      } else if (/^(خطأ|خطا|false|f|✗|✘|لا)$/i.test(correctAnswer)) {
-        correctAnswer = 'خطأ';
-      }
     }
 
-    // Map single-letter MCQ correctAnswer ('أ','ب','ج','د' or 'a','b','c','d') to exact option text
-    if (qType === 'mcq' && options.length >= 2) {
-      const cleanLetter = correctAnswer.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
-      const letterMap: Record<string, number> = {
-        أ: 0, ا: 0, a: 0, '1': 0,
-        ب: 1, b: 1, '2': 1,
-        ج: 2, c: 2, '3': 2,
-        د: 3, d: 3, '4': 3,
-      };
-      if (cleanLetter in letterMap && options[letterMap[cleanLetter]]) {
-        correctAnswer = options[letterMap[cleanLetter]];
-      } else {
-        correctAnswer = correctAnswer.replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim();
-      }
-    }
+    const correctAnswer = resolveAnswerForQuestionObject({ questionType: qType, options }, rawAnswer);
 
     // If marked MCQ but still has fewer than 2 options, reclassify cleanly
     if (qType === 'mcq' && options.length < 2) {
@@ -2129,6 +2110,35 @@ async function startServer() {
       correctAnswer,
       sourceNumber: typeof rawQ?.sourceNumber === 'number' ? rawQ.sourceNumber : undefined,
     };
+  };
+
+  const resolveAnswerForQuestionObject = (q: any, rawAns: string): string => {
+    let ans = String(rawAns || '').normalize('NFKC').trim();
+    if (!ans) return '';
+    if (q.questionType === 'true_false') {
+      if (/^(صح|صواب|true|t|✓|✔|نعم)$/i.test(ans)) return 'صح';
+      if (/^(خطأ|خطا|false|f|✗|✘|لا)$/i.test(ans)) return 'خطأ';
+    }
+    if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
+      const cleanLetter = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+      const letterMap: Record<string, number> = {
+        أ: 0, ا: 0, a: 0, '1': 0,
+        ب: 1, b: 1, '2': 1,
+        ج: 2, c: 2, '3': 2,
+        د: 3, d: 3, '4': 3,
+        هـ: 4, ه: 4, e: 4, '5': 4,
+        و: 5, f: 5, '6': 5,
+      };
+      if (cleanLetter in letterMap && q.options[letterMap[cleanLetter]]) {
+        return q.options[letterMap[cleanLetter]];
+      }
+      const strippedPrefix = ans.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '').trim();
+      const exactMatch = q.options.find(
+        (opt: string) => String(opt).normalize('NFKC').trim().toLowerCase() === strippedPrefix.toLowerCase()
+      );
+      return exactMatch || strippedPrefix;
+    }
+    return ans;
   };
 
   interface ExamExtractionJob {
@@ -2259,17 +2269,12 @@ async function startServer() {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
           }
         } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
-          // Try super-fast server text extraction first; if scanned/image PDF, use Gemini multimodal PDF reader
-          const fastPdfText = extractTextFromPdfBuffer(buf);
-          if (fastPdfText) {
-            combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${fastPdfText}` : fastPdfText;
-          } else {
-            nonTextBinaryFiles.push({
-              mimeType: 'application/pdf',
-              base64Data: b64Clean,
-              fileName: fName,
-            });
-          }
+          // ALWAYS send PDF files directly to Gemini native multimodal reader so custom Arabic glyph fonts (Identity-H / Canva / Word) never produce gibberish!
+          nonTextBinaryFiles.push({
+            mimeType: 'application/pdf',
+            base64Data: b64Clean,
+            fileName: fName,
+          });
         } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fName)) {
           nonTextBinaryFiles.push({
             mimeType: mime.startsWith('image/') ? mime : 'image/png',
@@ -2368,9 +2373,9 @@ async function startServer() {
         });
       }
 
-      // PDF iterative continuation mode (55 questions per fast batch)
+      // PDF iterative continuation mode (up to 75 questions per batch so 60-question PDFs complete in 1 batch)
       const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
-      const estimatedPdfBatches = Math.max(2, Math.min(10, Math.ceil(pdfSizeMb * 2) + 2));
+      const estimatedPdfBatches = Math.max(1, Math.min(8, Math.ceil(pdfSizeMb * 1.5) + 1));
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
@@ -2458,14 +2463,15 @@ async function startServer() {
                 },
                 correctAnswer: {
                   type: Type.STRING,
-                  description: 'نص الإجابة الصحيحة بالضبط (ولصح/خطأ اكتب صح أو خطأ فقط) إذا كانت مذكورة في الملف، وإلا سلسلة فارغة',
+                  description:
+                    'الإجابة الصحيحة دائماً: للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما في options، ولصح/خطأ اكتب "صح" أو "خطأ" فقط، وللمقالي والفراغ اكتب الإجابة النموذجية المختصرة. إذا لم تكن الإجابة مكتوبة في الملف فقم بحلها بدقة علمية.',
                 },
                 sourceNumber: {
                   type: Type.INTEGER,
                   description: 'رقم السؤال الأصلي في الملف إن وُجد',
                 },
               },
-              required: ['questionType', 'prompt'],
+              required: ['questionType', 'prompt', 'correctAnswer'],
             },
           },
           hasMore: {
@@ -2480,19 +2486,23 @@ async function startServer() {
         required: ['questions', 'hasMore'],
       };
 
-      const systemInstruction = `أنت نظام ذكي متخصص في استخراج وتصنيف أسئلة الاختبارات المدرسية بدقة 100% من الملفات العربية والإنجليزية.
+      const systemInstruction = `أنت نظام ذكي متخصص في استخراج وتصنيف وحل أسئلة الاختبارات المدرسية (${bank.subject} - ${bank.grade}) بدقة 100% من الملفات العربية والإنجليزية.
 القواعد الصارمة:
-1. استخرج كل سؤال حرفياً وكاملاً ولا تختصر أو تحذف أي سؤال. لا تضع رقم السؤال في بداية prompt ولا تضع (أ / ب / ج / د) في بداية كل خيار داخل options.
+1. استخرج كل سؤال حرفياً وكاملاً ولا تختصر أو تدمج الأسئلة معاً. لا تضع رقم السؤال في بداية prompt، ولا تضع (أ / ب / ج / د) في بداية كل خيار داخل options.
 2. صنف نوع كل سؤال بدقة في مكانه الصحيح فقط:
-   - mcq: أسئلة الاختيار من متعدد فقط (يجب أن تحتوي options على 3 أو 4 خيارات متميزة).
-   - true_false: أسئلة الصواب والخطأ فقط (ضع علامة صح أو خطأ). اترك options فارغة، واكتب في correctAnswer إما "صح" أو "خطأ" فقط إن وُجد الحل.
+   - mcq: أسئلة الاختيار من متعدد (يجب وضع كل الخيارات داخل options بوضوح مثل 3 أو 4 خيارات متميزة، لا تترك options فارغة أبداً لأي سؤال له خيارات!).
+   - true_false: أسئلة الصواب والخطأ فقط (ضع علامة صح أو خطأ). اترك options فارغة.
    - matching: أسئلة التوصيل / المزاوجة (ضع عناصر العمود الأول في options وعناصر العمود الثاني في matchingRight).
-   - fill_blank: أسئلة إكمال الفراغ (التي تحتوي على فراغ ..... أو ____ بدون قائمة كلمات مساعدة).
+   - fill_blank: أسئلة إكمال الفراغ التي لا تحتوي على خيارات متعددة أو صندوق كلمات.
    - word_bank: أسئلة اختيار الكلمة المناسبة من صندوق الكلمات / القوسين (ضع الكلمات المساعدة في options).
-   - ordering: أسئلة الترتيب (ترتيب الأحداث أو الخطوات أو الأعداد).
+   - ordering: أسئلة الترتيب.
    - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، استنتج، أجب).
-3. إذا وُجد نموذج إجابة أو علامة تحديد للإجابة الصحيحة في الملف فاكتب نص الإجابة الكامل في correctAnswer، وإلا اتركه فارغاً "".
-4. لا تخترع أسئلة من عندك أبداً — استخرج فقط ما هو موجود فعلياً في المحتوى المرسل إليك.`;
+3. حقل correctAnswer إلزامي لكل سؤال:
+   - إذا وُجدت الإجابة أو التظليل في الملف فاستخرجها بالضبط.
+   - وإذا كان الملف بدون حلول فقم بحل السؤال بدقة علمية تامة!
+   - في mcq اكتب نص الخيار الصحيح حرفياً كما ورد في options.
+   - في true_false اكتب "صح" أو "خطأ" فقط.
+4. لا تخترع أسئلة من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المحتوى المرسل إليك.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
@@ -2511,7 +2521,7 @@ async function startServer() {
             stepTotal: job.totalStepsEstimated,
           });
         }
-        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) وصنف كل سؤال في نوعه الصحيح بدقة:\n\n${chunkText}`;
+        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) وصنف كل سؤال في نوعه الصحيح مع خياراته وإجابته الصحيحة:\n\n${chunkText}`;
         hasMoreDeterministic = true; // finalized below based on completedSteps
       } else if (job.mode === 'image_batches' && job.files) {
         const targetStep = typeof batchIndex === 'number' ? batchIndex : Math.floor(job.nextIndex / 2);
@@ -2522,20 +2532,20 @@ async function startServer() {
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         parts.push({
-          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل وصنف كل سؤال في مكانه الصحيح مع خياراته وإجابته إن وُجدت.',
+          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل وصنف كل سؤال في مكانه الصحيح مع خياراته كاملة وإجابته الصحيحة.',
         });
         contentsPayload = { parts };
         hasMoreDeterministic = true;
       } else {
-        // file_iterative (scanned/complex PDF)
+        // file_iterative (native PDF reader)
         const parts: any[] = (job.files || []).map((f) => ({
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         const isFirst = job.nextIndex === 0;
         const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج الأسئلة من البداية (من أول سؤال حتى 55 سؤالاً في هذه الدفعة لضمان اكتمال النص دون انقطاع). إذا بقيت أسئلة أخرى بعد السؤال الأخير في هذه الدفعة فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
+          ? `هذه الدفعة الأولى: اقرأ جميع صفحات الملف المرفق واستخرج الأسئلة من البداية بالترتيب (حتى 75 سؤالاً في هذه الدفعة بالكامل مع جميع خياراتها وإجاباتها الصحيحة). إذا انتهت جميع أسئلة الملف في هذه الدفعة فاجعل hasMore = false، وإذا بقيت أسئلة تالية فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
           : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 55 سؤالاً في هذه الدفعة، وتجاهل كل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 75 سؤالاً مع جميع خياراتها وإجاباتها الصحيحة، وتجاهل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
         parts.push({ text: batchPrompt });
         contentsPayload = { parts };
         job.nextIndex += 1;
@@ -2653,6 +2663,145 @@ async function startServer() {
           ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً، تم حفظ الأسئلة المستخرجة حتى الآن. يمكنك إعادة المحاولة بعد ثوانٍ.'
           : 'تعذر إكمال الدفعة الحالية من الاستخراج، تم حفظ الأسئلة السابقة بأمان.',
       });
+    }
+  });
+
+  // Step 3: Solve unanswered questions OR map manager-pasted answer key instantly
+  app.post('/api/exams/solve-answers', async (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({
+          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يمكنك لصق الإجابات يدوياً أو تعديلها مباشرة.',
+        });
+      }
+
+      const { bankId, pastedAnswerKey = '', overwriteExisting = false } = req.body || {};
+      if (!Array.isArray(db.examBanks)) db.examBanks = [];
+      const bank = db.examBanks.find((b: any) => b.id === String(bankId || ''));
+      if (!bank || !Array.isArray(bank.questions)) {
+        return res.status(404).json({ error: 'لم يتم العثور على بنك الأسئلة.' });
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+
+      const answerSchema = {
+        type: Type.OBJECT,
+        properties: {
+          answers: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                questionId: { type: Type.STRING },
+                correctAnswer: {
+                  type: Type.STRING,
+                  description:
+                    'للصح والخطأ اكتب "صح" أو "خطأ" فقط. للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما في options. للأنواع الأخرى اكتب الإجابة النموذجية المختصرة.',
+                },
+              },
+              required: ['questionId', 'correctAnswer'],
+            },
+          },
+        },
+        required: ['answers'],
+      };
+
+      const manualKeyTrimmed = String(pastedAnswerKey || '').trim();
+      const targetQuestions = manualKeyTrimmed || overwriteExisting
+        ? bank.questions
+        : bank.questions.filter((q: any) => !String(q.correctAnswer || '').trim());
+
+      if (targetQuestions.length === 0) {
+        return res.json({ success: true, bank, updatedCount: 0 });
+      }
+
+      // Split into batches of 60 questions
+      const batches: any[][] = [];
+      for (let i = 0; i < targetQuestions.length; i += 60) {
+        batches.push(targetQuestions.slice(i, i + 60));
+      }
+
+      const answerMap = new Map<string, string>();
+      const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
+
+      await Promise.all(
+        batches.map(async (batch) => {
+          const qSummaryText = batch
+            .map((q: any, idx: number) => {
+              const globalNum = bank.questions.findIndex((x: any) => x.id === q.id) + 1;
+              const optsStr =
+                Array.isArray(q.options) && q.options.length > 0
+                  ? '\n  الخيارات: ' + q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
+                  : '';
+              return `[id:${q.id}] س${globalNum} (${q.questionType}): ${q.prompt}${optsStr}`;
+            })
+            .join('\n');
+
+          const promptText = manualKeyTrimmed
+            ? `طابق الإجابات المرفقة من المدير مع الأسئلة التالية بدقة تامة.
+نموذج الإجابات المرسل من المدير:
+"""
+${manualKeyTrimmed}
+"""
+
+قائمة الأسئلة:
+${qSummaryText}
+
+قاعدة مهمة: إذا أعطى المدير حرف خيار مثل (أ أو ب أو ج أو د) فاكتب النص الكامل لذلك الخيار من السؤال في correctAnswer، وإذا كان صح/خطأ فاكتب "صح" أو "خطأ" فقط، وإذا لم يوجد سؤال معين في نص المدير فأوجد إجابته الصحيحة علمياً.`
+            : `أجب بدقة علمية عن جميع الأسئلة المدرسية التالية لمادة (${bank.subject} - ${bank.grade}):
+${qSummaryText}
+
+قواعد الإجابة:
+- لأسئلة اختيار من متعدد (mcq): اختر الإجابة الصحيحة واكتب نص الخيار بالضبط كما هو مذكور في الخيارات.
+- لأسئلة صح وخطأ (true_false): اكتب "صح" أو "خطأ" فقط.
+- لأسئلة أكمل الفراغ والمقالي والمزاوجة: اكتب الإجابة النموذجية المختصرة الدقيقة.`;
+
+          const aiRes = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: promptText,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: 'application/json',
+              responseSchema: answerSchema,
+            },
+          });
+
+          const rawJson = (aiRes.text || '{"answers":[]}')
+            .replace(/^```json\s*/i, '')
+            .replace(/```$/i, '')
+            .trim();
+          const parsed = JSON.parse(rawJson);
+          if (Array.isArray(parsed.answers)) {
+            for (const item of parsed.answers) {
+              if (item?.questionId && item?.correctAnswer) {
+                answerMap.set(String(item.questionId), String(item.correctAnswer));
+              }
+            }
+          }
+        })
+      );
+
+      let updatedCount = 0;
+      bank.questions = bank.questions.map((q: any) => {
+        const rawAns = answerMap.get(q.id);
+        if (!rawAns) return q;
+        const cleanedAns = resolveAnswerForQuestionObject(q, rawAns);
+        if (!cleanedAns) return q;
+        updatedCount++;
+        return { ...q, correctAnswer: cleanedAns };
+      });
+      bank.updatedAt = new Date().toISOString();
+      saveDatabase();
+
+      return res.json({ success: true, bank, updatedCount });
+    } catch (err: any) {
+      console.error('Error in /api/exams/solve-answers:', err);
+      return res.status(500).json({ error: 'تعذر إكمال حل الإجابات حالياً، يرجى المحاولة مرة أخرى.' });
     }
   });
 
