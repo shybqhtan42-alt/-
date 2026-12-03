@@ -244,24 +244,32 @@ function formatMarksLabel(marks: number, lang: ExamLanguageMode, arabicDigits?: 
   return `${numStr} درجة`;
 }
 
+function normalizeArabicForMatch(text: string): string {
+  return (text || '')
+    .normalize('NFKC')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
 function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: string): boolean {
   if (!correctAnswer) return false;
-  const cleanAns = correctAnswer
-    .normalize('NFKC')
-    .replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '')
-    .trim()
-    .toLowerCase();
-  const rawAns = correctAnswer.normalize('NFKC').trim().toLowerCase();
-  const normOpt = opt
-    .normalize('NFKC')
-    .replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '')
-    .trim()
-    .toLowerCase();
+  const rawAnsNorm = correctAnswer.normalize('NFKC').trim().toLowerCase();
+  const cleanAns = normalizeArabicForMatch(
+    correctAnswer.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
+  );
+  const normOpt = normalizeArabicForMatch(
+    opt.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
+  );
 
-  if (!normOpt || (!cleanAns && !rawAns)) return false;
+  if (!normOpt || (!cleanAns && !rawAnsNorm)) return false;
   if (
     cleanAns === normOpt ||
-    rawAns === normOpt ||
+    normalizeArabicForMatch(rawAnsNorm) === normOpt ||
     (cleanAns.length >= 2 && (cleanAns.includes(normOpt) || (normOpt.length >= 3 && normOpt.includes(cleanAns))))
   ) {
     return true;
@@ -269,7 +277,7 @@ function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: strin
   const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
   const altLetters = ['ا', 'ب', 'ج', 'د', 'ه', 'و'];
   const enLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const stripped = rawAns.replace(/[\(\)\.\-\:\s]/g, '');
+  const stripped = rawAnsNorm.replace(/[\(\)\.\-\:\s]/g, '');
   if (
     stripped === letters[optIdx] ||
     stripped === altLetters[optIdx] ||
@@ -862,13 +870,17 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
       const tfBarH = section.questionType === 'true_false' ? 38 : 0;
       const matchH = q.matchingRight && q.matchingRight.length > 0 ? 34 : 0;
       const essayH = section.questionType === 'essay' && !isAnswerKey ? 62 : 0;
-      const ansKeyNonMcqH =
-        isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false'
-          ? 36
-          : 0;
+      let ansLines: string[] = [];
+      let ansKeyNonMcqH = 0;
+      if (isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false') {
+        ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        const ansPrefix = lang === 'en' ? '✓ Answer: ' : '✓ الإجابة: ';
+        ansLines = wrapLines(ctx, `${ansPrefix}${d(q.correctAnswer)}`, boxW - 28);
+        ansKeyNonMcqH = Math.max(36, ansLines.length * optLineStep + 14);
+      }
 
       const totalH = promptH + optsH + tfBarH + matchH + essayH + ansKeyNonMcqH + 6;
-      return { promptLines, optRowMode, promptH, optsH, tfBarH, matchH, essayH, ansKeyNonMcqH, totalH };
+      return { promptLines, optRowMode, promptH, optsH, tfBarH, matchH, essayH, ansKeyNonMcqH, ansLines, totalH };
     };
 
     const drawQuestionBlock = (
@@ -1021,15 +1033,27 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
         section.questionType !== 'mcq' &&
         section.questionType !== 'true_false'
       ) {
-        const aY = boxY + measured.totalH - 14;
+        const ansBoxY = boxY + measured.promptH + measured.optsH + measured.tfBarH + measured.matchH;
+        const ansBoxH = measured.ansKeyNonMcqH;
+        ctx.fillStyle = '#dcfce7';
+        ctx.fillRect(boxX + 4, ansBoxY + 2, boxW - 8, Math.max(30, ansBoxH - 4));
+        ctx.strokeStyle = '#86efac';
+        ctx.strokeRect(boxX + 4, ansBoxY + 2, boxW - 8, Math.max(30, ansBoxH - 4));
+
         ctx.fillStyle = '#065f46';
         ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
         ctx.textAlign = isRtl ? 'right' : 'left';
-        ctx.fillText(
-          `${lang === 'en' ? '✓ Answer' : '✓ الإجابة'}: ${d(q.correctAnswer)}`,
-          isRtl ? boxX + boxW - 14 : boxX + 14,
-          aY
-        );
+        const linesToDraw =
+          measured.ansLines && measured.ansLines.length > 0
+            ? measured.ansLines
+            : [`${lang === 'en' ? '✓ Answer' : '✓ الإجابة'}: ${d(q.correctAnswer)}`];
+        let ay = ansBoxY + Math.round(optFontSize * 1.15) + 4;
+        for (const aLn of linesToDraw) {
+          if (aLn) {
+            ctx.fillText(aLn, isRtl ? boxX + boxW - 14 : boxX + 14, ay);
+          }
+          ay += optLineStep;
+        }
       }
     };
 

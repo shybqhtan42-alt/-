@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796172160377,
+    "lastUpdatedTimestamp": 1796314676824,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -150,13 +150,36 @@
       "isExclusive": false
     }
   ],
-  "examBanks": [],
+  "examBanks": [
+    {
+      "id": "bank_1796314160038_ahi74",
+      "title": "diag",
+      "grade": "ثاني متوسط",
+      "subject": "العلوم",
+      "sourceFileName": "ملف_أسئلة",
+      "createdAt": "2026-12-03T16:09:20.038Z",
+      "updatedAt": "2026-12-03T16:09:20.038Z",
+      "questions": [],
+      "extractionComplete": false
+    },
+    {
+      "id": "bank_1796313606575_xz7tc",
+      "title": "ملف_أسئلة",
+      "grade": "ثاني متوسط",
+      "subject": "العلوم",
+      "sourceFileName": "ملف_أسئلة",
+      "createdAt": "2026-12-03T16:00:06.575Z",
+      "updatedAt": "2026-12-03T16:00:06.575Z",
+      "questions": [],
+      "extractionComplete": false
+    }
+  ],
   "deletedSummaryIds": [],
   "deletedStudentIds": [
     "std-1793564992227-1ics"
   ],
-  "version": 26,
-  "lastUpdated": "2026-12-02T00:42:40.377Z",
-  "lastUpdatedTimestamp": 1796172160377,
+  "version": 45,
+  "lastUpdated": "2026-12-03T16:17:56.824Z",
+  "lastUpdatedTimestamp": 1796314676824,
   "isManagerConfigured": true
 }

@@ -1986,15 +1986,50 @@ async function startServer() {
     }
   };
 
-  const splitExamTextIntoChunks = (text: string, maxChars = 7200): string[] => {
+  const ARABIC_DIGITS_MAP: Record<string, string> = {
+    '٠': '0',
+    '١': '1',
+    '٢': '2',
+    '٣': '3',
+    '٤': '4',
+    '٥': '5',
+    '٦': '6',
+    '٧': '7',
+    '٨': '8',
+    '٩': '9',
+  };
+
+  const normalizeDigitsServer = (str: string): string =>
+    (str || '').replace(/[٠-٩]/g, (d) => ARABIC_DIGITS_MAP[d] || d);
+
+  const normalizeArabicCompareServer = (str: string): string =>
+    (str || '')
+      .normalize('NFKC')
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+      .replace(/[أإآ]/g, 'ا')
+      .replace(/ى/g, 'ي')
+      .replace(/ة/g, 'ه')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+
+  const splitExamTextIntoChunks = (text: string, maxChars = 6500): string[] => {
     const clean = text.replace(/\r\n/g, '\n').trim();
     if (!clean) return [];
     const lines = clean.split('\n');
     const chunks: string[] = [];
     let current = '';
 
+    const isQuestionStart = (line: string): boolean =>
+      /^\s*(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*\S/i.test(line);
+
     for (const line of lines) {
-      if (current.length + line.length + 1 > maxChars && current.trim().length > 600) {
+      const nextLen = current.length + line.length + 1;
+      const shouldSplitHere =
+        (nextLen > maxChars && current.trim().length > 500 && (isQuestionStart(line) || line.trim() === '')) ||
+        nextLen > maxChars + 2200;
+
+      if (shouldSplitHere) {
         chunks.push(current.trim());
         current = line;
       } else {
@@ -2008,15 +2043,57 @@ async function startServer() {
   };
 
   const normalizeExamPromptKey = (prompt: string, options?: string[]): string => {
-    const base = (prompt || '')
-      .normalize('NFKC')
-      .replace(/[\u064B-\u065F\u0670]/g, '')
-      .replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .toLowerCase();
-    const optsKey = Array.isArray(options) && options.length > 0 ? '::' + options.join('|').toLowerCase() : '';
+    const base = normalizeArabicCompareServer(
+      (prompt || '').replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
+    );
+    const optsKey =
+      Array.isArray(options) && options.length > 0
+        ? '::' + options.map((o) => normalizeArabicCompareServer(o)).join('|')
+        : '';
     return base + optsKey;
+  };
+
+  const resolveAnswerForQuestionObject = (q: any, rawAns: string): string => {
+    const ans = normalizeDigitsServer(String(rawAns || '').normalize('NFKC')).trim();
+    if (!ans) return '';
+    if (q.questionType === 'true_false') {
+      const strippedTf = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+      if (/^(صح|صواب|true|t|✓|✔|نعم|أ|ا|1)$/i.test(strippedTf)) return 'صح';
+      if (/^(خطأ|خطا|false|f|✗|✘|لا|ب|2)$/i.test(strippedTf)) return 'خطأ';
+    }
+    if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
+      const cleanLetter = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+      const letterMap: Record<string, number> = {
+        أ: 0, ا: 0, a: 0, '1': 0,
+        ب: 1, b: 1, '2': 1,
+        ج: 2, c: 2, '3': 2,
+        د: 3, d: 3, '4': 3,
+        'هـ': 4, ه: 4, e: 4, '5': 4,
+        و: 5, f: 5, '6': 5,
+      };
+      if (cleanLetter in letterMap && q.options[letterMap[cleanLetter]]) {
+        return q.options[letterMap[cleanLetter]];
+      }
+      const strippedPrefix = ans.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '').trim();
+      const normStripped = normalizeArabicCompareServer(strippedPrefix);
+      const exactMatch = q.options.find((opt: string) => normalizeArabicCompareServer(opt) === normStripped);
+      if (exactMatch) return exactMatch;
+      const partialMatch = q.options.find((opt: string) => {
+        const nOpt = normalizeArabicCompareServer(opt);
+        return nOpt.length >= 2 && normStripped.length >= 2 && (nOpt.includes(normStripped) || normStripped.includes(nOpt));
+      });
+      return partialMatch || strippedPrefix;
+    }
+    return ans;
+  };
+
+  const splitOptionSegmentsServer = (rawTail: string): string[] => {
+    const normTail = rawTail.normalize('NFKC').trim();
+    if (!normTail) return [];
+    return normTail
+      .split(/\s+(?=[\(\[]?\s*[أابجدهوa-fA-F]\s*[\)\.\-\:\/\]](?:\s|$))/)
+      .map((seg) => seg.replace(/^[\(\[]?\s*[أابجدهوa-fA-F]\s*[\)\.\-\:\/\]](?:\s+|$)/, '').trim())
+      .filter(Boolean);
   };
 
   const normalizeAndClassifyQuestion = (rawQ: any) => {
@@ -2024,7 +2101,6 @@ async function startServer() {
     let qType = validTypes.has(String(rawQ?.questionType)) ? String(rawQ.questionType) : 'essay';
 
     let prompt = String(rawQ?.prompt || '')
-      .normalize('NFKC')
       .replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -2035,29 +2111,23 @@ async function startServer() {
       ? rawQ.options
           .map((o: any) =>
             String(o || '')
-              .normalize('NFKC')
-              .replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '')
+              .replace(/^[\(\[]?\s*[أابجدهوa-dA-D]\s*[\)\.\-\:\/\]]\s*/, '')
               .trim()
           )
           .filter(Boolean)
       : [];
 
     let matchingRight: string[] = Array.isArray(rawQ?.matchingRight)
-      ? rawQ.matchingRight.map((o: any) => String(o || '').normalize('NFKC').trim()).filter(Boolean)
+      ? rawQ.matchingRight.map((o: any) => String(o || '').trim()).filter(Boolean)
       : [];
 
-    let rawAnswer = String(rawQ?.correctAnswer || '').normalize('NFKC').trim();
+    let rawAnswer = String(rawQ?.correctAnswer || '').trim();
 
     // Extract inline options if stuck in prompt for MCQ
     if ((qType === 'mcq' || options.length === 0) && options.length < 2) {
-      const idx = prompt.search(/\s+[\(\[]?[أاaA]\s*[\)\.\-\:\]]\s*/);
-      if (idx > 4 && /\s+[\(\[]?[بbB]\s*[\)\.\-\:\]]\s*/.test(prompt.slice(idx))) {
-        const inlineOpts = prompt
-          .slice(idx)
-          .trim()
-          .split(/\s+(?=[\(\[]?[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*)/)
-          .map((o) => o.replace(/^[\(\[]?[أابجدهوa-dA-D]\s*[\)\.\-\:\]]\s*/, '').trim())
-          .filter(Boolean);
+      const idx = prompt.search(/\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/);
+      if (idx > 2 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(prompt.slice(idx))) {
+        const inlineOpts = splitOptionSegmentsServer(prompt.slice(idx));
         if (inlineOpts.length >= 2) {
           prompt = prompt.slice(0, idx).trim();
           options = inlineOpts;
@@ -2088,12 +2158,9 @@ async function startServer() {
 
     const correctAnswer = resolveAnswerForQuestionObject({ questionType: qType, options }, rawAnswer);
 
-    // If marked MCQ but still has fewer than 2 options, reclassify cleanly
     if (qType === 'mcq' && options.length < 2) {
       qType = /_{2,}|\.{3,}|…{2,}|أكمل/.test(prompt) ? 'fill_blank' : 'essay';
     }
-
-    // Reclassify fill_blank vs word_bank accurately
     if (qType === 'fill_blank' && options.length >= 2) {
       qType = 'word_bank';
     }
@@ -2112,33 +2179,339 @@ async function startServer() {
     };
   };
 
-  const resolveAnswerForQuestionObject = (q: any, rawAns: string): string => {
-    let ans = String(rawAns || '').normalize('NFKC').trim();
-    if (!ans) return '';
-    if (q.questionType === 'true_false') {
-      if (/^(صح|صواب|true|t|✓|✔|نعم)$/i.test(ans)) return 'صح';
-      if (/^(خطأ|خطا|false|f|✗|✘|لا)$/i.test(ans)) return 'خطأ';
-    }
-    if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
-      const cleanLetter = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
-      const letterMap: Record<string, number> = {
-        أ: 0, ا: 0, a: 0, '1': 0,
-        ب: 1, b: 1, '2': 1,
-        ج: 2, c: 2, '3': 2,
-        د: 3, d: 3, '4': 3,
-        هـ: 4, ه: 4, e: 4, '5': 4,
-        و: 5, f: 5, '6': 5,
-      };
-      if (cleanLetter in letterMap && q.options[letterMap[cleanLetter]]) {
-        return q.options[letterMap[cleanLetter]];
+  /**
+   * 100% Verbatim deterministic parser on server for manager-written / pasted exam text.
+   * Preserves exact author wording without AI rewriting or 503 failure.
+   */
+  const parseExamQuestionsVerbatimServer = (rawText: string) => {
+    const lines = (rawText || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+
+    let currentHint: string | null = null;
+    let currentPrompt = '';
+    let currentOptions: string[] = [];
+    let currentAnswer = '';
+    let currentSourceNumber: number | undefined;
+    const seen = new Set<string>();
+    const results: any[] = [];
+
+    const detectHint = (line: string): string | null => {
+      const clean = line.trim();
+      if (!clean || clean.length > 90) return null;
+      if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean)) return null;
+      if (/[؟?]/.test(clean) || /_{2,}|\.{3,}|…{2,}/.test(clean)) return null;
+      if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
+      const looksHeader =
+        /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|القسم|نوع|[A-Z]\.|Q\d*\s*:)/i.test(
+          clean
+        ) ||
+        clean.endsWith(':') ||
+        clean.length <= 65;
+      if (!looksHeader) return null;
+      if (/(اختر\s*الإجابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح)/i.test(clean)) return 'mcq';
+      if (/(صح\s*(?:أو|و|\/)\s*خطأ|صواب\s*(?:أو|و|\/)\s*خطأ|ضع\s*علامة\s*(?:صح|\(|✓))/i.test(clean)) return 'true_false';
+      if (/(صل\s*العمود|مزاوجة|طابق|اربط\s*بين)/i.test(clean)) return 'matching';
+      if (/(صندوق\s*الكلمات|اختر\s*من\s*القوسين)/i.test(clean)) return 'word_bank';
+      if (/(رتب\s*(?:ما\s*يلي|الأحداث|الكلمات|الخطوات|تصاعديا|تنازليا)|الترتيب)/i.test(clean)) return 'ordering';
+      if (/(أكمل\s*(?:الفراغ|الفراغات|العبارات|الجمل)|املأ\s*الفراغ)/i.test(clean)) return 'fill_blank';
+      if (/(أسئلة\s*مقالية|أجب\s*عن\s*الأسئلة\s*التالية)/i.test(clean)) return 'essay';
+      return null;
+    };
+
+    const flushCurrent = () => {
+      let working = currentPrompt.trim();
+      if (working.length >= 3) {
+        let ans = currentAnswer;
+        const inlineAnsMatch = working.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
+        if (inlineAnsMatch) {
+          if (!ans) ans = inlineAnsMatch[1].trim();
+          working = working.slice(0, inlineAnsMatch.index).trim();
+        }
+
+        let opts = [...currentOptions];
+        if (opts.length === 0) {
+          const idx = working.search(/\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/);
+          if (idx > 2 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(working.slice(idx))) {
+            const parsedOpts = splitOptionSegmentsServer(working.slice(idx));
+            if (parsedOpts.length >= 2) {
+              working = working.slice(0, idx).trim();
+              opts = parsedOpts;
+            }
+          }
+        }
+
+        let tfAns = '';
+        let isTf = false;
+        if (opts.length === 0) {
+          const tfBracket = working.match(/\(\s*([✓✗✔✘]|صح|خطأ|صواب|خطا)?\s*\)\s*$/i);
+          if (tfBracket) {
+            isTf = true;
+            const mark = (tfBracket[1] || '').trim();
+            if (/^(✓|✔|صح|صواب)$/i.test(mark)) tfAns = 'صح';
+            else if (/^(✗|✘|خطأ|خطا)$/i.test(mark)) tfAns = 'خطأ';
+            working = working.slice(0, tfBracket.index).trim();
+          }
+          const tfChoice = working.match(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/i);
+          if (tfChoice) {
+            isTf = true;
+            working = working.slice(0, tfChoice.index).trim();
+          }
+        }
+
+        if (!ans && tfAns) ans = tfAns;
+
+        let qType = currentHint || 'essay';
+        if (opts.length >= 2) {
+          const tfOpts =
+            opts.length === 2 &&
+            opts.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o.trim())) &&
+            opts.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o.trim()));
+          qType = tfOpts ? 'true_false' : currentHint === 'word_bank' ? 'word_bank' : 'mcq';
+        } else if (isTf) {
+          qType = 'true_false';
+        } else if (!currentHint || currentHint === 'mcq') {
+          if (/_{3,}|\.{4,}|…{2,}|أكمل/.test(working)) qType = 'fill_blank';
+          else if (/^(رتب|ما ترتيب)/.test(working)) qType = 'ordering';
+          else if (/^(صل|طابق|زاوج)/.test(working)) qType = 'matching';
+          else qType = 'essay';
+        }
+
+        const finalOpts = qType === 'true_false' ? [] : opts;
+        const dedupeKey = normalizeExamPromptKey(working, finalOpts);
+        if (!seen.has(dedupeKey) && working.length >= 3) {
+          seen.add(dedupeKey);
+          results.push({
+            id: `q_${Date.now()}_${results.length}_${Math.random().toString(36).slice(2, 6)}`,
+            questionType: qType,
+            prompt: working,
+            options: finalOpts.length > 0 ? finalOpts : undefined,
+            correctAnswer: resolveAnswerForQuestionObject({ questionType: qType, options: finalOpts }, ans) || '',
+            sourceNumber: currentSourceNumber,
+          });
+        }
       }
-      const strippedPrefix = ans.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '').trim();
-      const exactMatch = q.options.find(
-        (opt: string) => String(opt).normalize('NFKC').trim().toLowerCase() === strippedPrefix.toLowerCase()
-      );
-      return exactMatch || strippedPrefix;
+      currentPrompt = '';
+      currentOptions = [];
+      currentAnswer = '';
+      currentSourceNumber = undefined;
+    };
+
+    for (const rawLine of lines) {
+      const normLine = normalizeDigitsServer(rawLine.normalize('NFKC'));
+      const hint = detectHint(normLine);
+      if (hint) {
+        flushCurrent();
+        currentHint = hint;
+        continue;
+      }
+
+      const ansMatch = rawLine.match(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|Answer)\s*[:\-]\s*(.+)$/i);
+      if (ansMatch && currentPrompt) {
+        currentAnswer = ansMatch[1].trim();
+        continue;
+      }
+
+      const optMatch = normLine.match(/^[\(\[]?\s*([أابجدهوa-fA-F])\s*[\)\.\-\:\/\]](?:\s*(.+))$/);
+      if (optMatch && optMatch[2].trim().length > 0 && currentPrompt) {
+        const segs = splitOptionSegmentsServer(normLine);
+        currentOptions.push(...(segs.length > 0 ? segs : [optMatch[2].trim()]));
+        continue;
+      }
+
+      const numMatch = normLine.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
+      if (numMatch) {
+        const rawSep = rawLine.match(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
+        flushCurrent();
+        currentSourceNumber = parseInt(numMatch[1], 10);
+        currentPrompt = (rawSep ? rawSep[1] : numMatch[2]).trim();
+        continue;
+      }
+
+      if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 10 || !currentPrompt)) {
+        flushCurrent();
+        currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
+        continue;
+      }
+
+      if (currentPrompt && currentOptions.length > 0) {
+        flushCurrent();
+        currentPrompt = rawLine;
+        continue;
+      }
+
+      if (currentPrompt) {
+        if (
+          (rawLine.endsWith('؟') || rawLine.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(rawLine)) &&
+          (currentPrompt.endsWith('؟') || currentPrompt.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(currentPrompt) || currentPrompt.length > 35)
+        ) {
+          flushCurrent();
+          currentPrompt = rawLine;
+        } else {
+          currentPrompt += ' ' + rawLine;
+        }
+      } else if (rawLine.length >= 4) {
+        currentPrompt = rawLine;
+      }
     }
-    return ans;
+
+    flushCurrent();
+    return results;
+  };
+
+  /**
+   * Deterministic server-side manual answer key matcher.
+   * Aligns strictly with `targetQuestionIds` (the exact 1..N questions in preview) if provided.
+   */
+  const applyManualAnswerKeyServer = (
+    questions: any[],
+    answerKeyText: string,
+    targetQuestionIds?: string[]
+  ): { updatedQuestions: any[]; matchedCount: number } => {
+    const norm = normalizeDigitsServer((answerKeyText || '').normalize('NFKC'))
+      .replace(/[،,;]+/g, '\n')
+      .replace(/\r\n/g, '\n')
+      .trim();
+
+    if (!norm || !Array.isArray(questions) || questions.length === 0) {
+      return { updatedQuestions: questions || [], matchedCount: 0 };
+    }
+
+    const orderedTargets: any[] =
+      Array.isArray(targetQuestionIds) && targetQuestionIds.length > 0
+        ? targetQuestionIds.map((id) => questions.find((q) => q.id === id)).filter(Boolean)
+        : questions;
+
+    const effectiveTargets = orderedTargets.length > 0 ? orderedTargets : questions;
+    const targetIndexById = new Map<string, number>();
+    effectiveTargets.forEach((q, i) => targetIndexById.set(q.id, i + 1));
+
+    const numberedMap = new Map<number, string>();
+    const stdRegex = /(?:^|\s)(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:\s+(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
+    let m: RegExpExecArray | null;
+    while ((m = stdRegex.exec(norm)) !== null) {
+      const qNum = parseInt(m[1], 10);
+      const val = m[2].trim();
+      if (!Number.isNaN(qNum) && qNum >= 1 && val) {
+        numberedMap.set(qNum, val);
+      }
+    }
+
+    if (numberedMap.size === 0) {
+      const compactRegex = /(?:^|\s)(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s+(?=[أابجدهواa-fA-F]|صح|خطأ|صواب|خطا|true|false|✓|✗|[1-6])([^\s\n]+(?:\s+[^\s\n\d]+)*)/gi;
+      while ((m = compactRegex.exec(norm)) !== null) {
+        const qNum = parseInt(m[1], 10);
+        const val = m[2].trim();
+        if (!Number.isNaN(qNum) && qNum >= 1 && val) {
+          numberedMap.set(qNum, val);
+        }
+      }
+    }
+
+    let matchedCount = 0;
+
+    if (numberedMap.size > 0) {
+      const updatedQuestions = questions.map((q) => {
+        const posNum = targetIndexById.get(q.id);
+        const candidate =
+          (posNum !== undefined ? numberedMap.get(posNum) : undefined) ??
+          (typeof q.sourceNumber === 'number' && !targetQuestionIds?.length ? numberedMap.get(q.sourceNumber) : undefined);
+        if (!candidate) return q;
+        const resolved = resolveAnswerForQuestionObject(q, candidate);
+        if (!resolved) return q;
+        matchedCount++;
+        return { ...q, correctAnswer: resolved };
+      });
+      return { updatedQuestions, matchedCount };
+    }
+
+    // Sequential line-by-line mapping only when lines look like compact choices or line counts match closely
+    const rawLines = norm.split('\n').map((l) => l.trim()).filter(Boolean);
+    const looksDirectLines = rawLines.every(
+      (l) =>
+        l.length <= 60 ||
+        /^(?:[أابجدهوa-fA-F]|صح|خطأ|صواب|خطا|true|false|✓|✗|[1-6])$/i.test(l.replace(/[\(\)\.\-\:\s]/g, ''))
+    );
+
+    if (looksDirectLines && rawLines.length > 0) {
+      const lineById = new Map<string, string>();
+      effectiveTargets.forEach((q, idx) => {
+        const cand = rawLines[idx];
+        if (!cand) return;
+        const resolved = resolveAnswerForQuestionObject(q, cand);
+        if (resolved) lineById.set(q.id, resolved);
+      });
+      const updatedQuestions = questions.map((q) => {
+        const resolved = lineById.get(q.id);
+        if (!resolved) return q;
+        matchedCount++;
+        return { ...q, correctAnswer: resolved };
+      });
+      return { updatedQuestions, matchedCount };
+    }
+
+    return { updatedQuestions: questions, matchedCount: 0 };
+  };
+
+  /**
+   * Calls Gemini using primary 'gemini-4-hydrogen' (with ThinkingLevel.LOW) and automatically
+   * falls back to 'gemini-3.1-flash-lite' on transient 503/429 capacity errors so extraction and solving never stall.
+   */
+  const generateExamAiContentWithFallback = async (
+    ai: GoogleGenAI,
+    opts: {
+      contents: any;
+      systemInstruction?: string;
+      responseSchema: any;
+    }
+  ) => {
+    const modelPlans: Array<{ model: string; useThinkingLow: boolean; attempts: number }> = [
+      { model: 'gemini-4-hydrogen', useThinkingLow: true, attempts: 2 },
+      { model: 'gemini-3.1-flash-lite', useThinkingLow: false, attempts: 2 },
+    ];
+
+    let lastErr: any;
+    for (const plan of modelPlans) {
+      for (let attempt = 0; attempt < plan.attempts; attempt++) {
+        try {
+          const configObj: any = {
+            responseMimeType: 'application/json',
+            responseSchema: opts.responseSchema,
+          };
+          if (opts.systemInstruction) {
+            configObj.systemInstruction = opts.systemInstruction;
+          }
+          if (plan.useThinkingLow) {
+            configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+          return await ai.models.generateContent({
+            model: plan.model,
+            contents: opts.contents,
+            config: configObj,
+          });
+        } catch (err: any) {
+          lastErr = err;
+          const msg = String(err?.message || err || '');
+          const retryable =
+            msg.includes('503') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('429') ||
+            msg.includes('RESOURCE_EXHAUSTED') ||
+            msg.includes('NOT_FOUND') ||
+            msg.includes('404');
+          console.error(`Exam AI call failed [${plan.model}] attempt ${attempt + 1}:`, msg.slice(0, 220));
+          if (!retryable) {
+            throw err;
+          }
+          if (attempt < plan.attempts - 1) {
+            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+          }
+        }
+      }
+    }
+    throw lastErr;
   };
 
   interface ExamExtractionJob {
@@ -2212,17 +2585,10 @@ async function startServer() {
     return res.json({ success: true, banks: db.examBanks });
   });
 
-  // Step 1: Initialize fast AI extraction job for 185-300+ questions
+  // Step 1: Initialize fast extraction job (supports exact verbatim text mode + native PDF/image AI mode)
   app.post('/api/exams/start-extraction', (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        return res.status(500).json({
-          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.',
-        });
-      }
-
       const now = Date.now();
       for (const [k, j] of examExtractionJobs.entries()) {
         if (now - j.createdAt > 45 * 60 * 1000) {
@@ -2238,6 +2604,7 @@ async function startServer() {
         rawText = '',
         files = [],
         appendToBankId = '',
+        parseMode = 'ai',
       } = req.body || {};
 
       const uploadedFiles: Array<{ fileName: string; mimeType: string; base64Data: string }> = Array.isArray(files)
@@ -2269,12 +2636,16 @@ async function startServer() {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
           }
         } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
-          // ALWAYS send PDF files directly to Gemini native multimodal reader so custom Arabic glyph fonts (Identity-H / Canva / Word) never produce gibberish!
-          nonTextBinaryFiles.push({
-            mimeType: 'application/pdf',
-            base64Data: b64Clean,
-            fileName: fName,
-          });
+          const pdfText = parseMode === 'verbatim' ? extractTextFromPdfBuffer(buf) : '';
+          if (pdfText && parseExamQuestionsVerbatimServer(pdfText).length > 0) {
+            combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${pdfText}` : pdfText;
+          } else {
+            nonTextBinaryFiles.push({
+              mimeType: 'application/pdf',
+              base64Data: b64Clean,
+              fileName: fName,
+            });
+          }
         } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fName)) {
           nonTextBinaryFiles.push({
             mimeType: mime.startsWith('image/') ? mime : 'image/png',
@@ -2287,6 +2658,12 @@ async function startServer() {
       if (!combinedExtractedText && nonTextBinaryFiles.length === 0) {
         return res.status(400).json({
           error: 'يرجى رفع ملف أسئلة (PDF أو Word .docx أو TXT أو صور صفحات) أو لصق نص الأسئلة.',
+        });
+      }
+
+      if (nonTextBinaryFiles.length > 0 && !process.env.GEMINI_API_KEY) {
+        return res.status(500).json({
+          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.',
         });
       }
 
@@ -2318,12 +2695,50 @@ async function startServer() {
         };
         db.examBanks.unshift(bank);
       }
-      saveDatabase();
 
+      // Immediate 100% Verbatim Text Parsing mode (preserves exact wording/options of pasted/DOCX/TXT text)
+      if (parseMode === 'verbatim' && combinedExtractedText && nonTextBinaryFiles.length === 0) {
+        const parsedQs = parseExamQuestionsVerbatimServer(combinedExtractedText);
+        if (parsedQs.length === 0) {
+          if (!appendToBankId) {
+            db.examBanks = db.examBanks.filter((b: any) => b.id !== bank.id);
+          }
+          return res.status(400).json({
+            error: 'لم يتم التعرف على أسئلة واضحة في النص. تأكد من كتابة الأسئلة بشكل واضح أو استخدم وضع الذكاء الاصطناعي.',
+          });
+        }
+        for (const q of parsedQs) {
+          const key = normalizeExamPromptKey(q.prompt, q.options);
+          if (!seenPrompts.has(key)) {
+            seenPrompts.add(key);
+            bank.questions.push(q);
+          }
+        }
+        bank.extractionComplete = true;
+        bank.updatedAt = new Date().toISOString();
+        saveDatabase();
+        return res.json({
+          success: true,
+          immediateComplete: true,
+          jobId: null,
+          bankId: bank.id,
+          bank,
+          mode: 'verbatim',
+          totalStepsEstimated: 1,
+        });
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(500).json({
+          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يرجى التحقق من Settings > Secrets.',
+        });
+      }
+
+      saveDatabase();
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       if (combinedExtractedText && nonTextBinaryFiles.length === 0) {
-        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 7200);
+        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 6500);
         examExtractionJobs.set(jobId, {
           jobId,
           bankId: bank.id,
@@ -2373,14 +2788,14 @@ async function startServer() {
         });
       }
 
-      // PDF iterative continuation mode (up to 75 questions per batch so 60-question PDFs complete in 1 batch)
+      // PDF iterative continuation mode (30 questions per batch for fast, 503-free verbatim accuracy)
       const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
-      const estimatedPdfBatches = Math.max(1, Math.min(8, Math.ceil(pdfSizeMb * 1.5) + 1));
+      const estimatedPdfBatches = Math.max(1, Math.min(12, Math.ceil(pdfSizeMb * 2.5) + 1));
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
         mode: 'file_iterative',
-        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 7200) : undefined,
+        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 6500) : undefined,
         files: nonTextBinaryFiles,
         nextIndex: 0,
         completedSteps: 0,
@@ -2405,7 +2820,7 @@ async function startServer() {
     }
   });
 
-  // Step 2: Process a batch cleanly (supports parallel batchIndex for text_chunks & image_batches)
+  // Step 2: Process a batch cleanly (uses model fallback gemini-4-hydrogen -> gemini-3.1-flash-lite)
   app.post('/api/exams/extract-next-batch', async (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
@@ -2437,7 +2852,7 @@ async function startServer() {
         properties: {
           questions: {
             type: Type.ARRAY,
-            description: 'قائمة الأسئلة المستخرجة في هذه الدفعة بدقة كاملة دون اختصار',
+            description: 'قائمة الأسئلة المستخرجة حرفياً دون أي اختصار أو إعادة صياغة',
             items: {
               type: Type.OBJECT,
               properties: {
@@ -2449,12 +2864,12 @@ async function startServer() {
                 },
                 prompt: {
                   type: Type.STRING,
-                  description: 'نص السؤال كاملاً بالضبط دون ترقيم في البداية أو اختصار',
+                  description: 'نص السؤال حرفياً بالضبط كلمة بكلمة كما ورد في الملف (فقط احذف رقم السؤال من البداية)',
                 },
                 options: {
                   type: Type.ARRAY,
                   items: { type: Type.STRING },
-                  description: 'خيارات الاختيار من متعدد فقط (بدون حرف أ، ب، ج، د) أو كلمات الصندوق أو عناصر الترتيب أو العمود الأول للمزاوجة',
+                  description: 'جميع خيارات الاختيار من متعدد حرفياً بالضبط (بدون حرف أ، ب، ج، د) أو كلمات الصندوق أو الترتيب أو العمود الأول للمزاوجة',
                 },
                 matchingRight: {
                   type: Type.ARRAY,
@@ -2464,7 +2879,7 @@ async function startServer() {
                 correctAnswer: {
                   type: Type.STRING,
                   description:
-                    'الإجابة الصحيحة دائماً: للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما في options، ولصح/خطأ اكتب "صح" أو "خطأ" فقط، وللمقالي والفراغ اكتب الإجابة النموذجية المختصرة. إذا لم تكن الإجابة مكتوبة في الملف فقم بحلها بدقة علمية.',
+                    'الإجابة الصحيحة: للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما في options، ولصح/خطأ اكتب "صح" أو "خطأ" فقط، وللمقالي والفراغ اكتب الإجابة النموذجية المختصرة.',
                 },
                 sourceNumber: {
                   type: Type.INTEGER,
@@ -2486,23 +2901,21 @@ async function startServer() {
         required: ['questions', 'hasMore'],
       };
 
-      const systemInstruction = `أنت نظام ذكي متخصص في استخراج وتصنيف وحل أسئلة الاختبارات المدرسية (${bank.subject} - ${bank.grade}) بدقة 100% من الملفات العربية والإنجليزية.
+      const systemInstruction = `أنت نظام متخصص في نسخ واستخراج أسئلة الاختبارات المدرسية (${bank.subject} - ${bank.grade}) بدقة حرفية 100% من الملفات والنصوص العربية والإنجليزية.
 القواعد الصارمة:
-1. استخرج كل سؤال حرفياً وكاملاً ولا تختصر أو تدمج الأسئلة معاً. لا تضع رقم السؤال في بداية prompt، ولا تضع (أ / ب / ج / د) في بداية كل خيار داخل options.
+1. النسخ الحرفي التام: انقل نص كل سؤال (prompt) وجميع خياراته (options) حرفياً كلمة بكلمة بالضبط كما وردت في المصدر! يُمنع منعاً باتاً إعادة صياغة السؤال أو اختصاره أو تغيير ألفاظه أو دمجه مع غيره. احذف فقط رقم السؤال الخارجي في بداية السطر وأحرف الخيارات (أ/ب/ج/د).
 2. صنف نوع كل سؤال بدقة في مكانه الصحيح فقط:
-   - mcq: أسئلة الاختيار من متعدد (يجب وضع كل الخيارات داخل options بوضوح مثل 3 أو 4 خيارات متميزة، لا تترك options فارغة أبداً لأي سؤال له خيارات!).
-   - true_false: أسئلة الصواب والخطأ فقط (ضع علامة صح أو خطأ). اترك options فارغة.
-   - matching: أسئلة التوصيل / المزاوجة (ضع عناصر العمود الأول في options وعناصر العمود الثاني في matchingRight).
-   - fill_blank: أسئلة إكمال الفراغ التي لا تحتوي على خيارات متعددة أو صندوق كلمات.
-   - word_bank: أسئلة اختيار الكلمة المناسبة من صندوق الكلمات / القوسين (ضع الكلمات المساعدة في options).
+   - mcq: أسئلة الاختيار من متعدد (ضع جميع الخيارات كاملة في options).
+   - true_false: أسئلة الصواب والخطأ فقط (اترك options فارغة).
+   - matching: أسئلة التوصيل / المزاوجة (ضع العمود الأول في options والعمود الثاني في matchingRight).
+   - fill_blank: أسئلة إكمال الفراغ بدون خيارات.
+   - word_bank: أسئلة اختيار الكلمة من القوسين أو صندوق الكلمات (ضع الكلمات في options).
    - ordering: أسئلة الترتيب.
-   - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، استنتج، أجب).
-3. حقل correctAnswer إلزامي لكل سؤال:
-   - إذا وُجدت الإجابة أو التظليل في الملف فاستخرجها بالضبط.
-   - وإذا كان الملف بدون حلول فقم بحل السؤال بدقة علمية تامة!
-   - في mcq اكتب نص الخيار الصحيح حرفياً كما ورد في options.
-   - في true_false اكتب "صح" أو "خطأ" فقط.
-4. لا تخترع أسئلة من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المحتوى المرسل إليك.`;
+   - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، مسألة، أجب).
+3. حقل correctAnswer إلزامي:
+   - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية.
+   - في mcq اكتب نص الخيار الصحيح حرفياً كما في options، وفي true_false اكتب "صح" أو "خطأ" فقط.
+4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
@@ -2521,8 +2934,8 @@ async function startServer() {
             stepTotal: job.totalStepsEstimated,
           });
         }
-        contentsPayload = `استخرج جميع الأسئلة الموجودة في المقطع النصي التالي بالكامل (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) وصنف كل سؤال في نوعه الصحيح مع خياراته وإجابته الصحيحة:\n\n${chunkText}`;
-        hasMoreDeterministic = true; // finalized below based on completedSteps
+        contentsPayload = `استخرج جميع الأسئلة الموجودة في النص التالي حرفياً كلمة بكلمة دون أي تغيير في الصياغة (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) مع خياراتها وإجاباتها الصحيحة:\n\n${chunkText}`;
+        hasMoreDeterministic = true;
       } else if (job.mode === 'image_batches' && job.files) {
         const targetStep = typeof batchIndex === 'number' ? batchIndex : Math.floor(job.nextIndex / 2);
         const startOffset = targetStep * 2;
@@ -2532,51 +2945,30 @@ async function startServer() {
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         parts.push({
-          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بالكامل وصنف كل سؤال في مكانه الصحيح مع خياراته كاملة وإجابته الصحيحة.',
+          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور حرفياً كلمة بكلمة كما هي مكتوبة مع تصنيف نوعها وخياراتها وإجاباتها الصحيحة.',
         });
         contentsPayload = { parts };
         hasMoreDeterministic = true;
       } else {
-        // file_iterative (native PDF reader)
         const parts: any[] = (job.files || []).map((f) => ({
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         const isFirst = job.nextIndex === 0;
         const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ جميع صفحات الملف المرفق واستخرج الأسئلة من البداية بالترتيب (حتى 75 سؤالاً في هذه الدفعة بالكامل مع جميع خياراتها وإجاباتها الصحيحة). إذا انتهت جميع أسئلة الملف في هذه الدفعة فاجعل hasMore = false، وإذا بقيت أسئلة تالية فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
+          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 30 سؤالاً بالضبط كما هي مكتوبة كلمة بكلمة بالترتيب مع جميع خياراتها وإجاباتها الصحيحة. إذا انتهت جميع أسئلة الملف في هذه الدفعة فاجعل hasMore = false، وإذا بقيت أسئلة تالية فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
           : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 75 سؤالاً مع جميع خياراتها وإجاباتها الصحيحة، وتجاهل الأسئلة السابقة لكي لا تتكرر). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 30 سؤالاً منسوخة حرفياً كلمة بكلمة مع خياراتها وإجاباتها الصحيحة دون تكرار الأسئلة السابقة). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
         parts.push({ text: batchPrompt });
         contentsPayload = { parts };
         job.nextIndex += 1;
       }
 
-      const callWithRetry = async () => {
-        let lastErr: any;
-        for (let attempt = 0; attempt < 3; attempt++) {
-          try {
-            return await ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: contentsPayload,
-              config: {
-                systemInstruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-                responseMimeType: 'application/json',
-                responseSchema,
-              },
-            });
-          } catch (err: any) {
-            lastErr = err;
-            const msg = String(err?.message || '');
-            const transient = msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('429');
-            if (!transient || attempt === 2) break;
-            await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
-          }
-        }
-        throw lastErr;
-      };
+      const aiRes = await generateExamAiContentWithFallback(ai, {
+        contents: contentsPayload,
+        systemInstruction,
+        responseSchema,
+      });
 
-      const aiRes = await callWithRetry();
       const rawJson = (aiRes.text || '{"questions":[],"hasMore":false}')
         .replace(/^```json\s*/i, '')
         .replace(/```$/i, '')
@@ -2623,7 +3015,7 @@ async function startServer() {
       if (hasMoreDeterministic !== null) {
         hasMore = job.completedSteps < job.totalStepsEstimated;
       } else {
-        const maxPdfBatches = 14;
+        const maxPdfBatches = 16;
         hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 2 && job.nextIndex < maxPdfBatches;
       }
 
@@ -2653,13 +3045,17 @@ async function startServer() {
     } catch (err: any) {
       console.error('Error in /api/exams/extract-next-batch:', err);
       const rawMsg = String(err?.message || '');
-      const isQuotaOrKey =
+      const isKeyError =
         rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('403');
-      const isRateLimit = rawMsg.includes('429') || rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE');
-      return res.status(isRateLimit ? 503 : 500).json({
-        error: isQuotaOrKey
+      const isDailyQuota = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+      const isTransientOverload = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE');
+      const status = isDailyQuota ? 429 : isTransientOverload ? 503 : 500;
+      return res.status(status).json({
+        error: isKeyError
           ? 'يرجى التحقق من مفتاح Gemini API في Settings > Secrets.'
-          : isRateLimit
+          : isDailyQuota
+          ? 'تم استنفاد الحصة اليومية المجانية لخادم الذكاء الاصطناعي (20 طلباً يومياً). يمكنك تفعيل مفتاح مدفوع في Settings > Secrets لزيادة الحصة، أو استخدام وضع النسخ الحرفي المباشر ولصق الإجابات فوراً.'
+          : isTransientOverload
           ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً، تم حفظ الأسئلة المستخرجة حتى الآن. يمكنك إعادة المحاولة بعد ثوانٍ.'
           : 'تعذر إكمال الدفعة الحالية من الاستخراج، تم حفظ الأسئلة السابقة بأمان.',
       });
@@ -2670,18 +3066,33 @@ async function startServer() {
   app.post('/api/exams/solve-answers', async (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        return res.status(500).json({
-          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يمكنك لصق الإجابات يدوياً أو تعديلها مباشرة.',
-        });
-      }
-
-      const { bankId, pastedAnswerKey = '', overwriteExisting = false } = req.body || {};
+      const { bankId, pastedAnswerKey = '', overwriteExisting = false, questionIds } = req.body || {};
       if (!Array.isArray(db.examBanks)) db.examBanks = [];
       const bank = db.examBanks.find((b: any) => b.id === String(bankId || ''));
       if (!bank || !Array.isArray(bank.questions)) {
         return res.status(404).json({ error: 'لم يتم العثور على بنك الأسئلة.' });
+      }
+
+      const targetIds: string[] | undefined =
+        Array.isArray(questionIds) && questionIds.length > 0 ? questionIds.map(String) : undefined;
+      const manualKeyTrimmed = String(pastedAnswerKey || '').trim();
+
+      // 1. Always attempt instant deterministic matching FIRST when manager pasted answers!
+      if (manualKeyTrimmed) {
+        const directRes = applyManualAnswerKeyServer(bank.questions, manualKeyTrimmed, targetIds);
+        if (directRes.matchedCount > 0) {
+          bank.questions = directRes.updatedQuestions;
+          bank.updatedAt = new Date().toISOString();
+          saveDatabase();
+          return res.json({ success: true, bank, updatedCount: directRes.matchedCount });
+        }
+      }
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({
+          error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم. يمكنك كتابة الإجابات بصيغة (1- أ، 2- صح) لاعتمادها فوراً.',
+        });
       }
 
       const ai = new GoogleGenAI({
@@ -2711,39 +3122,46 @@ async function startServer() {
         required: ['answers'],
       };
 
-      const manualKeyTrimmed = String(pastedAnswerKey || '').trim();
-      const targetQuestions = manualKeyTrimmed || overwriteExisting
-        ? bank.questions
-        : bank.questions.filter((q: any) => !String(q.correctAnswer || '').trim());
+      const targetPool: any[] = targetIds
+        ? targetIds.map((id) => bank.questions.find((q: any) => q.id === id)).filter(Boolean)
+        : bank.questions;
+
+      const targetQuestions =
+        manualKeyTrimmed || overwriteExisting
+          ? targetPool
+          : targetPool.filter((q: any) => !String(q.correctAnswer || '').trim());
 
       if (targetQuestions.length === 0) {
         return res.json({ success: true, bank, updatedCount: 0 });
       }
 
-      // Split into batches of 60 questions
+      // Split into reliable batches of 25 questions
       const batches: any[][] = [];
-      for (let i = 0; i < targetQuestions.length; i += 60) {
-        batches.push(targetQuestions.slice(i, i + 60));
+      for (let i = 0; i < targetQuestions.length; i += 25) {
+        batches.push(targetQuestions.slice(i, i + 25));
       }
 
       const answerMap = new Map<string, string>();
       const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
 
-      await Promise.all(
-        batches.map(async (batch) => {
-          const qSummaryText = batch
-            .map((q: any, idx: number) => {
-              const globalNum = bank.questions.findIndex((x: any) => x.id === q.id) + 1;
-              const optsStr =
-                Array.isArray(q.options) && q.options.length > 0
-                  ? '\n  الخيارات: ' + q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
-                  : '';
-              return `[id:${q.id}] س${globalNum} (${q.questionType}): ${q.prompt}${optsStr}`;
-            })
-            .join('\n');
+      for (let i = 0; i < batches.length; i += 2) {
+        const pair = batches.slice(i, i + 2);
+        await Promise.all(
+          pair.map(async (batch) => {
+            const qSummaryText = batch
+              .map((q: any) => {
+                const posNum = targetPool.findIndex((x: any) => x.id === q.id) + 1;
+                const optsStr =
+                  Array.isArray(q.options) && q.options.length > 0
+                    ? '\n  الخيارات: ' +
+                      q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
+                    : '';
+                return `[id:${q.id}] س${posNum} (${q.questionType}): ${q.prompt}${optsStr}`;
+              })
+              .join('\n');
 
-          const promptText = manualKeyTrimmed
-            ? `طابق الإجابات المرفقة من المدير مع الأسئلة التالية بدقة تامة.
+            const promptText = manualKeyTrimmed
+              ? `طابق الإجابات المرفقة من المدير مع الأسئلة التالية بدقة تامة.
 نموذج الإجابات المرسل من المدير:
 """
 ${manualKeyTrimmed}
@@ -2752,8 +3170,8 @@ ${manualKeyTrimmed}
 قائمة الأسئلة:
 ${qSummaryText}
 
-قاعدة مهمة: إذا أعطى المدير حرف خيار مثل (أ أو ب أو ج أو د) فاكتب النص الكامل لذلك الخيار من السؤال في correctAnswer، وإذا كان صح/خطأ فاكتب "صح" أو "خطأ" فقط، وإذا لم يوجد سؤال معين في نص المدير فأوجد إجابته الصحيحة علمياً.`
-            : `أجب بدقة علمية عن جميع الأسئلة المدرسية التالية لمادة (${bank.subject} - ${bank.grade}):
+قاعدة مهمة: إذا أعطى المدير حرف خيار مثل (أ أو ب أو ج أو د) فاكتب النص الكامل لذلك الخيار من السؤال في correctAnswer، وإذا كان صح/خطأ فاكتب "صح" أو "خطأ" فقط.`
+              : `أجب بدقة علمية عن جميع الأسئلة المدرسية التالية لمادة (${bank.subject} - ${bank.grade}):
 ${qSummaryText}
 
 قواعد الإجابة:
@@ -2761,30 +3179,26 @@ ${qSummaryText}
 - لأسئلة صح وخطأ (true_false): اكتب "صح" أو "خطأ" فقط.
 - لأسئلة أكمل الفراغ والمقالي والمزاوجة: اكتب الإجابة النموذجية المختصرة الدقيقة.`;
 
-          const aiRes = await ai.models.generateContent({
-            model: 'gemini-4-hydrogen',
-            contents: promptText,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              responseMimeType: 'application/json',
+            const aiRes = await generateExamAiContentWithFallback(ai, {
+              contents: promptText,
               responseSchema: answerSchema,
-            },
-          });
+            });
 
-          const rawJson = (aiRes.text || '{"answers":[]}')
-            .replace(/^```json\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          const parsed = JSON.parse(rawJson);
-          if (Array.isArray(parsed.answers)) {
-            for (const item of parsed.answers) {
-              if (item?.questionId && item?.correctAnswer) {
-                answerMap.set(String(item.questionId), String(item.correctAnswer));
+            const rawJson = (aiRes.text || '{"answers":[]}')
+              .replace(/^```json\s*/i, '')
+              .replace(/```$/i, '')
+              .trim();
+            const parsed = JSON.parse(rawJson);
+            if (Array.isArray(parsed.answers)) {
+              for (const item of parsed.answers) {
+                if (item?.questionId && item?.correctAnswer) {
+                  answerMap.set(String(item.questionId), String(item.correctAnswer));
+                }
               }
             }
-          }
-        })
-      );
+          })
+        );
+      }
 
       let updatedCount = 0;
       bank.questions = bank.questions.map((q: any) => {
@@ -2801,7 +3215,21 @@ ${qSummaryText}
       return res.json({ success: true, bank, updatedCount });
     } catch (err: any) {
       console.error('Error in /api/exams/solve-answers:', err);
-      return res.status(500).json({ error: 'تعذر إكمال حل الإجابات حالياً، يرجى المحاولة مرة أخرى.' });
+      const rawMsg = String(err?.message || '');
+      const isKeyError =
+        rawMsg.includes('API_KEY_INVALID') || rawMsg.includes('PERMISSION_DENIED') || rawMsg.includes('403');
+      const isDailyQuota = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+      const isTransientOverload = rawMsg.includes('503') || rawMsg.includes('UNAVAILABLE');
+      const status = isDailyQuota ? 429 : isTransientOverload ? 503 : 500;
+      return res.status(status).json({
+        error: isKeyError
+          ? 'يرجى التحقق من مفتاح Gemini API في Settings > Secrets.'
+          : isDailyQuota
+          ? 'تم استنفاد الحصة اليومية المجانية لخادم الذكاء الاصطناعي (20 طلباً يومياً). يمكنك تفعيل مفتاح مدفوع في Settings > Secrets أو استخدام «إعطاء / لصق الإجابات» يدوياً لاعتمادها فوراً.'
+          : isTransientOverload
+          ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً. يمكنك استخدام «إعطاء / لصق الإجابات» يدوياً أو إعادة المحاولة بعد ثوانٍ.'
+          : 'تعذر إكمال حل الإجابات حالياً، يرجى المحاولة مرة أخرى.',
+      });
     }
   });
 

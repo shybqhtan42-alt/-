@@ -194,6 +194,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
   const [pastedText, setPastedText] = useState<string>('');
   const [showPasteBox, setShowPasteBox] = useState(false);
+  const [textParseMode, setTextParseMode] = useState<'verbatim' | 'ai'>('verbatim');
   const [isExtracting, setIsExtracting] = useState(false);
   const [extractProgress, setExtractProgress] = useState<{
     stepCurrent: number;
@@ -251,6 +252,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const [answerModalOpen, setAnswerModalOpen] = useState(false);
   const [pastedAnswerKey, setPastedAnswerKey] = useState('');
   const [isSolvingAnswers, setIsSolvingAnswers] = useState(false);
+  const [answerFeedback, setAnswerFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string } | null>(
+    null
+  );
 
   const syncLocalCache = (nextBanks: ExamQuestionBank[]) => {
     try {
@@ -416,6 +420,11 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       Math.round(
         selectedSections.reduce((sum, s) => sum + s.questions.length * s.pointsPerQuestion, 0) * 10
       ) / 10,
+    [selectedSections]
+  );
+
+  const selectedQuestionIds = useMemo(
+    () => selectedSections.flatMap((s) => s.questions.map((q) => q.id)),
     [selectedSections]
   );
 
@@ -634,6 +643,15 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         }
       }
 
+      const hasImageFilesOnly = payloadFiles.some((f) => {
+        const lowerName = f.fileName.toLowerCase();
+        return /\.(png|jpe?g|webp|gif|bmp)$/i.test(lowerName) || f.mimeType.startsWith('image/');
+      });
+      const effectiveParseMode: 'verbatim' | 'ai' =
+        !hasImageFilesOnly && (combinedRawText.length > 0 || payloadFiles.length > 0) && textParseMode === 'verbatim'
+          ? 'verbatim'
+          : 'ai';
+
       let startRes: Response | null = null;
       let startParsed: { isStaticHost: boolean; data: any } = { isStaticHost: true, data: null };
 
@@ -651,6 +669,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
             sourceFileName: selectedFiles[0]?.name || 'أسئلة_منسوخة.txt',
             rawText: combinedRawText,
             files: payloadFiles,
+            parseMode: effectiveParseMode,
           }),
         });
         startParsed = await safeReadJsonResponse(startRes);
@@ -665,25 +684,37 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         if (!startRes.ok) {
           throw new Error(startParsed.data?.error || 'تعذر بدء استخراج الأسئلة من الملف.');
         }
-        if (!startParsed.data || !startParsed.data.jobId) {
-          throw new Error('استجابة غير مكتملة من الخادم، يرجى إعادة المحاولة.');
-        }
 
-        const jobId: string = startParsed.data.jobId;
-        const newBankId: string = startParsed.data.bankId;
-        const mode: string = startParsed.data.mode || 'file_iterative';
-        latestBank = startParsed.data.bank;
-        let stepTotal: number = startParsed.data.totalStepsEstimated || 1;
+        // Fast immediate completion (100% verbatim parsed written/DOCX/TXT bank)
+        if (startParsed.data?.immediateComplete && startParsed.data?.bank) {
+          latestBank = startParsed.data.bank;
+          setBanks((prev) => {
+            const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
+            syncLocalCache(updated);
+            return updated;
+          });
+          setSelectedBankId(latestBank.id);
+          setBuilderGradeFilter('الكل');
+        } else {
+          if (!startParsed.data || !startParsed.data.jobId) {
+            throw new Error('استجابة غير مكتملة من الخادم، يرجى إعادة المحاولة.');
+          }
 
-        setBanks((prev) => {
-          const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
-          syncLocalCache(updated);
-          return updated;
-        });
-        setSelectedBankId(newBankId);
-        setBuilderGradeFilter('الكل');
+          const jobId: string = startParsed.data.jobId;
+          const newBankId: string = startParsed.data.bankId;
+          const mode: string = startParsed.data.mode || 'file_iterative';
+          latestBank = startParsed.data.bank;
+          let stepTotal: number = startParsed.data.totalStepsEstimated || 1;
 
-        if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
+          setBanks((prev) => {
+            const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
+            syncLocalCache(updated);
+            return updated;
+          });
+          setSelectedBankId(newBankId);
+          setBuilderGradeFilter('الكل');
+
+          if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
           // Run deterministic chunks 2-at-a-time in parallel for ultra-fast extraction!
           let completedCount = 0;
           const concurrency = 2;
@@ -797,6 +828,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
             });
           }
+        }
         }
       }
 
@@ -947,9 +979,14 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }).catch(() => {});
   };
 
-  const handleSolveAnswersWithAi = async (targetBank: ExamQuestionBank, overwriteExisting = false) => {
+  const handleSolveAnswersWithAi = async (
+    targetBank: ExamQuestionBank,
+    overwriteExisting = false,
+    openPreviewAfter = true
+  ) => {
     if (!targetBank || isSolvingAnswers) return;
     setIsSolvingAnswers(true);
+    setAnswerFeedback(null);
     setStatusBanner(null);
     try {
       const res = await fetch('/api/exams/solve-answers', {
@@ -961,6 +998,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         body: JSON.stringify({
           bankId: targetBank.id,
           overwriteExisting,
+          questionIds: selectedQuestionIds.length > 0 ? selectedQuestionIds : undefined,
         }),
       });
       const parsed = await safeReadJsonResponse(res);
@@ -979,18 +1017,24 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         syncLocalCache(next);
         return next;
       });
-      if (previewModalOpen) {
-        setPreviewShowAnswers(true);
+      setAnswerModalOpen(false);
+      setPreviewShowAnswers(true);
+      if (openPreviewAfter && totalSelectedQuestions > 0) {
+        setPreviewModalOpen(true);
       }
-      setStatusBanner({
-        type: 'success',
-        message: `تم توفير الإجابات الصحيحة لعدد ${parsed.data.updatedCount ?? updatedBank.questions.length} سؤالاً بنجاح — يمكنك الآن إظهار الإجابات مباشرة!`,
-      });
+      const msg = {
+        type: 'success' as const,
+        message: `تم توفير الإجابات الصحيحة لعدد ${parsed.data.updatedCount ?? updatedBank.questions.length} سؤالاً بنجاح وفتح معاينة الإجابات!`,
+      };
+      setAnswerFeedback(msg);
+      setStatusBanner(msg);
     } catch (err: any) {
-      setStatusBanner({
-        type: 'error',
+      const errMsg = {
+        type: 'error' as const,
         message: err?.message || 'حدث خطأ أثناء حل الإجابات.',
-      });
+      };
+      setAnswerFeedback(errMsg);
+      setStatusBanner(errMsg);
     } finally {
       setIsSolvingAnswers(false);
     }
@@ -1001,18 +1045,24 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     if (!activeBank || isSolvingAnswers) return;
     const rawKey = pastedAnswerKey.trim();
     if (!rawKey) {
-      setStatusBanner({
-        type: 'error',
-        message: 'يرجى لصق نموذج الإجابات أولاً (مثال: 1- أ، 2- ب، 3- صح...).',
-      });
+      const msg = {
+        type: 'error' as const,
+        message: 'يرجى كتابة أو لصق الإجابات أولاً (مثال: 1- أ، 2- ب، 3- صح...).',
+      };
+      setAnswerFeedback(msg);
+      setStatusBanner(msg);
       return;
     }
 
     setIsSolvingAnswers(true);
+    setAnswerFeedback(null);
     setStatusBanner(null);
     try {
       let updatedBank: ExamQuestionBank | null = null;
       let matchedCount = 0;
+
+      // Apply instant local matching against selected exam questions first so offline/edge cases never lose answers
+      const targetIds = selectedQuestionIds.length > 0 ? selectedQuestionIds : undefined;
 
       try {
         const res = await fetch('/api/exams/solve-answers', {
@@ -1024,6 +1074,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           body: JSON.stringify({
             bankId: activeBank.id,
             pastedAnswerKey: rawKey,
+            questionIds: targetIds,
           }),
         });
         const parsed = await safeReadJsonResponse(res);
@@ -1036,7 +1087,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       }
 
       if (!updatedBank) {
-        const resLocal = applyManualAnswerKeyToQuestions(activeBank.questions || [], rawKey);
+        const resLocal = applyManualAnswerKeyToQuestions(activeBank.questions || [], rawKey, targetIds);
         matchedCount = resLocal.matchedCount;
         updatedBank = {
           ...activeBank,
@@ -1059,16 +1110,27 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         return next;
       });
 
-      setAnswerModalOpen(false);
-      setPastedAnswerKey('');
-      setPreviewShowAnswers(true);
-      setStatusBanner({
-        type: matchedCount > 0 ? 'success' : 'info',
-        message:
-          matchedCount > 0
-            ? `تم اعتماد وتطبيق إجابات ${matchedCount} سؤالاً فوراً — ستظهر الإجابات في المعاينة والملفات على طول!`
-            : 'تأكد من ترقيم الإجابات (مثال: 1- أ، 2- صح) ليتم مطابقتها مع الأسئلة.',
-      });
+      if (matchedCount > 0) {
+        setAnswerModalOpen(false);
+        setPastedAnswerKey('');
+        setPreviewShowAnswers(true);
+        if (totalSelectedQuestions > 0) {
+          setPreviewModalOpen(true);
+        }
+        const okMsg = {
+          type: 'success' as const,
+          message: `تم اعتماد إجابات ${matchedCount} سؤالاً فوراً وتم فتح نموذج الإجابات المظلّل بالأخضر!`,
+        };
+        setAnswerFeedback(okMsg);
+        setStatusBanner(okMsg);
+      } else {
+        const warnMsg = {
+          type: 'error' as const,
+          message: 'لم يتم مطابقة أي إجابة — تأكد من ترقيم الإجابات مثل: 1- أ ، 2- صح ، أو سطر لكل سؤال بالترتيب.',
+        };
+        setAnswerFeedback(warnMsg);
+        setStatusBanner(warnMsg);
+      }
     } finally {
       setIsSolvingAnswers(false);
     }
@@ -1102,26 +1164,41 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     mode: 'exam_pdf' | 'answer_pdf' | 'exam_word' | 'answer_word' | 'share_pdf' | 'share_answer_pdf'
   ) => {
     if (!activeBank || selectedSections.length === 0) {
-      setStatusBanner({
-        type: 'error',
+      const msg = {
+        type: 'error' as const,
         message: 'اختر عدداً من الأسئلة أولاً (اضغط + في البطاقات) قبل التنزيل أو المشاركة.',
-      });
+      };
+      setAnswerFeedback(msg);
+      setStatusBanner(msg);
       return;
     }
 
     const isAnswerMode = mode === 'answer_pdf' || mode === 'answer_word' || mode === 'share_answer_pdf';
+
+    if (isAnswerMode && answerCoverageStats.answeredSel === 0) {
+      const infoMsg = {
+        type: 'info' as const,
+        message: 'لا توجد إجابات محفوظة للأسئلة المختارة بعد — الصق الإجابات هنا أو اضغط «حل الكل بالذكاء الاصطناعي» لتظهر وتُنزّل على طول.',
+      };
+      setAnswerFeedback(infoMsg);
+      setAnswerModalOpen(true);
+      return;
+    }
+
     const payload = buildPayloadForMode(isAnswerMode);
     if (!payload) return;
 
     if (mode === 'exam_word' || mode === 'answer_word') {
       await downloadExamWordDoc(payload);
-      setStatusBanner({
-        type: 'success',
+      const okMsg = {
+        type: 'success' as const,
         message:
           mode === 'answer_word'
-            ? 'تم تنزيل نموذج الإجابة بصيغة Word (.doc).'
+            ? 'تم تنزيل نموذج الإجابة بصيغة Word (.doc) بنجاح.'
             : 'تم تنزيل ورقة الاختبار بصيغة Word (.doc) القابل للتعديل.',
-      });
+      };
+      setAnswerFeedback(okMsg);
+      setStatusBanner(okMsg);
       return;
     }
 
@@ -1129,25 +1206,31 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     try {
       if (mode === 'share_pdf' || mode === 'share_answer_pdf') {
         const res = await shareExamPdf(payload);
-        setStatusBanner({
-          type: 'success',
+        const okMsg = {
+          type: 'success' as const,
           message:
             res === 'shared'
               ? 'تمت مشاركة ملف الـ PDF بنجاح.'
               : 'تم تنزيل ملف الـ PDF على جهازك للمشاركة.',
-        });
+        };
+        setAnswerFeedback(okMsg);
+        setStatusBanner(okMsg);
       } else {
         await downloadExamPdf(payload);
-        setStatusBanner({
-          type: 'success',
+        const okMsg = {
+          type: 'success' as const,
           message:
             mode === 'answer_pdf'
-              ? 'تم تنزيل ملف إجابات PDF بنجاح.'
+              ? 'تم تنزيل ملف إجابات PDF المظلّل بالإجابات الصحيحة بنجاح.'
               : `تم تنزيل ورقة الاختبار PDF (${totalSelectedQuestions} سؤالاً / ${totalExamMarks} درجة) بنجاح.`,
-        });
+        };
+        setAnswerFeedback(okMsg);
+        setStatusBanner(okMsg);
       }
     } catch (e) {
-      setStatusBanner({ type: 'error', message: 'حدث خطأ أثناء تجهيز ملف الـ PDF.' });
+      const errMsg = { type: 'error' as const, message: 'حدث خطأ أثناء تجهيز ملف الـ PDF.' };
+      setAnswerFeedback(errMsg);
+      setStatusBanner(errMsg);
     } finally {
       setIsExportingPdf(false);
     }
@@ -1385,20 +1468,52 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
             </div>
 
             {showPasteBox && (
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  لصق نص الأسئلة (يمكنك لصق 185 إلى 300 سؤال دفعة واحدة)
+              <div className="space-y-2 bg-slate-50/90 p-3.5 rounded-2xl border border-slate-200">
+                <label className="block text-xs font-bold text-slate-700">
+                  كتابة أو لصق نص الأسئلة (1 إلى 300 سؤال)
                 </label>
                 <textarea
                   rows={7}
                   value={pastedText}
                   onChange={(e) => setPastedText(e.target.value)}
                   disabled={isExtracting}
-                  placeholder="الصق الأسئلة هنا وسيقوم النظام بتصنيف كل سؤال تلقائياً في مكانه الصحيح..."
-                  className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs leading-relaxed focus:bg-white focus:border-sky-600"
+                  placeholder={'مثال:\n1- عاصمة المملكة العربية السعودية هي:\nأ- الرياض  ب- جدة  ج- الدمام  د- مكة\n2- الشمس نجم مضيء ( صح / خطأ )'}
+                  className="w-full p-3 bg-white border border-slate-200 rounded-xl text-xs leading-relaxed focus:border-sky-600 focus:outline-none"
                 />
               </div>
             )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-50 p-3 rounded-2xl border border-slate-200">
+              <div className="text-[11px] font-bold text-slate-700">
+                طريقة الاستخراج من النص / الملفات النصية (Word و TXT و PDF النصي):
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 bg-white p-1 rounded-xl border border-slate-200 text-[11px]">
+                <button
+                  type="button"
+                  disabled={isExtracting}
+                  onClick={() => setTextParseMode('verbatim')}
+                  className={`px-3 py-1.5 rounded-lg font-black cursor-pointer transition-all ${
+                    textParseMode === 'verbatim'
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  حرفي 100% كما هو (فوري وبدون تعديل)
+                </button>
+                <button
+                  type="button"
+                  disabled={isExtracting}
+                  onClick={() => setTextParseMode('ai')}
+                  className={`px-3 py-1.5 rounded-lg font-black cursor-pointer transition-all ${
+                    textParseMode === 'ai'
+                      ? 'bg-sky-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  استخراج وتصنيف بالذكاء الاصطناعي (للصور والـ PDF الممسوح)
+                </button>
+              </div>
+            </div>
 
             {isExtracting && extractProgress && (
               <div className="bg-sky-950 text-white p-4 sm:p-5 rounded-2xl border border-sky-700 space-y-3">
@@ -2095,41 +2210,83 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     </div>
 
                     {/* Answers Coverage & Quick Provide/Solve Bar */}
-                    <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2 text-xs sm:text-sm font-black text-emerald-950">
-                          <KeyRound className="w-4 h-4 text-emerald-700" />
-                          <span>نموذج الإجابات وإظهارها</span>
-                          <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-300 text-emerald-800 text-[11px]">
-                            متوفر {answerCoverageStats.answeredSel} من {answerCoverageStats.totalSel} سؤال مختار
-                          </span>
+                    <div className="p-4 rounded-2xl border border-emerald-200 bg-emerald-50/70 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm font-black text-emerald-950">
+                            <KeyRound className="w-4 h-4 text-emerald-700" />
+                            <span>نموذج الإجابات وإظهارها</span>
+                            <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-300 text-emerald-800 text-[11px]">
+                              متوفر {answerCoverageStats.answeredSel} من {answerCoverageStats.totalSel} سؤال مختار
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-emerald-800/90">
+                            أعطِ النظام نموذج الإجابات أو اطلب منه حل الأسئلة بالذكاء الاصطناعي لتظهر الإجابات فوراً في المعاينة والملفات.
+                          </p>
                         </div>
-                        <p className="text-[11px] text-emerald-800/90">
-                          أعطِ النظام نموذج الإجابات أو اطلب منه حل الأسئلة بالذكاء الاصطناعي لتظهر الإجابات فوراً عند اختيار «إظهار الإجابات».
-                        </p>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={totalSelectedQuestions === 0 || isSolvingAnswers}
+                            onClick={() => {
+                              setPreviewShowAnswers(true);
+                              setPreviewModalOpen(true);
+                              if (activeBank && answerCoverageStats.answeredSel === 0) {
+                                void handleSolveAnswersWithAi(activeBank, false, true);
+                              }
+                            }}
+                            className="px-3.5 py-2 bg-sky-700 hover:bg-sky-800 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>عرض الإجابات</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isSolvingAnswers}
+                            onClick={() => handleSolveAnswersWithAi(activeBank, false, true)}
+                            className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                          >
+                            <Wand2 className={`w-3.5 h-3.5 ${isSolvingAnswers ? 'animate-spin' : ''}`} />
+                            <span>{isSolvingAnswers ? 'جارٍ الحل...' : 'حل الإجابات بالذكاء الاصطناعي'}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isSolvingAnswers}
+                            onClick={() => {
+                              setAnswerFeedback(null);
+                              setAnswerModalOpen(true);
+                            }}
+                            className="px-3.5 py-2 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>إعطاء / لصق الإجابات</span>
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={isSolvingAnswers}
-                          onClick={() => handleSolveAnswersWithAi(activeBank, false)}
-                          className="px-3.5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                      {answerFeedback && (
+                        <div
+                          className={`p-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+                            answerFeedback.type === 'success'
+                              ? 'bg-emerald-100 border-emerald-300 text-emerald-950'
+                              : answerFeedback.type === 'error'
+                              ? 'bg-rose-100 border-rose-300 text-rose-950'
+                              : 'bg-sky-100 border-sky-300 text-sky-950'
+                          }`}
                         >
-                          <Wand2 className={`w-3.5 h-3.5 ${isSolvingAnswers ? 'animate-spin' : ''}`} />
-                          <span>{isSolvingAnswers ? 'جارٍ الحل...' : 'حل الإجابات بالذكاء الاصطناعي'}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          disabled={isSolvingAnswers}
-                          onClick={() => setAnswerModalOpen(true)}
-                          className="px-3.5 py-2 bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>إعطاء / لصق الإجابات</span>
-                        </button>
-                      </div>
+                          <span>{answerFeedback.message}</span>
+                          <button
+                            type="button"
+                            onClick={() => setAnswerFeedback(null)}
+                            className="p-1 hover:bg-black/5 rounded-lg cursor-pointer shrink-0"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {/* Word / PDF / Share Action Buttons Grid */}
@@ -2333,7 +2490,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   <button
                     type="button"
                     disabled={isSolvingAnswers}
-                    onClick={() => activeBank && handleSolveAnswersWithAi(activeBank, false)}
+                    onClick={() => activeBank && handleSolveAnswersWithAi(activeBank, false, true)}
                     className="px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-[11px] font-black cursor-pointer flex items-center gap-1"
                   >
                     <Wand2 className="w-3 h-3" />
@@ -2342,7 +2499,10 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
                   <button
                     type="button"
-                    onClick={() => setAnswerModalOpen(true)}
+                    onClick={() => {
+                      setAnswerFeedback(null);
+                      setAnswerModalOpen(true);
+                    }}
                     className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-50 text-emerald-900 border border-emerald-300 text-[11px] font-black cursor-pointer flex items-center gap-1"
                   >
                     <Edit3 className="w-3 h-3" />
@@ -2357,7 +2517,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                         const checked = e.target.checked;
                         setPreviewShowAnswers(checked);
                         if (checked && activeBank && answerCoverageStats.answeredSel === 0 && answerCoverageStats.totalSel > 0) {
-                          await handleSolveAnswersWithAi(activeBank, false);
+                          await handleSolveAnswersWithAi(activeBank, false, true);
                         }
                       }}
                       className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
@@ -2366,6 +2526,27 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   </label>
                 </div>
               </div>
+
+              {answerFeedback && (
+                <div
+                  className={`p-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-between gap-2 ${
+                    answerFeedback.type === 'success'
+                      ? 'bg-emerald-100 border-emerald-300 text-emerald-950'
+                      : answerFeedback.type === 'error'
+                      ? 'bg-rose-100 border-rose-300 text-rose-950'
+                      : 'bg-sky-100 border-sky-300 text-sky-950'
+                  }`}
+                >
+                  <span>{answerFeedback.message}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAnswerFeedback(null)}
+                    className="p-0.5 hover:bg-black/5 rounded cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
@@ -2587,7 +2768,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       {/* PASTE / GIVE ANSWER KEY MODAL */}
       {answerModalOpen && activeBank && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center p-3 sm:p-5 bg-slate-900/75 backdrop-blur-xs"
+          className="fixed inset-0 z-[70] flex items-center justify-center p-3 sm:p-5 bg-slate-900/75 backdrop-blur-xs"
           onClick={() => !isSolvingAnswers && setAnswerModalOpen(false)}
         >
           <div
@@ -2600,7 +2781,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 <div>
                   <h3 className="font-black text-sm sm:text-base">إعطاء / لصق نموذج الإجابات</h3>
                   <p className="text-[11px] text-emerald-100">
-                    أعطِ النظام الإجابات الآن وستظهر على طول عند تفعيل «إظهار الإجابات».
+                    أعطِ النظام الإجابات الآن وستظهر فوراً في صفحة المعاينة والملفات.
                   </p>
                 </div>
               </div>
@@ -2615,8 +2796,22 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
             </div>
 
             <form onSubmit={handleApplyPastedAnswers} className="p-4 sm:p-5 space-y-4">
+              {answerFeedback && (
+                <div
+                  className={`p-3 rounded-xl border text-xs font-bold ${
+                    answerFeedback.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                      : answerFeedback.type === 'error'
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : 'bg-sky-50 border-sky-300 text-sky-950'
+                  }`}
+                >
+                  {answerFeedback.message}
+                </div>
+              )}
+
               <div className="text-xs text-slate-600 bg-slate-50 p-3 rounded-xl border border-slate-200 leading-relaxed">
-                <strong className="text-slate-900">أمثلة للصيغ المقبولة:</strong>
+                <strong className="text-slate-900">أمثلة للصيغ المقبولة (تُطابق مع الأسئلة المختارة 1..{totalSelectedQuestions || activeBank.questions.length}):</strong>
                 <br />
                 • أرقام وحروف: <span className="font-mono">1- أ ، 2- ب ، 3- صح ، 4- خطأ</span>
                 <br />
@@ -2636,7 +2831,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 <button
                   type="button"
                   disabled={isSolvingAnswers}
-                  onClick={() => handleSolveAnswersWithAi(activeBank, true)}
+                  onClick={() => handleSolveAnswersWithAi(activeBank, true, true)}
                   className="px-4 py-2.5 bg-sky-600 hover:bg-sky-700 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5"
                 >
                   <Wand2 className="w-4 h-4" />
@@ -2658,7 +2853,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black rounded-xl cursor-pointer flex items-center gap-1.5 shadow-xs"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>{isSolvingAnswers ? 'جارٍ الاعتماد...' : 'اعتماد وإظهار الإجابات فوراً'}</span>
+                    <span>{isSolvingAnswers ? 'جارٍ الاعتماد...' : 'اعتماد وفتح الإجابات فوراً'}</span>
                   </button>
                 </div>
               </div>
