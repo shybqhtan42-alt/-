@@ -238,7 +238,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
   const [previewShowAnswers, setPreviewShowAnswers] = useState(false);
   const [previewPageUrls, setPreviewPageUrls] = useState<string[]>([]);
+  const [previewZoom, setPreviewZoom] = useState<'fit' | 'wide' | 'ultra'>('fit');
   const [isRenderingPreview, setIsRenderingPreview] = useState(false);
+  const lastInitializedBankIdRef = useRef<string>('');
 
   const [inspectBankId, setInspectBankId] = useState<string | null>(null);
   const [inspectTypeFilter, setInspectTypeFilter] = useState<string>('all');
@@ -352,6 +354,12 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
   useEffect(() => {
     if (!activeBank) return;
+    const bankChanged = lastInitializedBankIdRef.current !== activeBank.id;
+    const qCount = activeBank.questions?.length || 0;
+    if (bankChanged && qCount > 0) {
+      lastInitializedBankIdRef.current = activeBank.id;
+    }
+
     setTypeCounts((prev) => {
       const next = { ...prev };
       let anySelected = false;
@@ -360,16 +368,16 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         if (next[t] > avail) next[t] = avail;
         if (next[t] > 0 && avail > 0) anySelected = true;
       }
-      if (!anySelected) {
+      if (!anySelected || (bankChanged && qCount > 0)) {
         for (const t of CARD_ORDER) {
           const avail = availableByType[t].length;
-          next[t] = avail > 0 ? Math.min(avail, t === 'essay' ? 5 : 10) : 0;
+          next[t] = avail > 0 ? Math.min(avail, t === 'essay' || t === 'matching' ? 5 : 10) : 0;
         }
       }
       return next;
     });
     setExamGradeOverride(activeBank.grade);
-  }, [activeBank?.id]);
+  }, [activeBank?.id, activeBank?.questions?.length, availableByType]);
 
   const selectedSections: ExamSectionSelection[] = useMemo(() => {
     const seededSort = (arr: ExamQuestion[], seedOffset: number) => {
@@ -2382,12 +2390,40 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
               <div className="flex items-center gap-2">
                 <span className="px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-700 text-xs font-bold">
-                  {previewPageUrls.length || 1} صفحة
+                  {previewPageUrls.length || 1} صفحة · دقة عالية
                 </span>
                 <h3 className="font-black text-sm sm:text-base text-slate-900">معاينة PDF</h3>
               </div>
 
-              <div className="w-8" />
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom('fit')}
+                  className={`px-2 py-0.5 rounded-lg font-black cursor-pointer ${
+                    previewZoom === 'fit' ? 'bg-indigo-600 text-white' : 'text-slate-600'
+                  }`}
+                >
+                  ١٠٠٪
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom('wide')}
+                  className={`px-2 py-0.5 rounded-lg font-black cursor-pointer ${
+                    previewZoom === 'wide' ? 'bg-indigo-600 text-white' : 'text-slate-600'
+                  }`}
+                >
+                  ١٥٠٪
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPreviewZoom('ultra')}
+                  className={`px-2 py-0.5 rounded-lg font-black cursor-pointer ${
+                    previewZoom === 'ultra' ? 'bg-indigo-600 text-white' : 'text-slate-600'
+                  }`}
+                >
+                  ٢٠٠٪
+                </button>
+              </div>
             </div>
 
             {/* Interactive Controls Strip Inside Preview Modal */}
@@ -2571,17 +2607,23 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
             </div>
 
             {/* Live Rendered PDF Pages Viewer */}
-            <div className="p-3 sm:p-5 overflow-y-auto bg-slate-200 flex-1 space-y-4">
+            <div className="p-3 sm:p-5 overflow-auto bg-slate-200 flex-1 space-y-4">
               {isRenderingPreview ? (
                 <div className="h-72 flex flex-col items-center justify-center gap-3 text-slate-600">
                   <RefreshCw className="w-7 h-7 animate-spin text-sky-600" />
-                  <span className="text-xs font-black">جارٍ تجهيز المعاينة...</span>
+                  <span className="text-xs font-black">جارٍ تجهيز المعاينة عالية الدقة...</span>
                 </div>
               ) : (
                 previewPageUrls.map((url, idx) => (
                   <div
                     key={idx}
-                    className="bg-white rounded-xl shadow-md overflow-hidden border border-slate-300 max-w-2xl mx-auto"
+                    className={`bg-white rounded-xl shadow-md overflow-hidden border border-slate-300 mx-auto transition-all ${
+                      previewZoom === 'ultra'
+                        ? 'w-[1280px] max-w-none'
+                        : previewZoom === 'wide'
+                        ? 'w-[960px] max-w-none'
+                        : 'w-full max-w-2xl'
+                    }`}
                   >
                     <img
                       src={url}

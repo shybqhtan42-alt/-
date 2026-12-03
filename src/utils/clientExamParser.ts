@@ -325,31 +325,52 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
   }
 }
 
-function detectSectionTypeHint(line: string): ExamQuestionType | null {
+function detectSectionTypeHint(line: string): ExamQuestionType | 'section_break' | null {
   const clean = line.trim();
-  if (!clean || clean.length > 90) return null;
-  // Never treat numbered items, questions with question marks, fill blanks, or inline options as section headers
-  if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean)) return null;
-  if (/[؟?]/.test(clean) || /_{2,}|\.{3,}|…{2,}/.test(clean)) return null;
+  if (!clean || clean.length > 180) return null;
+  // Never treat numbered items (except explicit section headers), blanks, or inline options as section headers
+  const startsSectionWord =
+    /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|القسم|نوع|[A-Z]\.|Section\s*\d)/i.test(
+      clean
+    );
+  if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean) && !startsSectionWord) return null;
+  if (/[؟?]/.test(clean) && !startsSectionWord) return null;
+  if (/_{3,}|\.{4,}|…{2,}/.test(clean)) return null;
   if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
 
-  // Must look like a heading / instruction line
-  const looksHeader =
-    /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|القسم|نوع|[A-Z]\.|Q\d*\s*:)/i.test(
+  // Standalone ordinal-only heading line (e.g. "السؤال الثاني:") acts as section divider
+  if (
+    /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً)\s*[:\-]?\s*$/i.test(
       clean
-    ) ||
-    clean.endsWith(':') ||
-    clean.length <= 65;
+    )
+  ) {
+    return 'section_break';
+  }
 
+  const looksHeader = startsSectionWord || clean.endsWith(':') || clean.length <= 135;
   if (!looksHeader) return null;
 
-  if (/(اختر\s*الإجابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح)/i.test(clean)) return 'mcq';
-  if (/(صح\s*(?:أو|و|\/)\s*خطأ|صواب\s*(?:أو|و|\/)\s*خطأ|ضع\s*علامة\s*(?:صح|\(|✓))/i.test(clean)) return 'true_false';
-  if (/(صل\s*العمود|مزاوجة|طابق|اربط\s*بين)/i.test(clean)) return 'matching';
-  if (/(صندوق\s*الكلمات|اختر\s*من\s*القوسين)/i.test(clean)) return 'word_bank';
-  if (/(رتب\s*(?:ما\s*يلي|الأحداث|الكلمات|الخطوات|تصاعديا|تنازليا)|الترتيب)/i.test(clean)) return 'ordering';
-  if (/(أكمل\s*(?:الفراغ|الفراغات|العبارات|الجمل)|املأ\s*الفراغ)/i.test(clean)) return 'fill_blank';
-  if (/(أسئلة\s*مقالية|أجب\s*عن\s*الأسئلة\s*التالية)/i.test(clean)) return 'essay';
+  if (/(صح\s*(?:أو|او|و|أم|ام|\/|\\)\s*خط[أا]|صواب\s*(?:أو|او|و|أم|ام|\/|\\)\s*خط[أا]|الصح\s*والخط[أا]|الصواب\s*والخط[أا]|ضع\s*علامة.*(?:صح|صواب|خط[أا]|✓|✗|✔|✘|√|×|\(|\[)|[أا]جب\s*ب[ـ\s]*\(?\s*صح|عبارات\s*صحيحة|True\s*(?:or|\/)\s*False)/i.test(clean)) {
+    return 'true_false';
+  }
+  if (/(اختر\s*ال[إا]جابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح|اختر\s*الحرف|ضع\s*دائرة|ظلل|Multiple\s*Choice|Choose\s*the\s*correct)/i.test(clean)) {
+    return 'mcq';
+  }
+  if (/(صل\s*(?:العمود|من|بين)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
+    return 'matching';
+  }
+  if (/(صندوق\s*الكلمات|اختر\s*(?:الكلمة|مما|من)\s*(?:بين\s*القوسين|القوسين|الصندوق|الكلمات)|بنك\s*الكلمات|Word\s*Bank)/i.test(clean)) {
+    return 'word_bank';
+  }
+  if (/(رت[ّب]ب?\s*(?:ما\s*يلي|ما\s*يأتي|الأحداث|الكلمات|الخطوات|تصاعديا|تنازليا|العبارات)|الترتيب|Order|Arrange)/i.test(clean)) {
+    return 'ordering';
+  }
+  if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
+    return 'fill_blank';
+  }
+  if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*ال[أا]سئلة|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+    return 'essay';
+  }
   return null;
 }
 
@@ -403,16 +424,18 @@ function extractInlineTrueFalseInfo(text: string): {
   let isTrueFalse = false;
   let detectedAnswer = '';
 
-  const tfBracketEnd = clean.match(/\(\s*([✓✗✔✘]|صح|خطأ|صواب|خطا)?\s*\)\s*$/i);
+  const tfBracketEnd = clean.match(/[\(\[]\s*([✓✗✔✘√×]|صح|خطأ|صواب|خطا|ص|خ|T|F)?\s*[\)\]]\s*$/i);
   if (tfBracketEnd) {
     isTrueFalse = true;
     const mark = (tfBracketEnd[1] || '').trim();
-    if (/^(✓|✔|صح|صواب)$/i.test(mark)) detectedAnswer = 'صح';
-    else if (/^(✗|✘|خطأ|خطا)$/i.test(mark)) detectedAnswer = 'خطأ';
+    if (/^(✓|✔|√|صح|صواب|ص|T)$/i.test(mark)) detectedAnswer = 'صح';
+    else if (/^(✗|✘|×|خطأ|خطا|خ|F)$/i.test(mark)) detectedAnswer = 'خطأ';
     clean = clean.slice(0, tfBracketEnd.index).trim();
   }
 
-  const tfInlineChoice = clean.match(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/i);
+  const tfInlineChoice = clean.match(
+    /[\(\[]?\s*(?:(?:صح|صواب)\s*[/\\أوامو]+\s*(?:خطأ|خطا)|[✓✔√]\s*[/\\أو\-]+\s*[✗✘×]|ص\s*[/\\\-]\s*خ|T\s*[/\\]\s*F|True\s*(?:or|\/)\s*False)\s*[\)\]]?\s*$/i
+  );
   if (tfInlineChoice) {
     isTrueFalse = true;
     clean = clean.slice(0, tfInlineChoice.index).trim();
@@ -430,19 +453,21 @@ function classifyQuestion(
     const normalizedOpts = options.map((o) => o.trim());
     if (
       normalizedOpts.length === 2 &&
-      normalizedOpts.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o)) &&
-      normalizedOpts.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o))
+      normalizedOpts.some((o) => /^(صح|صواب|true|✓|✔|√|ص)$/i.test(o)) &&
+      normalizedOpts.some((o) => /^(خطأ|خطا|false|✗|✘|×|خ)$/i.test(o))
     ) {
       return 'true_false';
     }
     return sectionHint === 'word_bank' ? 'word_bank' : 'mcq';
   }
-  if (/(صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)|\(\s*[✓✗✔✘]?\s*\)\s*$/i.test(prompt)) {
+  if (
+    /[\(\[]?\s*(?:صح|صواب)\s*[/\\أوامو]+\s*(?:خطأ|خطا)\s*[\)\]]?|[\(\[]\s*[✓✗✔✘√×]?\s*[\)\]]\s*$/i.test(prompt)
+  ) {
     return 'true_false';
   }
   if (sectionHint && sectionHint !== 'mcq') return sectionHint;
-  if (/_{3,}|\.{4,}|…{2,}|أكمل/.test(prompt)) return 'fill_blank';
-  if (/^(رتب|ما ترتيب)/.test(prompt)) return 'ordering';
+  if (/_{3,}|\.{4,}|…{2,}|[أا]كمل/.test(prompt)) return 'fill_blank';
+  if (/^(رت[ّب]ب?|ما ترتيب)/.test(prompt)) return 'ordering';
   if (/^(صل|طابق|زاوج)/.test(prompt)) return 'matching';
   if (/صندوق الكلمات|مما بين القوسين/.test(prompt)) return 'word_bank';
   return 'essay';
@@ -464,8 +489,8 @@ function resolveCleanAnswer(qType: ExamQuestionType, rawAnswer: string, options:
   const clean = normalizeDigits((rawAnswer || '').normalize('NFKC')).trim();
   if (!clean) return '';
   if (qType === 'true_false') {
-    if (/^(صح|صواب|true|t|✓|✔|نعم|أ|ا|1)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'صح';
-    if (/^(خطأ|خطا|false|f|✗|✘|لا|ب|2)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'خطأ';
+    if (/^(صح|صواب|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'صح';
+    if (/^(خطأ|خطا|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'خطأ';
   }
   if (qType === 'mcq' && options.length >= 2) {
     const letter = clean.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
@@ -494,15 +519,51 @@ function resolveCleanAnswer(qType: ExamQuestionType, rawAnswer: string, options:
 }
 
 /**
- * Parses raw Arabic/English document text into structured, verbatim ExamQuestions
- * preserving the author's exact wording character-for-character while classifying accurately.
+ * Normalizes orphan table-cell numbers and standalone True/False checkboxes onto their adjacent lines.
  */
-export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
-  const lines = (rawText || '')
+function preprocessExamLines(rawText: string): string[] {
+  const rawLines = (rawText || '')
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean);
+
+  const merged: string[] = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const normLine = normalizeDigits(line.normalize('NFKC'));
+
+    // Standalone number token from a Word/PDF table cell e.g. "1" or "1-" or "(1)" -> join onto next line
+    const orphanNum = normLine.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]?\s*$/i);
+    if (orphanNum && i + 1 < rawLines.length) {
+      const nextLine = rawLines[i + 1];
+      if (!detectSectionTypeHint(normalizeDigits(nextLine.normalize('NFKC')))) {
+        merged.push(`${orphanNum[1]}- ${nextLine}`);
+        i += 1;
+        continue;
+      }
+    }
+
+    // Standalone T/F checkbox cell e.g. "( )", "( ✓ )", "( √ )", "( صح / خطأ )" -> attach to previous line
+    const orphanTfBox = normLine.match(
+      /^[\(\[]\s*(?:[✓✗✔✘√×]|صح|خطأ|صواب|خطا|ص|خ|T|F|صح\s*[/\\أو]+\s*خطأ|[✓✔√]\s*[/\\]\s*[✗✘×])?\s*[\)\]]$/i
+    );
+    if (orphanTfBox && merged.length > 0 && !detectSectionTypeHint(normalizeDigits(merged[merged.length - 1].normalize('NFKC')))) {
+      merged[merged.length - 1] = `${merged[merged.length - 1]} ${line}`;
+      continue;
+    }
+
+    merged.push(line);
+  }
+  return merged;
+}
+
+/**
+ * Parses raw Arabic/English document text into structured, verbatim ExamQuestions
+ * preserving the author's exact wording character-for-character while classifying accurately.
+ */
+export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
+  const lines = preprocessExamLines(rawText);
 
   let currentHint: ExamQuestionType | null = null;
   let currentPrompt = '';
@@ -515,7 +576,6 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
   const flushCurrent = () => {
     const rawPrompt = currentPrompt.trim();
     if (rawPrompt.length >= 3) {
-      // Check for trailing inline answer marker e.g. "(الإجابة: ...)"
       let workingPrompt = rawPrompt;
       let inlineAns = currentAnswer;
       const inlineAnsMatch = workingPrompt.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
@@ -525,7 +585,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       }
 
       const { prompt: extractedPrompt, options: extractedOpts } =
-        currentOptions.length === 0
+        currentOptions.length === 0 && currentHint !== 'matching'
           ? extractInlineOptions(workingPrompt)
           : { prompt: workingPrompt, options: currentOptions };
 
@@ -538,10 +598,14 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
         inlineAns = tfInfo.detectedAnswer;
       }
 
-      const qType: ExamQuestionType =
+      let qType: ExamQuestionType =
         tfInfo.isTrueFalse && extractedOpts.length === 0
           ? 'true_false'
           : classifyQuestion(tfInfo.prompt, extractedOpts, currentHint);
+
+      if (qType === 'essay' && /^(صح|صواب|خطأ|خطا|true|false|✓|✗|√|×)$/i.test(inlineAns.trim())) {
+        qType = 'true_false';
+      }
 
       const finalOptions = qType === 'true_false' ? [] : extractedOpts;
       const finalPrompt = (qType === 'true_false' ? tfInfo.prompt : extractedPrompt).trim();
@@ -572,11 +636,11 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
   for (const rawLine of lines) {
     const normLine = normalizeDigits(rawLine.normalize('NFKC'));
 
-    // 1. Standalone section header line
+    // 1. Standalone section header / break line
     const hint = detectSectionTypeHint(normLine);
     if (hint) {
       flushCurrent();
-      currentHint = hint;
+      currentHint = hint === 'section_break' ? null : hint;
       continue;
     }
 
@@ -588,7 +652,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     }
 
     // 3. Option line (supports single option or 2-4 options on the same line!)
-    const optParts = isOptionLine(rawLine);
+    const optParts = currentHint !== 'matching' ? isOptionLine(rawLine) : null;
     if (optParts && currentPrompt) {
       currentOptions.push(...optParts);
       continue;
@@ -597,7 +661,6 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     // 4. Numbered question prefix (supports 1- / 1. / (1) / س1: / ١- / Q1.)
     const numMatch = normLine.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
     if (numMatch) {
-      // Preserve exact prompt substring from rawLine right after the separator!
       const rawSepMatch = rawLine.match(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
       flushCurrent();
       currentSourceNumber = parseInt(numMatch[1], 10);
@@ -606,13 +669,13 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     }
 
     // 5. Bulleted question line
-    if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 10 || !currentPrompt)) {
+    if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 8 || !currentPrompt)) {
       flushCurrent();
       currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
       continue;
     }
 
-    // 6. Unnumbered line after options already finished OR ending cleanly with question / T-F mark
+    // 6. Unnumbered line after options already finished
     if (currentPrompt && currentOptions.length > 0) {
       flushCurrent();
       currentPrompt = rawLine;
@@ -620,9 +683,23 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     }
 
     if (currentPrompt) {
+      const prevComplete =
+        /[\.؟\?\)\]\!]$/.test(currentPrompt.trim()) ||
+        /_{3,}|\.{3,}$/.test(currentPrompt.trim()) ||
+        (currentHint !== null && currentHint !== 'mcq' && currentPrompt.length >= 20);
+      const nextStartsQuestion =
+        /^(?:علل|اذكر|عرف|قارن|وضح|فسر|اشرح|برهن|احسب|أوجد|ما\s|ماذا|متى|أين|كيف|لماذا|كم\s|هل\s|رتب|صل\s|أكمل|اكمل|تعد\s|تعتبر|يعد\s|يعتبر|Choose|Explain|Define|Compare|Why|What|How)\b/i.test(
+          rawLine
+        );
+      const endsWithQuestionOrBox =
+        rawLine.endsWith('؟') ||
+        rawLine.endsWith('?') ||
+        /[\(\[]\s*[✓✗✔✘√×]?\s*[\)\]]\s*$/.test(rawLine);
+
       if (
-        (rawLine.endsWith('؟') || rawLine.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(rawLine)) &&
-        (currentPrompt.endsWith('؟') || currentPrompt.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(currentPrompt) || currentPrompt.length > 35)
+        (endsWithQuestionOrBox && (prevComplete || currentPrompt.length > 28)) ||
+        (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'matching' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
+        (nextStartsQuestion && currentPrompt.length >= 16)
       ) {
         flushCurrent();
         currentPrompt = rawLine;

@@ -458,7 +458,11 @@ function drawMinistryEmblem(ctx: CanvasRenderingContext2D, cx: number, cy: numbe
 }
 
 export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promise<HTMLCanvasElement[]> {
+  if (typeof document !== 'undefined' && document.fonts?.ready) {
+    await document.fonts.ready.catch(() => {});
+  }
   const moeLogoImg = await loadMinistryLogoImage();
+  const DPI_SCALE = 2; // 2480 x 3508 backing resolution (true 300 DPI print crispness without altering layout)
   const pageW = 1240;
   const pageH = 1754;
   const marginX = 52;
@@ -499,9 +503,12 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
 
   const createNewPage = () => {
     const c = document.createElement('canvas');
-    c.width = pageW;
-    c.height = pageH;
+    c.width = pageW * DPI_SCALE;
+    c.height = pageH * DPI_SCALE;
     const x = c.getContext('2d')!;
+    x.setTransform(DPI_SCALE, 0, 0, DPI_SCALE, 0, 0);
+    x.imageSmoothingEnabled = true;
+    x.imageSmoothingQuality = 'high';
     x.fillStyle = '#ffffff';
     x.fillRect(0, 0, pageW, pageH);
     x.direction = isRtl ? 'rtl' : 'ltr';
@@ -1100,6 +1107,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
   pageCanvases.forEach((pCanvas, i) => {
     const pCtx = pCanvas.getContext('2d')!;
     pCtx.save();
+    pCtx.setTransform(DPI_SCALE, 0, 0, DPI_SCALE, 0, 0);
     pCtx.direction = isRtl ? 'rtl' : 'ltr';
     pCtx.fillStyle = '#475569';
     pCtx.font = 'bold 17px "Cairo", Tahoma, Arial, sans-serif';
@@ -1130,7 +1138,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
 
 export async function renderExamPreviewDataUrls(opts: ExamExportOptions): Promise<string[]> {
   const canvases = await renderExamPagesToCanvases(opts);
-  return canvases.map((c) => c.toDataURL('image/jpeg', 0.88));
+  return canvases.map((c) => c.toDataURL('image/png'));
 }
 
 export async function createExamPdfBlob(opts: ExamExportOptions): Promise<{ blob: Blob; filename: string }> {
@@ -1139,7 +1147,7 @@ export async function createExamPdfBlob(opts: ExamExportOptions): Promise<{ blob
 
   for (const pCanvas of pageCanvases) {
     const jpegBlob = await new Promise<Blob>((resolve, reject) => {
-      pCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed page conversion'))), 'image/jpeg', 0.9);
+      pCanvas.toBlob((b) => (b ? resolve(b) : reject(new Error('Failed page conversion'))), 'image/jpeg', 0.97);
     });
     const arrBuf = await jpegBlob.arrayBuffer();
     jpegPages.push({ jpegBytes: new Uint8Array(arrBuf), width: pCanvas.width, height: pCanvas.height });

@@ -1979,8 +1979,24 @@ async function startServer() {
         .normalize('NFKC')
         .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
         .trim();
+
+      // Reject Identity-H encoded glyph gibberish streams (e.g. "Q@<y+3;U_l7u!pW%kZ")
+      const nonWs = joined.replace(/\s+/g, '');
+      if (nonWs.length < 30) return '';
+      const arabicCount = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
+      const weirdSymbols = (nonWs.match(/[@#$%^&*~\\`|_=+<>]/g) || []).length;
+      const tokens = joined.split(/\s+/).filter(Boolean);
+      let gibberishTokens = 0;
+      for (const tok of tokens) {
+        if (/[a-zA-Z]/.test(tok) && /[@#$%^&*<>~`|_=+!?;{}\[\]]/.test(tok) && !/^https?:\/\//i.test(tok)) {
+          gibberishTokens++;
+        }
+      }
+      if (tokens.length > 0 && gibberishTokens / tokens.length > 0.14) return '';
+      if (weirdSymbols / nonWs.length > 0.08 && arabicCount / nonWs.length < 0.35) return '';
+
       const meaningful = (joined.match(/[\u0600-\u06FFa-zA-Z]/g) || []).length;
-      return meaningful >= 120 ? joined : '';
+      return meaningful >= 80 ? joined : '';
     } catch {
       return '';
     }
@@ -2136,30 +2152,31 @@ async function startServer() {
       }
     }
 
-    // Detect True/False misclassified as MCQ
+    // Detect True/False misclassified as MCQ or Essay
     const isTfOptions =
       options.length === 2 &&
-      options.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o)) &&
-      options.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o));
+      options.some((o) => /^(صح|صواب|true|✓|✔|√|ص)$/i.test(o)) &&
+      options.some((o) => /^(خطأ|خطا|false|✗|✘|×|خ)$/i.test(o));
 
     if (
       isTfOptions ||
       qType === 'true_false' ||
-      (/\(\s*[✓✗✔✘]?\s*\)\s*$/.test(prompt) && options.length === 0) ||
-      /(صح\s*(?:أو|و|\/)\s*خطأ|صواب\s*(?:أو|و|\/)\s*خطأ)/i.test(prompt)
+      (/[\(\[]\s*[✓✗✔✘√×]?\s*[\)\]]\s*$/.test(prompt) && options.length === 0) ||
+      /[\(\[]?\s*(?:(?:صح|صواب)\s*[/\\أوامو]+\s*(?:خطأ|خطا)|[✓✔√]\s*[/\\أو\-]+\s*[✗✘×]|ص\s*[/\\\-]\s*خ|T\s*[/\\]\s*F|True\s*(?:or|\/)\s*False)\s*[\)\]]?/i.test(prompt) ||
+      (options.length === 0 && /^(صح|صواب|خطأ|خطا|true|false|✓|✗|√|×)$/i.test(rawAnswer))
     ) {
       qType = 'true_false';
       options = [];
       prompt = prompt
-        .replace(/\(\s*[✓✗✔✘]?\s*\)\s*$/g, '')
-        .replace(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/gi, '')
+        .replace(/[\(\[]\s*[✓✗✔✘√×]?\s*[\)\]]\s*$/g, '')
+        .replace(/[\(\[]?\s*(?:(?:صح|صواب)\s*[/\\أوامو]+\s*(?:خطأ|خطا)|[✓✔√]\s*[/\\أو\-]+\s*[✗✘×]|ص\s*[/\\\-]\s*خ|T\s*[/\\]\s*F|True\s*(?:or|\/)\s*False)\s*[\)\]]?\s*$/gi, '')
         .trim();
     }
 
     const correctAnswer = resolveAnswerForQuestionObject({ questionType: qType, options }, rawAnswer);
 
     if (qType === 'mcq' && options.length < 2) {
-      qType = /_{2,}|\.{3,}|…{2,}|أكمل/.test(prompt) ? 'fill_blank' : 'essay';
+      qType = /_{2,}|\.{3,}|…{2,}|[أا]كمل/.test(prompt) ? 'fill_blank' : 'essay';
     }
     if (qType === 'fill_blank' && options.length >= 2) {
       qType = 'word_bank';
@@ -2180,15 +2197,86 @@ async function startServer() {
   };
 
   /**
-   * 100% Verbatim deterministic parser on server for manager-written / pasted exam text.
-   * Preserves exact author wording without AI rewriting or 503 failure.
+   * 100% Verbatim deterministic parser on server for manager-written / pasted / DOCX / text-PDF exams.
+   * Preserves exact author wording and accurately classifies MCQ, True/False, Essay, Fill-in-Blank, Matching, Ordering, and Word Bank.
    */
   const parseExamQuestionsVerbatimServer = (rawText: string) => {
-    const lines = (rawText || '')
+    const detectHint = (line: string): string | null => {
+      const clean = line.trim();
+      if (!clean || clean.length > 180) return null;
+      const startsSectionWord =
+        /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً|القسم|نوع|[A-Z]\.|Section\s*\d)/i.test(
+          clean
+        );
+      if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean) && !startsSectionWord) return null;
+      if (/[؟?]/.test(clean) && !startsSectionWord) return null;
+      if (/_{3,}|\.{4,}|…{2,}/.test(clean)) return null;
+      if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
+
+      if (
+        /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً)\s*[:\-]?\s*$/i.test(
+          clean
+        )
+      ) {
+        return 'section_break';
+      }
+
+      const looksHeader = startsSectionWord || clean.endsWith(':') || clean.length <= 135;
+      if (!looksHeader) return null;
+
+      if (/(صح\s*(?:أو|او|و|أم|ام|\/|\\)\s*خط[أا]|صواب\s*(?:أو|او|و|أم|ام|\/|\\)\s*خط[أا]|الصح\s*والخط[أا]|الصواب\s*والخط[أا]|ضع\s*علامة.*(?:صح|صواب|خط[أا]|✓|✗|✔|✘|√|×|\(|\[)|[أا]جب\s*ب[ـ\s]*\(?\s*صح|عبارات\s*صحيحة|True\s*(?:or|\/)\s*False)/i.test(clean)) {
+        return 'true_false';
+      }
+      if (/(اختر\s*ال[إا]جابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح|اختر\s*الحرف|ضع\s*دائرة|ظلل|Multiple\s*Choice|Choose\s*the\s*correct)/i.test(clean)) {
+        return 'mcq';
+      }
+      if (/(صل\s*(?:العمود|من|بين)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
+        return 'matching';
+      }
+      if (/(صندوق\s*الكلمات|اختر\s*(?:الكلمة|مما|من)\s*(?:بين\s*القوسين|القوسين|الصندوق|الكلمات)|بنك\s*الكلمات|Word\s*Bank)/i.test(clean)) {
+        return 'word_bank';
+      }
+      if (/(رت[ّب]ب?\s*(?:ما\s*يلي|ما\s*يأتي|الأحداث|الكلمات|الخطوات|تصاعديا|تنازليا|العبارات)|الترتيب|Order|Arrange)/i.test(clean)) {
+        return 'ordering';
+      }
+      if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
+        return 'fill_blank';
+      }
+      if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*ال[أا]سئلة|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+        return 'essay';
+      }
+      return null;
+    };
+
+    // Preprocess table cells: join orphan numbers ("1", "(1)") & standalone T/F checkbox tokens ("( )", "(✓)")
+    const rawSplit = (rawText || '')
       .replace(/\r\n/g, '\n')
       .split('\n')
       .map((l) => l.trim())
       .filter(Boolean);
+
+    const lines: string[] = [];
+    for (let i = 0; i < rawSplit.length; i++) {
+      const line = rawSplit[i];
+      const norm = normalizeDigitsServer(line.normalize('NFKC'));
+      const orphanNum = norm.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]?\s*$/i);
+      if (orphanNum && i + 1 < rawSplit.length) {
+        const nextLine = rawSplit[i + 1];
+        if (!detectHint(normalizeDigitsServer(nextLine.normalize('NFKC')))) {
+          lines.push(`${orphanNum[1]}- ${nextLine}`);
+          i += 1;
+          continue;
+        }
+      }
+      const orphanTfBox = norm.match(
+        /^[\(\[]\s*(?:[✓✗✔✘√×]|صح|خطأ|صواب|خطا|ص|خ|T|F|صح\s*[/\\أو]+\s*خطأ|[✓✔√]\s*[/\\]\s*[✗✘×])?\s*[\)\]]$/i
+      );
+      if (orphanTfBox && lines.length > 0 && !detectHint(normalizeDigitsServer(lines[lines.length - 1].normalize('NFKC')))) {
+        lines[lines.length - 1] = `${lines[lines.length - 1]} ${line}`;
+        continue;
+      }
+      lines.push(line);
+    }
 
     let currentHint: string | null = null;
     let currentPrompt = '';
@@ -2197,29 +2285,6 @@ async function startServer() {
     let currentSourceNumber: number | undefined;
     const seen = new Set<string>();
     const results: any[] = [];
-
-    const detectHint = (line: string): string | null => {
-      const clean = line.trim();
-      if (!clean || clean.length > 90) return null;
-      if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean)) return null;
-      if (/[؟?]/.test(clean) || /_{2,}|\.{3,}|…{2,}/.test(clean)) return null;
-      if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
-      const looksHeader =
-        /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|القسم|نوع|[A-Z]\.|Q\d*\s*:)/i.test(
-          clean
-        ) ||
-        clean.endsWith(':') ||
-        clean.length <= 65;
-      if (!looksHeader) return null;
-      if (/(اختر\s*الإجابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح)/i.test(clean)) return 'mcq';
-      if (/(صح\s*(?:أو|و|\/)\s*خطأ|صواب\s*(?:أو|و|\/)\s*خطأ|ضع\s*علامة\s*(?:صح|\(|✓))/i.test(clean)) return 'true_false';
-      if (/(صل\s*العمود|مزاوجة|طابق|اربط\s*بين)/i.test(clean)) return 'matching';
-      if (/(صندوق\s*الكلمات|اختر\s*من\s*القوسين)/i.test(clean)) return 'word_bank';
-      if (/(رتب\s*(?:ما\s*يلي|الأحداث|الكلمات|الخطوات|تصاعديا|تنازليا)|الترتيب)/i.test(clean)) return 'ordering';
-      if (/(أكمل\s*(?:الفراغ|الفراغات|العبارات|الجمل)|املأ\s*الفراغ)/i.test(clean)) return 'fill_blank';
-      if (/(أسئلة\s*مقالية|أجب\s*عن\s*الأسئلة\s*التالية)/i.test(clean)) return 'essay';
-      return null;
-    };
 
     const flushCurrent = () => {
       let working = currentPrompt.trim();
@@ -2232,7 +2297,7 @@ async function startServer() {
         }
 
         let opts = [...currentOptions];
-        if (opts.length === 0) {
+        if (opts.length === 0 && currentHint !== 'matching') {
           const idx = working.search(/\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/);
           if (idx > 2 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(working.slice(idx))) {
             const parsedOpts = splitOptionSegmentsServer(working.slice(idx));
@@ -2246,15 +2311,17 @@ async function startServer() {
         let tfAns = '';
         let isTf = false;
         if (opts.length === 0) {
-          const tfBracket = working.match(/\(\s*([✓✗✔✘]|صح|خطأ|صواب|خطا)?\s*\)\s*$/i);
+          const tfBracket = working.match(/[\(\[]\s*([✓✗✔✘√×]|صح|خطأ|صواب|خطا|ص|خ|T|F)?\s*[\)\]]\s*$/i);
           if (tfBracket) {
             isTf = true;
             const mark = (tfBracket[1] || '').trim();
-            if (/^(✓|✔|صح|صواب)$/i.test(mark)) tfAns = 'صح';
-            else if (/^(✗|✘|خطأ|خطا)$/i.test(mark)) tfAns = 'خطأ';
+            if (/^(✓|✔|√|صح|صواب|ص|T)$/i.test(mark)) tfAns = 'صح';
+            else if (/^(✗|✘|×|خطأ|خطا|خ|F)$/i.test(mark)) tfAns = 'خطأ';
             working = working.slice(0, tfBracket.index).trim();
           }
-          const tfChoice = working.match(/\(?\s*(?:صح|صواب)\s*[/\\أو]+\s*(?:خطأ|خطا)\s*\)?\s*$/i);
+          const tfChoice = working.match(
+            /[\(\[]?\s*(?:(?:صح|صواب)\s*[/\\أوامو]+\s*(?:خطأ|خطا)|[✓✔√]\s*[/\\أو\-]+\s*[✗✘×]|ص\s*[/\\\-]\s*خ|T\s*[/\\]\s*F|True\s*(?:or|\/)\s*False)\s*[\)\]]?\s*$/i
+          );
           if (tfChoice) {
             isTf = true;
             working = working.slice(0, tfChoice.index).trim();
@@ -2267,15 +2334,16 @@ async function startServer() {
         if (opts.length >= 2) {
           const tfOpts =
             opts.length === 2 &&
-            opts.some((o) => /^(صح|صواب|true|✓|✔)$/i.test(o.trim())) &&
-            opts.some((o) => /^(خطأ|خطا|false|✗|✘)$/i.test(o.trim()));
+            opts.some((o) => /^(صح|صواب|true|✓|✔|√|ص)$/i.test(o.trim())) &&
+            opts.some((o) => /^(خطأ|خطا|false|✗|✘|×|خ)$/i.test(o.trim()));
           qType = tfOpts ? 'true_false' : currentHint === 'word_bank' ? 'word_bank' : 'mcq';
-        } else if (isTf) {
+        } else if (isTf || /^(صح|صواب|خطأ|خطا|true|false|✓|✗|√|×)$/i.test(ans.trim())) {
           qType = 'true_false';
         } else if (!currentHint || currentHint === 'mcq') {
-          if (/_{3,}|\.{4,}|…{2,}|أكمل/.test(working)) qType = 'fill_blank';
-          else if (/^(رتب|ما ترتيب)/.test(working)) qType = 'ordering';
+          if (/_{3,}|\.{4,}|…{2,}|[أا]كمل/.test(working)) qType = 'fill_blank';
+          else if (/^(رت[ّب]ب?|ما ترتيب)/.test(working)) qType = 'ordering';
           else if (/^(صل|طابق|زاوج)/.test(working)) qType = 'matching';
+          else if (/صندوق الكلمات|مما بين القوسين/.test(working)) qType = 'word_bank';
           else qType = 'essay';
         }
 
@@ -2304,7 +2372,7 @@ async function startServer() {
       const hint = detectHint(normLine);
       if (hint) {
         flushCurrent();
-        currentHint = hint;
+        currentHint = hint === 'section_break' ? null : hint;
         continue;
       }
 
@@ -2314,7 +2382,7 @@ async function startServer() {
         continue;
       }
 
-      const optMatch = normLine.match(/^[\(\[]?\s*([أابجدهوa-fA-F])\s*[\)\.\-\:\/\]](?:\s*(.+))$/);
+      const optMatch = currentHint !== 'matching' ? normLine.match(/^[\(\[]?\s*([أابجدهوa-fA-F])\s*[\)\.\-\:\/\]](?:\s*(.+))$/) : null;
       if (optMatch && optMatch[2].trim().length > 0 && currentPrompt) {
         const segs = splitOptionSegmentsServer(normLine);
         currentOptions.push(...(segs.length > 0 ? segs : [optMatch[2].trim()]));
@@ -2330,7 +2398,7 @@ async function startServer() {
         continue;
       }
 
-      if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 10 || !currentPrompt)) {
+      if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 8 || !currentPrompt)) {
         flushCurrent();
         currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
         continue;
@@ -2343,9 +2411,23 @@ async function startServer() {
       }
 
       if (currentPrompt) {
+        const prevComplete =
+          /[\.؟\?\)\]\!]$/.test(currentPrompt.trim()) ||
+          /_{3,}|\.{3,}$/.test(currentPrompt.trim()) ||
+          (currentHint !== null && currentHint !== 'mcq' && currentPrompt.length >= 20);
+        const nextStartsQuestion =
+          /^(?:علل|اذكر|عرف|قارن|وضح|فسر|اشرح|برهن|احسب|أوجد|ما\s|ماذا|متى|أين|كيف|لماذا|كم\s|هل\s|رتب|صل\s|أكمل|اكمل|تعد\s|تعتبر|يعد\s|يعتبر|Choose|Explain|Define|Compare|Why|What|How)\b/i.test(
+            rawLine
+          );
+        const endsWithQuestionOrBox =
+          rawLine.endsWith('؟') ||
+          rawLine.endsWith('?') ||
+          /[\(\[]\s*[✓✗✔✘√×]?\s*[\)\]]\s*$/.test(rawLine);
+
         if (
-          (rawLine.endsWith('؟') || rawLine.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(rawLine)) &&
-          (currentPrompt.endsWith('؟') || currentPrompt.endsWith('?') || /\(\s*[✓✗✔✘]?\s*\)\s*$/.test(currentPrompt) || currentPrompt.length > 35)
+          (endsWithQuestionOrBox && (prevComplete || currentPrompt.length > 28)) ||
+          (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'matching' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
+          (nextStartsQuestion && currentPrompt.length >= 16)
         ) {
           flushCurrent();
           currentPrompt = rawLine;
@@ -2636,8 +2718,9 @@ async function startServer() {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
           }
         } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
-          const pdfText = parseMode === 'verbatim' ? extractTextFromPdfBuffer(buf) : '';
-          if (pdfText && parseExamQuestionsVerbatimServer(pdfText).length > 0) {
+          const pdfText = extractTextFromPdfBuffer(buf);
+          const verbatimCount = pdfText ? parseExamQuestionsVerbatimServer(pdfText).length : 0;
+          if (pdfText && ((parseMode === 'verbatim' && verbatimCount > 0) || verbatimCount >= 5)) {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${pdfText}` : pdfText;
           } else {
             nonTextBinaryFiles.push({
@@ -2904,18 +2987,18 @@ async function startServer() {
       const systemInstruction = `أنت نظام متخصص في نسخ واستخراج أسئلة الاختبارات المدرسية (${bank.subject} - ${bank.grade}) بدقة حرفية 100% من الملفات والنصوص العربية والإنجليزية.
 القواعد الصارمة:
 1. النسخ الحرفي التام: انقل نص كل سؤال (prompt) وجميع خياراته (options) حرفياً كلمة بكلمة بالضبط كما وردت في المصدر! يُمنع منعاً باتاً إعادة صياغة السؤال أو اختصاره أو تغيير ألفاظه أو دمجه مع غيره. احذف فقط رقم السؤال الخارجي في بداية السطر وأحرف الخيارات (أ/ب/ج/د).
-2. صنف نوع كل سؤال بدقة في مكانه الصحيح فقط:
-   - mcq: أسئلة الاختيار من متعدد (ضع جميع الخيارات كاملة في options).
-   - true_false: أسئلة الصواب والخطأ فقط (اترك options فارغة).
+2. استخرج جميع أنواع الأسئلة الموجودة في الملف ولا تقتصر أبداً على الاختيار من متعدد! صنّف كل سؤال بدقة في نوعه الصحيح:
+   - mcq: أسئلة الاختيار من متعدد فقط (ضع جميع الخيارات كاملة في options).
+   - true_false: أسئلة الصواب والخطأ فقط (اترك options فارغة [] واكتب "صح" أو "خطأ" في correctAnswer).
    - matching: أسئلة التوصيل / المزاوجة (ضع العمود الأول في options والعمود الثاني في matchingRight).
    - fill_blank: أسئلة إكمال الفراغ بدون خيارات.
    - word_bank: أسئلة اختيار الكلمة من القوسين أو صندوق الكلمات (ضع الكلمات في options).
    - ordering: أسئلة الترتيب.
-   - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، مسألة، أجب).
+   - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، مسألة، المصطلح العلمي، أجب).
 3. حقل correctAnswer إلزامي:
    - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية.
    - في mcq اكتب نص الخيار الصحيح حرفياً كما في options، وفي true_false اكتب "صح" أو "خطأ" فقط.
-4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل.`;
+4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، وتابع استخراج أقسام الصح والخطأ والمقالي والمزاوجة والفراغ حتى آخر صفحة في الملف.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
@@ -2934,7 +3017,7 @@ async function startServer() {
             stepTotal: job.totalStepsEstimated,
           });
         }
-        contentsPayload = `استخرج جميع الأسئلة الموجودة في النص التالي حرفياً كلمة بكلمة دون أي تغيير في الصياغة (الدفعة ${targetIdx + 1} من ${job.textChunks.length}) مع خياراتها وإجاباتها الصحيحة:\n\n${chunkText}`;
+        contentsPayload = `استخرج جميع الأسئلة الموجودة في النص التالي بجميع أنواعها (الاختيار من متعدد والصح والخطأ والمقالي والمزاوجة وأكمل الفراغ والترتيب) حرفياً كلمة بكلمة دون أي تغيير في الصياغة (الدفعة ${targetIdx + 1} من ${job.textChunks.length}):\n\n${chunkText}`;
         hasMoreDeterministic = true;
       } else if (job.mode === 'image_batches' && job.files) {
         const targetStep = typeof batchIndex === 'number' ? batchIndex : Math.floor(job.nextIndex / 2);
@@ -2945,7 +3028,7 @@ async function startServer() {
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         parts.push({
-          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور حرفياً كلمة بكلمة كما هي مكتوبة مع تصنيف نوعها وخياراتها وإجاباتها الصحيحة.',
+          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بجميع أنواعها (الاختيار من متعدد، صح وخطأ، مقالي، أكمل الفراغ، مزاوجة) حرفياً كلمة بكلمة مع وضع كل سؤال في نوعه الصحيح وإجاباته الصحيحة.',
         });
         contentsPayload = { parts };
         hasMoreDeterministic = true;
@@ -2955,9 +3038,9 @@ async function startServer() {
         }));
         const isFirst = job.nextIndex === 0;
         const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 30 سؤالاً بالضبط كما هي مكتوبة كلمة بكلمة بالترتيب مع جميع خياراتها وإجاباتها الصحيحة. إذا انتهت جميع أسئلة الملف في هذه الدفعة فاجعل hasMore = false، وإذا بقيت أسئلة تالية فاجعل hasMore = true واكتب نص آخر سؤال في lastQuestionSnippet.`
+          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 45 سؤالاً بالترتيب بجميع أنواعها (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة مع تصنيف كل سؤال في مكانه الصحيح وإجابته الصحيحة. تنبيه مهم: لا تتوقف عند نهاية أسئلة الاختيار من متعدد إذا كان بعدها أقسام أخرى (صح وخطأ أو مقالي أو غيرها)؛ اجعل hasMore = false فقط عند انتهاء آخر سؤال في آخر صفحة من الملف.`
           : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 30 سؤالاً منسوخة حرفياً كلمة بكلمة مع خياراتها وإجاباتها الصحيحة دون تكرار الأسئلة السابقة). إذا انتهت جميع الأسئلة حتى آخر صفحة في الملف فاجعل hasMore = false.`;
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 45 سؤالاً بجميع أنواعها: اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة دون تكرار. لا تجعل hasMore = false إلا بعد انتهاء آخر سؤال في آخر صفحة من الملف.`;
         parts.push({ text: batchPrompt });
         contentsPayload = { parts };
         job.nextIndex += 1;
