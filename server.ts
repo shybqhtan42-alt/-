@@ -2158,16 +2158,34 @@ async function startServer() {
     return base + optsKey + matchKey;
   };
 
+  const isBlankOrPlaceholderAnswerServer = (val: any): boolean => {
+    const s = normalizeDigitsServer(String(val ?? '').normalize('NFKC')).trim();
+    if (!s) return true;
+    return /^(?:[\.\-_—\s؟?]+|غير\s*محدد|غير\s*معروف|لا\s*يوجد|لم\s*يحدد|N\/A)$/i.test(s);
+  };
+
   const resolveAnswerForQuestionObject = (q: any, rawAns: string): string => {
     const ans = normalizeDigitsServer(String(rawAns || '').normalize('NFKC')).trim();
-    if (!ans) return '';
+    if (!ans || isBlankOrPlaceholderAnswerServer(ans)) return '';
     if (q.questionType === 'true_false') {
-      const strippedTf = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
-      if (/^(صح|صواب|true|t|✓|✔|نعم|أ|ا|1)$/i.test(strippedTf)) return 'صح';
-      if (/^(خطأ|خطا|false|f|✗|✘|لا|ب|2)$/i.test(strippedTf)) return 'خطأ';
+      const cleanedPrefix = ans.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل)\s*[:\-]\s*/i, '').trim();
+      const strippedTf = normalizeArabicCompareServer(cleanedPrefix).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+      if (
+        /^(صح|صواب|صحيح|صحيحه|العبارهصحيحه|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(strippedTf) ||
+        (/\b(?:صح|صواب|صحيحة|صحيح)\b/.test(cleanedPrefix) && !/\b(?:خطأ|خطا|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix))
+      ) {
+        return 'صح';
+      }
+      if (
+        /^(خطأ|خطا|خاطئ|خاطئه|العبارهخاطئه|غيرصحيح|غيرصحيحه|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(strippedTf) ||
+        /\b(?:خطأ|خطا|خاطئ|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix)
+      ) {
+        return 'خطأ';
+      }
     }
     if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
-      const cleanLetter = ans.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+      const sansLabel = ans.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?)\s*[:\-]\s*/i, '').trim();
+      const cleanLetter = sansLabel.replace(/[\(\)\[\]\.\-\:\s]/g, '').toLowerCase();
       const letterMap: Record<string, number> = {
         أ: 0, ا: 0, a: 0, '1': 0,
         ب: 1, b: 1, '2': 1,
@@ -2179,7 +2197,7 @@ async function startServer() {
       if (cleanLetter in letterMap && q.options[letterMap[cleanLetter]]) {
         return q.options[letterMap[cleanLetter]];
       }
-      const strippedPrefix = ans.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '').trim();
+      const strippedPrefix = sansLabel.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '').trim();
       const normStripped = normalizeArabicCompareServer(strippedPrefix);
       const exactMatch = q.options.find((opt: string) => normalizeArabicCompareServer(opt) === normStripped);
       if (exactMatch) return exactMatch;
@@ -2187,7 +2205,41 @@ async function startServer() {
         const nOpt = normalizeArabicCompareServer(opt);
         return nOpt.length >= 2 && normStripped.length >= 2 && (nOpt.includes(normStripped) || normStripped.includes(nOpt));
       });
-      return partialMatch || strippedPrefix;
+      if (partialMatch) return partialMatch;
+
+      // Token-overlap fuzzy match against q.options so minor punctuation/phrasing differences still bind to the exact option
+      const ansTokens = new Set(normStripped.split(/\s+/).filter((t) => t.length >= 2));
+      if (ansTokens.size > 0) {
+        let bestOpt = '';
+        let bestScore = 0;
+        let secondScore = 0;
+        for (const opt of q.options) {
+          const optTokens = normalizeArabicCompareServer(opt).split(/\s+/).filter((t) => t.length >= 2);
+          if (optTokens.length === 0) continue;
+          const overlap = optTokens.filter((t) => ansTokens.has(t)).length;
+          const score = overlap / Math.max(ansTokens.size, optTokens.length);
+          if (score > bestScore) {
+            secondScore = bestScore;
+            bestScore = score;
+            bestOpt = opt;
+          } else if (score > secondScore) {
+            secondScore = score;
+          }
+        }
+        if (bestOpt && bestScore >= 0.45 && bestScore > secondScore) {
+          return bestOpt;
+        }
+      }
+
+      const embeddedLetter = sansLabel.match(/^[\s]*(?:الخيار|حرف|الحرف)?\s*[\(\[]?\s*([أابجدهوa-fA-F1-6])\s*[\)\]]?$/i);
+      if (embeddedLetter) {
+        const key = embeddedLetter[1].toLowerCase();
+        if (key in letterMap && q.options[letterMap[key]]) {
+          return q.options[letterMap[key]];
+        }
+      }
+
+      return strippedPrefix || sansLabel;
     }
     return ans;
   };
@@ -3543,14 +3595,17 @@ async function startServer() {
             items: {
               type: Type.OBJECT,
               properties: {
-                questionId: { type: Type.STRING },
+                questionNumber: {
+                  type: Type.INTEGER,
+                  description: 'الرقم التسلسلي للسؤال داخل القائمة المرسلة (من 1 إلى عدد الأسئلة).',
+                },
                 correctAnswer: {
                   type: Type.STRING,
                   description:
-                    'للصح والخطأ اكتب "صح" أو "خطأ" فقط. للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما في options. للأنواع الأخرى اكتب الإجابة النموذجية المختصرة.',
+                    'للصح والخطأ اكتب "صح" أو "خطأ" فقط. للاختيار من متعدد اكتب النص الكامل للخيار الصحيح كما هو في options. للمزاوجة وأكمل الفراغ والمقالي اكتب الإجابة الدقيقة المختصرة دون تركها فارغة.',
                 },
               },
-              required: ['questionId', 'correctAnswer'],
+              required: ['questionNumber', 'correctAnswer'],
             },
           },
         },
@@ -3564,39 +3619,39 @@ async function startServer() {
       const targetQuestions =
         manualKeyTrimmed || overwriteExisting
           ? targetPool
-          : targetPool.filter((q: any) => !String(q.correctAnswer || '').trim());
+          : targetPool.filter((q: any) => isBlankOrPlaceholderAnswerServer(q.correctAnswer));
 
       if (targetQuestions.length === 0) {
         return res.json({ success: true, bank, updatedCount: 0 });
       }
 
-      // Split into reliable batches of 25 questions
-      const batches: any[][] = [];
-      for (let i = 0; i < targetQuestions.length; i += 25) {
-        batches.push(targetQuestions.slice(i, i + 25));
-      }
-
       const answerMap = new Map<string, string>();
       const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
 
-      for (let i = 0; i < batches.length; i += 2) {
-        const pair = batches.slice(i, i + 2);
-        await Promise.all(
-          pair.map(async (batch) => {
-            const qSummaryText = batch
-              .map((q: any) => {
-                const posNum = targetPool.findIndex((x: any) => x.id === q.id) + 1;
-                const optsStr =
-                  Array.isArray(q.options) && q.options.length > 0
-                    ? '\n  الخيارات: ' +
-                      q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
-                    : '';
-                return `[id:${q.id}] س${posNum} (${q.questionType}): ${q.prompt}${optsStr}`;
-              })
-              .join('\n');
+      const solveBatchWithAi = async (batch: any[], isStrictRetry: boolean) => {
+        const qSummaryText = batch
+          .map((q: any, bIdx: number) => {
+            const optsStr =
+              Array.isArray(q.options) && q.options.length > 0
+                ? `\n  ${q.questionType === 'matching' ? 'العمود (أ)' : 'الخيارات'}: ` +
+                  q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
+                : '';
+            const matchRightStr =
+              Array.isArray(q.matchingRight) && q.matchingRight.length > 0
+                ? '\n  العمود (ب): ' +
+                  q.matchingRight.map((r: string, ri: number) => `(${ri + 1}) ${r}`).join(' | ')
+                : '';
+            return `[سؤال رقم ${bIdx + 1}] (${q.questionType}): ${q.prompt}${optsStr}${matchRightStr}`;
+          })
+          .join('\n');
 
-            const promptText = manualKeyTrimmed
-              ? `طابق الإجابات المرفقة من المدير مع الأسئلة التالية بدقة تامة.
+        const mustSolveLine = isStrictRetry
+          ? `تنبيه إلزامي: أجب على جميع الأسئلة من رقم 1 إلى رقم ${batch.length} بالكامل دون ترك أي سؤال أو تخطيه أبداً (يجب أن يكون عدد الإجابات ${batch.length} بالضبط).`
+          : `تنبيه مهم: أعد إجابة لكل سؤال من رقم 1 إلى رقم ${batch.length} بالترتيب دون ترك أي سؤال ناقص.`;
+
+        const promptText = manualKeyTrimmed
+          ? `طابق الإجابات المرفقة من المدير مع الأسئلة التالية بدقة تامة.
+${mustSolveLine}
 نموذج الإجابات المرسل من المدير:
 """
 ${manualKeyTrimmed}
@@ -3606,33 +3661,68 @@ ${manualKeyTrimmed}
 ${qSummaryText}
 
 قاعدة مهمة: إذا أعطى المدير حرف خيار مثل (أ أو ب أو ج أو د) فاكتب النص الكامل لذلك الخيار من السؤال في correctAnswer، وإذا كان صح/خطأ فاكتب "صح" أو "خطأ" فقط.`
-              : `أجب بدقة علمية عن جميع الأسئلة المدرسية التالية لمادة (${bank.subject} - ${bank.grade}):
+          : `أجب بدقة علمية عن جميع الأسئلة المدرسية التالية لمادة (${bank.subject} - ${bank.grade}):
+${mustSolveLine}
+
 ${qSummaryText}
 
-قواعد الإجابة:
+قواعد الإجابة الصارمة:
 - لأسئلة اختيار من متعدد (mcq): اختر الإجابة الصحيحة واكتب نص الخيار بالضبط كما هو مذكور في الخيارات.
 - لأسئلة صح وخطأ (true_false): اكتب "صح" أو "خطأ" فقط.
-- لأسئلة أكمل الفراغ والمقالي والمزاوجة: اكتب الإجابة النموذجية المختصرة الدقيقة.`;
+- لأسئلة المزاوجة (matching): إذا وُجد عمود (ب) بصف واحد فاكتب النص المطابق، وإذا تعددت الصفوف في العمود (أ) والعمود (ب) فاكتب أزواج التوصيل واضحة مثل (1-3، 2-1، ...).
+- لأسئلة أكمل الفراغ والمقالي والترتيب وبنك الكلمات: اكتب الإجابة النموذجية المختصرة والدقيقة.`;
 
-            const aiRes = await generateExamAiContentWithFallback(ai, {
-              contents: promptText,
-              responseSchema: answerSchema,
-            });
+        const aiRes = await generateExamAiContentWithFallback(ai, {
+          contents: promptText,
+          responseSchema: answerSchema,
+        });
 
-            const rawJson = (aiRes.text || '{"answers":[]}')
-              .replace(/^```json\s*/i, '')
-              .replace(/```$/i, '')
-              .trim();
-            const parsed = JSON.parse(rawJson);
-            if (Array.isArray(parsed.answers)) {
-              for (const item of parsed.answers) {
-                if (item?.questionId && item?.correctAnswer) {
-                  answerMap.set(String(item.questionId), String(item.correctAnswer));
-                }
-              }
+        const rawJson = (aiRes.text || '{"answers":[]}')
+          .replace(/^```json\s*/i, '')
+          .replace(/```$/i, '')
+          .trim();
+        const parsed = JSON.parse(rawJson);
+        if (Array.isArray(parsed.answers)) {
+          parsed.answers.forEach((item: any, arrIdx: number) => {
+            if (!item || isBlankOrPlaceholderAnswerServer(item.correctAnswer)) return;
+            const rawNum = Number(item.questionNumber);
+            let targetQ: any = null;
+            if (!Number.isNaN(rawNum) && rawNum >= 1 && rawNum <= batch.length) {
+              targetQ = batch[rawNum - 1];
+            } else if (item.questionId) {
+              targetQ = batch.find((q) => String(q.id) === String(item.questionId));
+            } else if (parsed.answers.length === batch.length) {
+              targetQ = batch[arrIdx];
             }
-          })
-        );
+            if (!targetQ) return;
+            const resolved = resolveAnswerForQuestionObject(targetQ, String(item.correctAnswer));
+            if (resolved && !isBlankOrPlaceholderAnswerServer(resolved)) {
+              answerMap.set(String(targetQ.id), resolved);
+            }
+          });
+        }
+      };
+
+      const runBatchesInPairs = async (questionsList: any[], batchSize: number, isStrictRetry: boolean) => {
+        const batches: any[][] = [];
+        for (let i = 0; i < questionsList.length; i += batchSize) {
+          batches.push(questionsList.slice(i, i + batchSize));
+        }
+        for (let i = 0; i < batches.length; i += 2) {
+          const pair = batches.slice(i, i + 2);
+          await Promise.all(pair.map((b) => solveBatchWithAi(b, isStrictRetry)));
+        }
+      };
+
+      // Pass 1: fast reliable batches of 18
+      await runBatchesInPairs(targetQuestions, 18, false);
+
+      // Targeted retry passes if ANY question was skipped or unresolved
+      const retryBatchSizes = [8, 2, 1];
+      for (const rSize of retryBatchSizes) {
+        const stillMissing = targetQuestions.filter((q: any) => !answerMap.has(String(q.id)));
+        if (stillMissing.length === 0) break;
+        await runBatchesInPairs(stillMissing, rSize, true);
       }
 
       if (getDeletedExamBankSet().has(bank.id)) {
@@ -3651,10 +3741,10 @@ ${qSummaryText}
       liveBank.questions = (Array.isArray(liveBank.questions) ? liveBank.questions : [])
         .filter((q: any) => q && q.id && !deletedQSet.has(String(q.id)))
         .map((q: any) => {
-          const rawAns = answerMap.get(q.id);
+          const rawAns = answerMap.get(String(q.id));
           if (!rawAns) return q;
           const cleanedAns = resolveAnswerForQuestionObject(q, rawAns);
-          if (!cleanedAns) return q;
+          if (!cleanedAns || isBlankOrPlaceholderAnswerServer(cleanedAns)) return q;
           updatedCount++;
           return { ...q, correctAnswer: cleanedAns };
         });

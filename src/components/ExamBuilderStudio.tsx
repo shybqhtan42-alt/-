@@ -664,13 +664,19 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     [selectedSections]
   );
 
+  const hasValidQuestionAnswer = (val?: string) => {
+    const s = (val || '').trim();
+    if (!s) return false;
+    return !/^(?:[\.\-_—\s؟?]+|غير\s*محدد|غير\s*معروف|لا\s*يوجد|لم\s*يحدد|N\/A)$/i.test(s);
+  };
+
   const answerCoverageStats = useMemo(() => {
     const selectedQs = selectedSections.flatMap((s) => s.questions);
     const totalSel = selectedQs.length;
-    const answeredSel = selectedQs.filter((q) => Boolean(q.correctAnswer && q.correctAnswer.trim())).length;
+    const answeredSel = selectedQs.filter((q) => hasValidQuestionAnswer(q.correctAnswer)).length;
     const bankTotal = activeBank?.questions?.length || 0;
     const bankAnswered = (activeBank?.questions || []).filter((q) =>
-      Boolean(q.correctAnswer && q.correctAnswer.trim())
+      hasValidQuestionAnswer(q.correctAnswer)
     ).length;
     return { totalSel, answeredSel, bankTotal, bankAnswered };
   }, [selectedSections, activeBank]);
@@ -1328,8 +1334,8 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     targetBank: ExamQuestionBank,
     overwriteExisting = false,
     openPreviewAfter = true
-  ) => {
-    if (!targetBank || isSolvingAnswers) return;
+  ): Promise<ExamQuestionBank | null> => {
+    if (!targetBank || isSolvingAnswers) return null;
     setIsSolvingAnswers(true);
     setAnswerFeedback(null);
     setStatusBanner(null);
@@ -1367,12 +1373,19 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       if (openPreviewAfter && totalSelectedQuestions > 0) {
         setPreviewModalOpen(true);
       }
+      const selectedIdSet = new Set(selectedQuestionIds);
+      const solvedSelectedCount = (updatedBank.questions || [])
+        .filter((q) => (selectedIdSet.size > 0 ? selectedIdSet.has(q.id) : true))
+        .filter((q) => hasValidQuestionAnswer(q.correctAnswer)).length;
+      const targetTotalCount = selectedIdSet.size > 0 ? selectedIdSet.size : updatedBank.questions.length;
+
       const msg = {
         type: 'success' as const,
-        message: `تم توفير الإجابات الصحيحة لعدد ${parsed.data.updatedCount ?? updatedBank.questions.length} سؤالاً بنجاح وفتح معاينة الإجابات!`,
+        message: `تم توفير الإجابات الصحيحة لعدد ${solvedSelectedCount} من ${targetTotalCount} سؤالاً بنجاح!`,
       };
       setAnswerFeedback(msg);
       setStatusBanner(msg);
+      return updatedBank;
     } catch (err: any) {
       const errMsg = {
         type: 'error' as const,
@@ -1380,6 +1393,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       };
       setAnswerFeedback(errMsg);
       setStatusBanner(errMsg);
+      return null;
     } finally {
       setIsSolvingAnswers(false);
     }
@@ -1474,12 +1488,21 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }
   };
 
-  const buildPayloadForMode = (includeAnswers: boolean) => {
-    if (!activeBank) return null;
-    return buildExamExportPayload(selectedSections, {
-      examTitle: examTitle.trim() || `اختبار مادة ${activeBank.subject}`,
-      grade: examGradeOverride.trim() || activeBank.grade,
-      subject: activeBank.subject,
+  const buildPayloadForMode = (includeAnswers: boolean, overrideBank?: ExamQuestionBank | null) => {
+    const bankRef = overrideBank || activeBank;
+    if (!bankRef) return null;
+    const freshById = new Map<string, ExamQuestion>();
+    (bankRef.questions || []).forEach((q) => freshById.set(q.id, q));
+    const sectionsToExport = overrideBank
+      ? selectedSections.map((sec) => ({
+          ...sec,
+          questions: sec.questions.map((q) => freshById.get(q.id) || q),
+        }))
+      : selectedSections;
+    return buildExamExportPayload(sectionsToExport, {
+      examTitle: examTitle.trim() || `اختبار مادة ${bankRef.subject}`,
+      grade: examGradeOverride.trim() || bankRef.grade,
+      subject: bankRef.subject,
       semester: examPeriod,
       period: examPeriod,
       durationMinutes: examDuration,
@@ -1512,18 +1535,19 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }
 
     const isAnswerMode = mode === 'answer_pdf' || mode === 'answer_word' || mode === 'share_answer_pdf';
+    let bankForExport: ExamQuestionBank = activeBank;
 
-    if (isAnswerMode && answerCoverageStats.answeredSel === 0) {
-      const infoMsg = {
-        type: 'info' as const,
-        message: 'لا توجد إجابات محفوظة للأسئلة المختارة بعد — الصق الإجابات هنا أو اضغط «حل الكل بالذكاء الاصطناعي» لتظهر وتُنزّل على طول.',
-      };
-      setAnswerFeedback(infoMsg);
-      setAnswerModalOpen(true);
-      return;
+    if (isAnswerMode && answerCoverageStats.answeredSel < answerCoverageStats.totalSel) {
+      const solvedBank = await handleSolveAnswersWithAi(activeBank, false, false);
+      if (solvedBank) {
+        bankForExport = solvedBank;
+      } else if (answerCoverageStats.answeredSel === 0) {
+        setAnswerModalOpen(true);
+        return;
+      }
     }
 
-    const payload = buildPayloadForMode(isAnswerMode);
+    const payload = buildPayloadForMode(isAnswerMode, bankForExport);
     if (!payload) return;
 
     if (mode === 'exam_word' || mode === 'answer_word') {
@@ -2571,7 +2595,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                             onClick={() => {
                               setPreviewShowAnswers(true);
                               setPreviewModalOpen(true);
-                              if (activeBank && answerCoverageStats.answeredSel === 0) {
+                              if (activeBank && answerCoverageStats.answeredSel < answerCoverageStats.totalSel) {
                                 void handleSolveAnswersWithAi(activeBank, false, true);
                               }
                             }}
@@ -2883,7 +2907,12 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                       onChange={async (e) => {
                         const checked = e.target.checked;
                         setPreviewShowAnswers(checked);
-                        if (checked && activeBank && answerCoverageStats.answeredSel === 0 && answerCoverageStats.totalSel > 0) {
+                        if (
+                          checked &&
+                          activeBank &&
+                          answerCoverageStats.answeredSel < answerCoverageStats.totalSel &&
+                          answerCoverageStats.totalSel > 0
+                        ) {
                           await handleSolveAnswersWithAi(activeBank, false, true);
                         }
                       }}

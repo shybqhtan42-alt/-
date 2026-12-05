@@ -256,37 +256,98 @@ function normalizeArabicForMatch(text: string): string {
     .toLowerCase();
 }
 
-function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: string): boolean {
-  if (!correctAnswer) return false;
-  const rawAnsNorm = correctAnswer.normalize('NFKC').trim().toLowerCase();
+function classifyTrueFalseAnswer(raw?: string): 'true' | 'false' | null {
+  const s = (raw || '').normalize('NFKC').trim();
+  if (!s) return null;
+  const cleanedPrefix = s.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل)\s*[:\-]\s*/i, '').trim();
+  const norm = normalizeArabicForMatch(cleanedPrefix).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+  if (
+    /^(صح|صواب|صحيح|صحيحه|العبارهصحيحه|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(norm) ||
+    (/\b(?:صح|صواب|صحيحة|صحيح)\b/.test(cleanedPrefix) && !/\b(?:خطأ|خطا|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix))
+  ) {
+    return 'true';
+  }
+  if (
+    /^(خطأ|خطا|خاطئ|خاطئه|العبارهخاطئه|غيرصحيح|غيرصحيحه|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(norm) ||
+    /\b(?:خطأ|خطا|خاطئ|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix)
+  ) {
+    return 'false';
+  }
+  return null;
+}
+
+function findWinningOptionIndex(options: string[] | undefined, correctAnswer?: string): number {
+  if (!options || options.length === 0 || !correctAnswer) return -1;
+  const rawAnsClean = correctAnswer
+    .normalize('NFKC')
+    .replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?)\s*[:\-]\s*/i, '')
+    .trim();
+  if (!rawAnsClean) return -1;
+
   const cleanAns = normalizeArabicForMatch(
-    correctAnswer.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
+    rawAnsClean.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
   );
-  const normOpt = normalizeArabicForMatch(
-    opt.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
+  const fullAnsNorm = normalizeArabicForMatch(rawAnsClean);
+  const normOpts = options.map((opt) =>
+    normalizeArabicForMatch(opt.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, ''))
   );
 
-  if (!normOpt || (!cleanAns && !rawAnsNorm)) return false;
-  if (
-    cleanAns === normOpt ||
-    normalizeArabicForMatch(rawAnsNorm) === normOpt ||
-    (cleanAns.length >= 2 && (cleanAns.includes(normOpt) || (normOpt.length >= 3 && normOpt.includes(cleanAns))))
-  ) {
-    return true;
-  }
+  // 1. Exact text match first
+  const exactIdx = normOpts.findIndex((no) => no && (no === cleanAns || no === fullAnsNorm));
+  if (exactIdx >= 0) return exactIdx;
+
+  // 2. Exact option letter or number ("أ", "(ب)", "الخيار ج", "1")
   const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
   const altLetters = ['ا', 'ب', 'ج', 'د', 'ه', 'و'];
   const enLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const stripped = rawAnsNorm.replace(/[\(\)\.\-\:\s]/g, '');
-  if (
-    stripped === letters[optIdx] ||
-    stripped === altLetters[optIdx] ||
-    stripped === enLetters[optIdx] ||
-    stripped === String(optIdx + 1)
-  ) {
-    return true;
+  const stripped = rawAnsClean
+    .toLowerCase()
+    .replace(/^(?:الخيار|حرف|الحرف)\s*/, '')
+    .replace(/[\(\)\[\]\.\-\:\s]/g, '');
+  for (let i = 0; i < options.length; i++) {
+    if (
+      stripped === letters[i] ||
+      stripped === altLetters[i] ||
+      stripped === enLetters[i] ||
+      stripped === String(i + 1)
+    ) {
+      return i;
+    }
   }
-  return false;
+
+  // 3. Unique substring inclusion match
+  if (cleanAns.length >= 2) {
+    const inclIdx = normOpts.findIndex(
+      (no) => no && (cleanAns.includes(no) || (no.length >= 2 && no.includes(cleanAns)))
+    );
+    if (inclIdx >= 0) return inclIdx;
+  }
+
+  // 4. Token-overlap fuzzy match
+  const ansTokens = new Set(cleanAns.split(/\s+/).filter((t) => t.length >= 2));
+  if (ansTokens.size > 0) {
+    let bestIdx = -1;
+    let bestScore = 0;
+    let secondScore = 0;
+    normOpts.forEach((no, idx) => {
+      const optTokens = no.split(/\s+/).filter((t) => t.length >= 2);
+      if (optTokens.length === 0) return;
+      const overlap = optTokens.filter((t) => ansTokens.has(t)).length;
+      const score = overlap / Math.max(ansTokens.size, optTokens.length);
+      if (score > bestScore) {
+        secondScore = bestScore;
+        bestScore = score;
+        bestIdx = idx;
+      } else if (score > secondScore) {
+        secondScore = score;
+      }
+    });
+    if (bestIdx >= 0 && bestScore >= 0.45 && bestScore > secondScore) {
+      return bestIdx;
+    }
+  }
+
+  return -1;
 }
 
 interface MatchingRowEntry {
@@ -335,7 +396,14 @@ function buildMatchingTableGroups(questions: ExamQuestion[]): MatchingGroupBlock
         let matchNum: number | undefined;
         if (p.mr) {
           const mrNorm = normalizeArabicForMatch(p.mr);
-          const ownerIdx = rawPairs.findIndex((cand) => cand.ans && normalizeArabicForMatch(cand.ans) === mrNorm);
+          let ownerIdx = rawPairs.findIndex((cand) => cand.ans && normalizeArabicForMatch(cand.ans) === mrNorm);
+          if (ownerIdx === -1) {
+            ownerIdx = rawPairs.findIndex((cand) => {
+              if (!cand.ans) return false;
+              const candNorm = normalizeArabicForMatch(cand.ans);
+              return candNorm.length >= 2 && (candNorm.includes(mrNorm) || mrNorm.includes(candNorm));
+            });
+          }
           if (ownerIdx >= 0) matchNum = ownerIdx + 1;
         }
         return { colA: p.a, colB: p.mr, answerNumber: matchNum };
@@ -384,16 +452,32 @@ function buildMatchingTableGroups(questions: ExamQuestion[]): MatchingGroupBlock
       let hasParsedMap = false;
 
       if (q.correctAnswer) {
+        const letterToIdx: Record<string, number> = {
+          أ: 0, ا: 0, a: 0,
+          ب: 1, b: 1,
+          ج: 2, c: 2,
+          د: 3, d: 3,
+          'هـ': 4, ه: 4, e: 4,
+          و: 5, f: 5,
+        };
         const matches = [...q.correctAnswer.normalize('NFKC').matchAll(/(\d+)\s*[\-\:\=\→>]\s*([^\n،,;]+)/g)];
         for (const m of matches) {
           const aNum = parseInt(m[1], 10);
           const rhs = m[2].trim();
+          const rhsLetter = rhs.replace(/[\(\)\.\s]/g, '').toLowerCase();
           const numRhs = parseInt(rhs.replace(/[^\d]/g, ''), 10);
           if (!Number.isNaN(numRhs) && numRhs >= 1 && numRhs <= rowCount) {
             ansMap.set(numRhs - 1, aNum);
             hasParsedMap = true;
+          } else if (rhsLetter in letterToIdx && letterToIdx[rhsLetter] < rowCount) {
+            ansMap.set(letterToIdx[rhsLetter], aNum);
+            hasParsedMap = true;
           } else {
-            const bMatchIdx = colB.findIndex((b) => normalizeArabicForMatch(b) === normalizeArabicForMatch(rhs));
+            const rhsNorm = normalizeArabicForMatch(rhs);
+            const bMatchIdx = colB.findIndex((b) => {
+              const bNorm = normalizeArabicForMatch(b);
+              return bNorm === rhsNorm || (rhsNorm.length >= 2 && (bNorm.includes(rhsNorm) || rhsNorm.includes(bNorm)));
+            });
             if (bMatchIdx >= 0) {
               ansMap.set(bMatchIdx, aNum);
               hasParsedMap = true;
@@ -1166,9 +1250,17 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
       const tfBarH = section.questionType === 'true_false' ? 38 : 0;
       const matchH = q.matchingRight && q.matchingRight.length > 0 ? 34 : 0;
       const essayH = section.questionType === 'essay' && !isAnswerKey ? 62 : 0;
+      const winOptIdx = isAnswerKey ? findWinningOptionIndex(opts, q.correctAnswer) : -1;
+      const tfAnsClass = isAnswerKey && section.questionType === 'true_false' ? classifyTrueFalseAnswer(q.correctAnswer) : null;
+      const needsExplicitAnswerBox =
+        Boolean(isAnswerKey && q.correctAnswer && String(q.correctAnswer).trim()) &&
+        ((section.questionType !== 'mcq' && section.questionType !== 'true_false') ||
+          (section.questionType === 'mcq' && winOptIdx === -1) ||
+          (section.questionType === 'true_false' && tfAnsClass === null));
+
       let ansLines: string[] = [];
       let ansKeyNonMcqH = 0;
-      if (isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false') {
+      if (needsExplicitAnswerBox && q.correctAnswer) {
         ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
         const ansPrefix = lang === 'en' ? '✓ Answer: ' : '✓ الإجابة: ';
         ansLines = wrapLines(ctx, `${ansPrefix}${d(q.correctAnswer)}`, boxW - 28);
@@ -1176,7 +1268,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
       }
 
       const totalH = promptH + optsH + tfBarH + matchH + essayH + ansKeyNonMcqH + 6;
-      return { promptLines, optRowMode, promptH, optsH, tfBarH, matchH, essayH, ansKeyNonMcqH, ansLines, totalH };
+      return { promptLines, optRowMode, promptH, optsH, tfBarH, matchH, essayH, ansKeyNonMcqH, ansLines, totalH, winOptIdx, tfAnsClass, needsExplicitAnswerBox };
     };
 
     const drawQuestionBlock = (
@@ -1211,9 +1303,8 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
         const tfY = boxY + measured.promptH;
         const tfH = measured.tfBarH;
         const halfW = boxW / 2;
-        const ansClean = (q.correctAnswer || '').trim();
-        const isTrueAns = isAnswerKey && /^(صح|صواب|true|✓|✔|نعم)$/i.test(ansClean);
-        const isFalseAns = isAnswerKey && /^(خطأ|خطا|false|✗|✘|لا)$/i.test(ansClean);
+        const isTrueAns = isAnswerKey && measured.tfAnsClass === 'true';
+        const isFalseAns = isAnswerKey && measured.tfAnsClass === 'false';
 
         const cell1X = isRtl ? boxX + halfW : boxX;
         const cell2X = isRtl ? boxX : boxX + halfW;
@@ -1245,7 +1336,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
           const cellH = measured.optsH;
           opts.forEach((opt, oIdx) => {
             const cellX = isRtl ? boxX + boxW - (oIdx + 1) * cellW : boxX + oIdx * cellW;
-            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            const win = isAnswerKey && measured.winOptIdx === oIdx;
             ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
             ctx.fillRect(cellX, optStartY, cellW, cellH);
             ctx.strokeStyle = '#94a3b8';
@@ -1265,7 +1356,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
             const col = oIdx % 2;
             const cellY = optStartY + row * rowH;
             const cellX = isRtl ? boxX + (1 - col) * cellW : boxX + col * cellW;
-            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            const win = isAnswerKey && measured.winOptIdx === oIdx;
             ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
             ctx.fillRect(cellX, cellY, cellW, rowH);
             ctx.strokeStyle = '#94a3b8';
@@ -1281,7 +1372,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
           const rowH = Math.max(32, optLineStep + 8);
           opts.forEach((opt, oIdx) => {
             const cellY = optStartY + oIdx * rowH;
-            const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+            const win = isAnswerKey && measured.winOptIdx === oIdx;
             ctx.fillStyle = win ? '#bbf7d0' : '#ffffff';
             ctx.fillRect(boxX, cellY, boxW, rowH);
             ctx.strokeStyle = '#94a3b8';
@@ -1323,12 +1414,7 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
         }
       }
 
-      if (
-        isAnswerKey &&
-        q.correctAnswer &&
-        section.questionType !== 'mcq' &&
-        section.questionType !== 'true_false'
-      ) {
+      if (measured.needsExplicitAnswerBox && q.correctAnswer) {
         const ansBoxY = boxY + measured.promptH + measured.optsH + measured.tfBarH + measured.matchH;
         const ansBoxH = measured.ansKeyNonMcqH;
         ctx.fillStyle = '#dcfce7';
@@ -1553,10 +1639,16 @@ export async function downloadExamWordDoc(opts: ExamExportOptions): Promise<void
           </td>
         </tr>`;
 
+      const tfAnsWord =
+        isAnswerKey && section.questionType === 'true_false' ? classifyTrueFalseAnswer(q.correctAnswer) : null;
+      const winOptWordIdx =
+        isAnswerKey && q.options && q.options.length > 0
+          ? findWinningOptionIndex(q.options, q.correctAnswer)
+          : -1;
+
       if (section.questionType === 'true_false') {
-        const ansClean = (q.correctAnswer || '').trim();
-        const isT = isAnswerKey && /^(صح|صواب|true|✓|✔|نعم)$/i.test(ansClean);
-        const isF = isAnswerKey && /^(خطأ|خطا|false|✗|✘|لا)$/i.test(ansClean);
+        const isT = isAnswerKey && tfAnsWord === 'true';
+        const isF = isAnswerKey && tfAnsWord === 'false';
         sectionsHtml += `
           <tr>
             <td colspan="2" style="padding:0;border:1px solid #94a3b8;">
@@ -1575,7 +1667,7 @@ export async function downloadExamWordDoc(opts: ExamExportOptions): Promise<void
             <td colspan="2" style="padding:0;border:1px solid #94a3b8;">
               <table style="width:100%;border-collapse:collapse;"><tr>`;
         q.options.forEach((opt, oIdx) => {
-          const win = isAnswerKey && isCorrectOptionMatch(opt, oIdx, q.correctAnswer);
+          const win = isAnswerKey && winOptWordIdx === oIdx;
           sectionsHtml += `<td style="width:${cellW}%;padding:6px 8px;border:1px solid #cbd5e1;${
             win ? 'background:#bbf7d0;color:#065f46;font-weight:bold;' : ''
           }">(${letters[oIdx] || oIdx + 1}) ${esc(d(opt))}</td>`;
@@ -1591,7 +1683,13 @@ export async function downloadExamWordDoc(opts: ExamExportOptions): Promise<void
         sectionsHtml += `<tr><td colspan="2" style="padding:14px;border:1px solid #cbd5e1;color:#94a3b8;">................................................................................................</td></tr>`;
       }
 
-      if (isAnswerKey && q.correctAnswer && section.questionType !== 'mcq' && section.questionType !== 'true_false') {
+      const needsWordAnswerBox =
+        Boolean(isAnswerKey && q.correctAnswer && String(q.correctAnswer).trim()) &&
+        ((section.questionType !== 'mcq' && section.questionType !== 'true_false') ||
+          (section.questionType === 'mcq' && winOptWordIdx === -1) ||
+          (section.questionType === 'true_false' && tfAnsWord === null));
+
+      if (needsWordAnswerBox && q.correctAnswer) {
         sectionsHtml += `<tr><td colspan="2" style="padding:6px 14px;background:#ecfdf5;color:#065f46;font-weight:bold;border:1px solid #94a3b8;">✓ ${isRtl ? 'الإجابة' : 'Answer'}: ${esc(d(q.correctAnswer))}</td></tr>`;
       }
     });
