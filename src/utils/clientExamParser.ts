@@ -218,7 +218,7 @@ export function isGarbageExtractedText(text: string): boolean {
   const clean = (text || '').trim();
   if (!clean) return true;
   const nonWs = clean.replace(/\s+/g, '');
-  if (nonWs.length < 20) return true;
+  if (nonWs.length < 4) return true;
 
   const arabicCount = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
   const weirdSymbolsCount = (nonWs.match(/[@#$%^&*~\\`|_=+<>]/g) || []).length;
@@ -235,9 +235,8 @@ export function isGarbageExtractedText(text: string): boolean {
   if (tokens.length > 0 && gibberishTokens / tokens.length > 0.14) return true;
   if (weirdSymbolsCount / nonWs.length > 0.08 && arabicCount / nonWs.length < 0.35) return true;
 
-  const meaningfulArabic = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
-  const cleanAsciiWords = (clean.match(/\b[a-zA-Z]{2,}\b/g) || []).length;
-  if (meaningfulArabic < 15 && cleanAsciiWords < 8) return true;
+  const meaningfulChars = (clean.match(/[\u0600-\u06FFa-zA-Z0-9]/g) || []).length;
+  if (meaningfulChars < 4) return true;
 
   return false;
 }
@@ -285,12 +284,37 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
     const lines: string[] = [];
     for (const content of streamContents) {
       let currentLine = '';
-      const tokenRegex = /(\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>)\s*(Tj|'|")|\[((?:[^\]])*)\]\s*TJ|\bT\*|\bET/g;
+      let lastY: number | null = null;
+      const tokenRegex =
+        /(\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>)\s*(Tj|'|")|\[((?:[^\]])*)\]\s*TJ|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(?:Td|TD)|-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm|\bT\*|\bET/g;
       let tok: RegExpExecArray | null;
       while ((tok = tokenRegex.exec(content)) !== null) {
         if (tok[0] === 'T*' || tok[0] === 'ET') {
           if (currentLine.trim()) lines.push(currentLine.trim());
           currentLine = '';
+          if (tok[0] === 'ET') lastY = null;
+          continue;
+        }
+        if (tok[4] !== undefined && tok[5] !== undefined) {
+          const dx = parseFloat(tok[4]);
+          const dy = parseFloat(tok[5]);
+          if (Math.abs(dy) >= 2) {
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            currentLine = '';
+          } else if (Math.abs(dx) >= 4 && currentLine && !currentLine.endsWith(' ')) {
+            currentLine += ' ';
+          }
+          continue;
+        }
+        if (tok[6] !== undefined && tok[7] !== undefined) {
+          const yVal = parseFloat(tok[7]);
+          if (lastY !== null && Math.abs(yVal - lastY) >= 2) {
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            currentLine = '';
+          } else if (lastY !== null && currentLine && !currentLine.endsWith(' ')) {
+            currentLine += ' ';
+          }
+          lastY = yVal;
           continue;
         }
         if (tok[1]) {
@@ -299,12 +323,19 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
             : decodePdfLiteralString(tok[1].slice(1, -1));
           currentLine += piece;
         } else if (tok[3]) {
-          const arrItems = tok[3].matchAll(/\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>/g);
+          const arrItems = tok[3].matchAll(/\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>|-?\d+(?:\.\d+)?/g);
           for (const it of arrItems) {
             const rawItem = it[0];
-            currentLine += rawItem.startsWith('<')
-              ? decodePdfHexString(rawItem.slice(1, -1), cmapDict)
-              : decodePdfLiteralString(rawItem.slice(1, -1));
+            if (rawItem.startsWith('(') || rawItem.startsWith('<')) {
+              currentLine += rawItem.startsWith('<')
+                ? decodePdfHexString(rawItem.slice(1, -1), cmapDict)
+                : decodePdfLiteralString(rawItem.slice(1, -1));
+            } else {
+              const kern = parseFloat(rawItem);
+              if (!Number.isNaN(kern) && kern <= -120 && currentLine && !currentLine.endsWith(' ')) {
+                currentLine += ' ';
+              }
+            }
           }
         }
       }
@@ -375,7 +406,7 @@ function detectSectionTypeHint(line: string): ExamQuestionType | 'section_break'
   if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
     return 'fill_blank';
   }
-  if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+  if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|(?:ال)?مقالي(?:ة)?|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
     return 'essay';
   }
   return null;
@@ -409,7 +440,7 @@ function extractInlineOptions(text: string): { prompt: string; options: string[]
   const normText = text.normalize('NFKC');
   const optStartRegex = /\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/;
   const idx = normText.search(optStartRegex);
-  if (idx <= 2) {
+  if (idx < 1) {
     return { prompt: text.trim(), options: [] };
   }
   const tail = normText.slice(idx);
@@ -613,7 +644,7 @@ function splitMatchingPairLine(raw: string): { left: string; right: string } | n
   if (sepMatch) {
     const left = cleanMatchingSideText(sepMatch[1]);
     const right = cleanMatchingSideText(sepMatch[2]);
-    if (left.length >= 1 && right.length >= 2 && !isPureBoxOrDotsLine(left) && !isPureBoxOrDotsLine(right)) {
+    if (left.length >= 1 && right.length >= 1 && !isPureBoxOrDotsLine(left) && !isPureBoxOrDotsLine(right)) {
       return { left, right };
     }
   }
@@ -639,8 +670,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
 
   const flushCurrent = () => {
     const rawPrompt = currentPrompt.trim();
-    const minPromptLen = currentHint === 'matching' ? 1 : 3;
-    if (rawPrompt.length >= minPromptLen) {
+    if (rawPrompt.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(rawPrompt)) {
       let workingPrompt = rawPrompt;
       let inlineAns = currentAnswer;
       const inlineAnsMatch = workingPrompt.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
@@ -682,7 +712,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
         .map((o) => normalizeArabicComparison(o))
         .join('|')}::${finalMatchingRight.map((r) => normalizeArabicComparison(r)).join('|')}`;
 
-      if (!seen.has(dedupeKey) && finalPrompt.length >= (qType === 'matching' ? 1 : 3)) {
+      if (!seen.has(dedupeKey) && finalPrompt.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(finalPrompt)) {
         seen.add(dedupeKey);
         const cleanAns = resolveCleanAnswer(qType, inlineAns, finalOptions);
         results.push({
@@ -769,7 +799,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
         if (pair) {
           currentPrompt = pair.left;
           currentMatchingRight = [pair.right];
-        } else if (cleanedLine.length >= 2) {
+        } else if (cleanedLine.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(cleanedLine)) {
           currentPrompt = cleanedLine;
         }
       } else if (currentMatchingRight.length === 0) {
@@ -780,7 +810,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
         if (pair) {
           currentPrompt = pair.left;
           currentMatchingRight = [pair.right];
-        } else if (cleanedLine.length >= 2) {
+        } else if (cleanedLine.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(cleanedLine)) {
           currentPrompt = cleanedLine;
         }
       }
@@ -788,7 +818,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     }
 
     // 6. Bulleted question line
-    if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 8 || !currentPrompt)) {
+    if (/^[•\-\*]\s+/.test(rawLine) && rawLine.replace(/^[•\-\*]\s+/, '').trim().length >= 1) {
       flushCurrent();
       currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
       continue;
@@ -825,7 +855,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       } else {
         currentPrompt += ' ' + rawLine;
       }
-    } else if (rawLine.length >= 4) {
+    } else if (rawLine.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(rawLine)) {
       currentPrompt = rawLine;
     }
   }

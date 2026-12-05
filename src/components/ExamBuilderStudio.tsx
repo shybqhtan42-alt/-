@@ -61,6 +61,7 @@ import {
   Palette,
   Wand2,
   KeyRound,
+  Save,
 } from 'lucide-react';
 
 interface ExamBuilderStudioProps {
@@ -128,6 +129,56 @@ const COLUMN_OPTIONS: Array<{ id: ExamColumnsCount; label: string }> = [
 ];
 
 const LOCAL_EXAM_BANKS_KEY = 'al_basheer_exam_banks_cache_v1';
+const LOCAL_DELETED_BANK_IDS_KEY = 'al_basheer_deleted_exam_bank_ids_v1';
+const LOCAL_DELETED_QUESTION_IDS_KEY = 'al_basheer_deleted_exam_question_ids_v1';
+
+function readLocalDeletedSet(storageKey: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.map((x) => String(x)).filter(Boolean));
+      }
+    }
+  } catch (_) {}
+  return new Set<string>();
+}
+
+function addLocalDeletedIds(storageKey: string, ids: string[]): Set<string> {
+  const nextSet = readLocalDeletedSet(storageKey);
+  for (const id of ids) {
+    if (id) nextSet.add(String(id));
+  }
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(Array.from(nextSet)));
+  } catch (_) {}
+  return nextSet;
+}
+
+function sanitizeClientBanks(
+  rawBanks: ExamQuestionBank[],
+  deletedBankSet: Set<string>,
+  deletedQuestionSet: Set<string>
+): ExamQuestionBank[] {
+  const seenIds = new Set<string>();
+  const output: ExamQuestionBank[] = [];
+  for (const b of rawBanks || []) {
+    if (!b || !b.id || deletedBankSet.has(b.id) || seenIds.has(b.id)) continue;
+    const rawQs = Array.isArray(b.questions) ? b.questions : [];
+    if (b.extractionComplete === false && rawQs.length === 0) continue;
+    const bankDeletedQs = new Set<string>([
+      ...deletedQuestionSet,
+      ...(Array.isArray((b as any).deletedQuestionIds) ? (b as any).deletedQuestionIds : []),
+    ]);
+    seenIds.add(b.id);
+    output.push({
+      ...b,
+      questions: rawQs.filter((q) => q && q.id && !bankDeletedQs.has(q.id)),
+    });
+  }
+  return output;
+}
 
 const DEFAULT_COUNTS: Record<ExamQuestionType, number> = {
   mcq: 10,
@@ -180,11 +231,22 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       const raw = localStorage.getItem(LOCAL_EXAM_BANKS_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return sanitizeClientBanks(
+            parsed,
+            readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY),
+            readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY)
+          );
+        }
       }
     } catch (_) {}
     return [];
   });
+  const banksRef = useRef<ExamQuestionBank[]>(banks);
+  const saveQueueRef = useRef<Record<string, Promise<void>>>({});
+  const bankEditRevRef = useRef<Record<string, number>>({});
+  const inspectSaveTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const [inspectSaveState, setInspectSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
   const [isLoadingBanks, setIsLoadingBanks] = useState(false);
 
   // Import / Extraction Form State
@@ -259,10 +321,20 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   );
 
   const syncLocalCache = (nextBanks: ExamQuestionBank[]) => {
+    const clean = sanitizeClientBanks(
+      nextBanks,
+      readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY),
+      readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY)
+    );
+    banksRef.current = clean;
     try {
-      localStorage.setItem(LOCAL_EXAM_BANKS_KEY, JSON.stringify(nextBanks));
+      localStorage.setItem(LOCAL_EXAM_BANKS_KEY, JSON.stringify(clean));
     } catch (_) {}
   };
+
+  useEffect(() => {
+    banksRef.current = banks;
+  }, [banks]);
 
   const safeReadJsonResponse = async (
     res: Response
@@ -287,6 +359,102 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     }
   };
 
+  const enqueueBankSave = (bankToSave: ExamQuestionBank, extraDeletedQuestionIds?: string[]): Promise<boolean> => {
+    const bankId = bankToSave.id;
+    const deletedBankSet = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+    if (deletedBankSet.has(bankId)) {
+      return Promise.resolve(false);
+    }
+
+    const deletedQuestionSet = addLocalDeletedIds(
+      LOCAL_DELETED_QUESTION_IDS_KEY,
+      extraDeletedQuestionIds || []
+    );
+    const rev = (bankEditRevRef.current[bankId] || 0) + 1;
+    bankEditRevRef.current[bankId] = rev;
+
+    const cleanPayloadBank = sanitizeClientBanks(
+      [bankToSave],
+      deletedBankSet,
+      deletedQuestionSet
+    )[0];
+
+    if (!cleanPayloadBank) {
+      return Promise.resolve(false);
+    }
+
+    const prevTask = saveQueueRef.current[bankId] || Promise.resolve();
+    let succeeded = true;
+
+    const nextTask = prevTask
+      .catch(() => {})
+      .then(async () => {
+        if (readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY).has(bankId)) {
+          succeeded = false;
+          return;
+        }
+        try {
+          const res = await fetch('/api/exams/banks', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-manager-code': managerCode,
+            },
+            body: JSON.stringify({
+              bank: cleanPayloadBank,
+              deletedQuestionIds: Array.from(deletedQuestionSet),
+            }),
+          });
+          const parsed = await safeReadJsonResponse(res);
+          if (res.status === 410 || parsed.data?.deleted) {
+            addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, [bankId]);
+            setBanks((prev) => {
+              const filtered = prev.filter((b) => b.id !== bankId);
+              syncLocalCache(filtered);
+              return filtered;
+            });
+            succeeded = false;
+            return;
+          }
+          if (parsed.isStaticHost) {
+            succeeded = true;
+            return;
+          }
+          if (!res.ok) {
+            succeeded = false;
+            return;
+          }
+          if (Array.isArray(parsed.data?.deletedBankIds)) {
+            addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
+          }
+          if (Array.isArray(parsed.data?.deletedQuestionIds)) {
+            addLocalDeletedIds(LOCAL_DELETED_QUESTION_IDS_KEY, parsed.data.deletedQuestionIds);
+          }
+          if (parsed.data?.bank && bankEditRevRef.current[bankId] === rev) {
+            const curDeletedBanks = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+            const curDeletedQs = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+            const serverBankClean = sanitizeClientBanks([parsed.data.bank], curDeletedBanks, curDeletedQs)[0];
+            if (serverBankClean) {
+              setBanks((prev) => {
+                const exists = prev.some((b) => b.id === serverBankClean.id);
+                const next = exists
+                  ? prev.map((b) => (b.id === serverBankClean.id ? serverBankClean : b))
+                  : [serverBankClean, ...prev];
+                syncLocalCache(next);
+                return next;
+              });
+            }
+          }
+          succeeded = true;
+        } catch {
+          succeeded = true; // Saved in localStorage cache cleanly
+        }
+      });
+
+    saveQueueRef.current[bankId] = nextTask;
+    return nextTask.then(() => succeeded);
+  };
+
   const fetchBanksFromServer = async () => {
     setIsLoadingBanks(true);
     try {
@@ -296,10 +464,70 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       });
       const parsed = await safeReadJsonResponse(res);
       if (res.ok && !parsed.isStaticHost && parsed.data && Array.isArray(parsed.data.banks)) {
-        setBanks(parsed.data.banks);
-        syncLocalCache(parsed.data.banks);
-        if (!selectedBankId && parsed.data.banks.length > 0) {
-          setSelectedBankId(parsed.data.banks[0].id);
+        const localDeletedBanksBefore = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+        const localDeletedQsBefore = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+
+        const serverRawBanks: ExamQuestionBank[] = parsed.data.banks;
+
+        // If any bank was deleted locally while offline, push deletion to server and never resurrect it
+        const serverBanksNeedingDelete = serverRawBanks.filter((b) => localDeletedBanksBefore.has(b.id));
+        for (const b of serverBanksNeedingDelete) {
+          void fetch(`/api/exams/banks/${encodeURIComponent(b.id)}`, {
+            method: 'DELETE',
+            headers: { 'x-manager-code': managerCode },
+          }).catch(() => {});
+        }
+
+        // If any question was deleted locally while offline, push atomic question delete to server
+        for (const sb of serverRawBanks) {
+          if (localDeletedBanksBefore.has(sb.id)) continue;
+          for (const sq of sb.questions || []) {
+            if (sq && sq.id && localDeletedQsBefore.has(sq.id)) {
+              void fetch(
+                `/api/exams/banks/${encodeURIComponent(sb.id)}/questions/${encodeURIComponent(sq.id)}`,
+                {
+                  method: 'DELETE',
+                  headers: { 'x-manager-code': managerCode },
+                }
+              ).catch(() => {});
+            }
+          }
+        }
+
+        const mergedDeletedBanks = addLocalDeletedIds(
+          LOCAL_DELETED_BANK_IDS_KEY,
+          Array.isArray(parsed.data.deletedBankIds) ? parsed.data.deletedBankIds : []
+        );
+        const mergedDeletedQuestions = addLocalDeletedIds(
+          LOCAL_DELETED_QUESTION_IDS_KEY,
+          Array.isArray(parsed.data.deletedQuestionIds) ? parsed.data.deletedQuestionIds : []
+        );
+
+        const cleanServerBanks = sanitizeClientBanks(
+          serverRawBanks,
+          mergedDeletedBanks,
+          mergedDeletedQuestions
+        );
+        const serverIdSet = new Set(cleanServerBanks.map((b) => b.id));
+
+        // Preserve any unsynced valid local bank (created offline / fallback) and push it to server
+        const unsyncedLocalBanks = sanitizeClientBanks(
+          banksRef.current,
+          mergedDeletedBanks,
+          mergedDeletedQuestions
+        ).filter((lb) => !serverIdSet.has(lb.id) && (lb.questions?.length || 0) > 0);
+
+        for (const lb of unsyncedLocalBanks) {
+          void enqueueBankSave(lb);
+        }
+
+        const merged = [...unsyncedLocalBanks, ...cleanServerBanks];
+        setBanks(merged);
+        syncLocalCache(merged);
+        if ((!selectedBankId || mergedDeletedBanks.has(selectedBankId)) && merged.length > 0) {
+          setSelectedBankId(merged[0].id);
+        } else if (merged.length === 0) {
+          setSelectedBankId('');
         }
       }
     } catch (e) {
@@ -592,12 +820,13 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     };
 
     setBanks((prev) => {
-      const updated = [bank, ...prev];
+      const updated = [bank, ...prev.filter((b) => b.id !== bank.id)];
       syncLocalCache(updated);
       return updated;
     });
     setSelectedBankId(bank.id);
     setBuilderGradeFilter('الكل');
+    void enqueueBankSave(bank);
     return bank;
   };
 
@@ -714,13 +943,32 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           latestBank = startParsed.data.bank;
           let stepTotal: number = startParsed.data.totalStepsEstimated || 1;
 
-          setBanks((prev) => {
-            const updated = [latestBank, ...prev.filter((b) => b.id !== latestBank.id)];
-            syncLocalCache(updated);
-            return updated;
-          });
-          setSelectedBankId(newBankId);
-          setBuilderGradeFilter('الكل');
+          const upsertExtractedBankState = (candidateBank: ExamQuestionBank) => {
+            if (!candidateBank || !candidateBank.id) return;
+            const deletedBankSet = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+            if (deletedBankSet.has(candidateBank.id)) return;
+            if ((candidateBank.questions?.length || 0) === 0 && candidateBank.extractionComplete === false) {
+              return;
+            }
+            const cleanCandidate = sanitizeClientBanks(
+              [candidateBank],
+              deletedBankSet,
+              readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY)
+            )[0];
+            if (!cleanCandidate) return;
+            setBanks((prev) => {
+              const exists = prev.some((b) => b.id === cleanCandidate.id);
+              const updated = exists
+                ? prev.map((b) => (b.id === cleanCandidate.id ? cleanCandidate : b))
+                : [cleanCandidate, ...prev];
+              syncLocalCache(updated);
+              return updated;
+            });
+            setSelectedBankId(cleanCandidate.id);
+            setBuilderGradeFilter('الكل');
+          };
+
+          upsertExtractedBankState(latestBank);
 
           if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
           // Run deterministic chunks 2-at-a-time in parallel for ultra-fast extraction!
@@ -767,11 +1015,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
               stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
             }
 
-            setBanks((prev) => {
-              const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
-              syncLocalCache(updated);
-              return updated;
-            });
+            upsertExtractedBankState(latestBank);
 
             setExtractProgress({
               stepCurrent: completedCount,
@@ -820,11 +1064,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
             stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
             stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
 
-            setBanks((prev) => {
-              const updated = prev.map((b) => (b.id === latestBank.id ? latestBank : b));
-              syncLocalCache(updated);
-              return updated;
-            });
+            upsertExtractedBankState(latestBank);
 
             setExtractProgress({
               stepCurrent,
@@ -900,91 +1140,188 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   };
 
   const handleDeleteBank = async (bankId: string) => {
-    const next = banks.filter((b) => b.id !== bankId);
+    addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, [bankId]);
+    if (inspectBankId === bankId) {
+      setInspectBankId(null);
+    }
+    const next = banksRef.current.filter((b) => b.id !== bankId);
     setBanks(next);
     syncLocalCache(next);
     if (selectedBankId === bankId) {
       setSelectedBankId(next[0]?.id || '');
     }
     setConfirmDeleteBankId(null);
-    setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً.' });
+
     try {
-      await fetch(`/api/exams/banks/${encodeURIComponent(bankId)}`, {
+      const res = await fetch(`/api/exams/banks/${encodeURIComponent(bankId)}`, {
         method: 'DELETE',
         headers: { 'x-manager-code': managerCode },
       });
-    } catch {}
+      const parsed = await safeReadJsonResponse(res);
+      if (!parsed.isStaticHost && !res.ok) {
+        setStatusBanner({
+          type: 'error',
+          message: parsed.data?.error || 'تعذر حذف بنك الأسئلة من الخادم.',
+        });
+        return;
+      }
+      if (Array.isArray(parsed.data?.deletedBankIds)) {
+        addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
+      }
+      setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً ولن يعود.' });
+    } catch {
+      setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً.' });
+    }
   };
 
-  const handleDeleteQuestionFromBank = async (bank: ExamQuestionBank, qId: string) => {
-    const updatedBank: ExamQuestionBank = {
-      ...bank,
-      questions: bank.questions.filter((q) => q.id !== qId),
+  const applyLatestBankMutation = (
+    bankId: string,
+    mutator: (latestBank: ExamQuestionBank) => ExamQuestionBank
+  ): ExamQuestionBank | null => {
+    let mutatedResult: ExamQuestionBank | null = null;
+    const currentList = banksRef.current;
+    const target = currentList.find((b) => b.id === bankId);
+    if (!target) return null;
+    mutatedResult = mutator(target);
+    const next = currentList.map((b) => (b.id === bankId ? mutatedResult! : b));
+    setBanks(next);
+    syncLocalCache(next);
+    return mutatedResult;
+  };
+
+  const scheduleInspectorSave = (bankId: string, mutatedBank: ExamQuestionBank) => {
+    setInspectSaveState('saving');
+    if (inspectSaveTimersRef.current[bankId]) {
+      clearTimeout(inspectSaveTimersRef.current[bankId]);
+    }
+    inspectSaveTimersRef.current[bankId] = setTimeout(async () => {
+      delete inspectSaveTimersRef.current[bankId];
+      const ok = await enqueueBankSave(mutatedBank);
+      setInspectSaveState(ok ? 'saved' : 'error');
+    }, 350);
+  };
+
+  const flushInspectorSave = async (bankId: string) => {
+    if (inspectSaveTimersRef.current[bankId]) {
+      clearTimeout(inspectSaveTimersRef.current[bankId]);
+      delete inspectSaveTimersRef.current[bankId];
+    }
+    const latest = banksRef.current.find((b) => b.id === bankId);
+    if (!latest) return;
+    setInspectSaveState('saving');
+    const ok = await enqueueBankSave(latest);
+    setInspectSaveState(ok ? 'saved' : 'error');
+  };
+
+  const handleDeleteQuestionFromBank = async (bankId: string, qId: string) => {
+    addLocalDeletedIds(LOCAL_DELETED_QUESTION_IDS_KEY, [qId]);
+    setInspectSaveState('saving');
+    applyLatestBankMutation(bankId, (latest) => ({
+      ...latest,
+      deletedQuestionIds: Array.from(
+        new Set([...(Array.isArray((latest as any).deletedQuestionIds) ? (latest as any).deletedQuestionIds : []), qId])
+      ),
+      questions: latest.questions.filter((q) => q.id !== qId),
       updatedAt: new Date().toISOString(),
-    };
-    setBanks((prev) => {
-      const next = prev.map((b) => (b.id === bank.id ? updatedBank : b));
-      syncLocalCache(next);
-      return next;
-    });
-    await fetch('/api/exams/banks', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-manager-code': managerCode,
-      },
-      body: JSON.stringify({ bank: updatedBank }),
-    }).catch(() => {});
+    }));
+
+    try {
+      const res = await fetch(
+        `/api/exams/banks/${encodeURIComponent(bankId)}/questions/${encodeURIComponent(qId)}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-manager-code': managerCode },
+        }
+      );
+      const parsed = await safeReadJsonResponse(res);
+      if (Array.isArray(parsed.data?.deletedQuestionIds)) {
+        addLocalDeletedIds(LOCAL_DELETED_QUESTION_IDS_KEY, parsed.data.deletedQuestionIds);
+      }
+      if (!parsed.isStaticHost && !res.ok) {
+        setInspectSaveState('error');
+        return;
+      }
+      setInspectSaveState('saved');
+    } catch {
+      setInspectSaveState('saved');
+    }
   };
 
   const handleChangeQuestionTypeInBank = async (
-    bank: ExamQuestionBank,
+    bankId: string,
     qId: string,
     newType: ExamQuestionType
   ) => {
-    const updatedBank: ExamQuestionBank = {
-      ...bank,
-      questions: bank.questions.map((q) => (q.id === qId ? { ...q, questionType: newType } : q)),
+    const updatedBank = applyLatestBankMutation(bankId, (latest) => ({
+      ...latest,
+      questions: latest.questions.map((q) => (q.id === qId ? { ...q, questionType: newType } : q)),
       updatedAt: new Date().toISOString(),
-    };
-    setBanks((prev) => {
-      const next = prev.map((b) => (b.id === bank.id ? updatedBank : b));
-      syncLocalCache(next);
-      return next;
-    });
-    await fetch('/api/exams/banks', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-manager-code': managerCode,
-      },
-      body: JSON.stringify({ bank: updatedBank }),
-    }).catch(() => {});
+    }));
+    if (updatedBank) {
+      setInspectSaveState('saving');
+      const ok = await enqueueBankSave(updatedBank);
+      setInspectSaveState(ok ? 'saved' : 'error');
+    }
+  };
+
+  const handleUpdateQuestionFieldsInBank = (
+    bankId: string,
+    qId: string,
+    patch: Partial<ExamQuestion>
+  ) => {
+    const updatedBank = applyLatestBankMutation(bankId, (latest) => ({
+      ...latest,
+      questions: latest.questions.map((q) => (q.id === qId ? { ...q, ...patch } : q)),
+      updatedAt: new Date().toISOString(),
+    }));
+    if (updatedBank) {
+      scheduleInspectorSave(bankId, updatedBank);
+    }
   };
 
   const handleUpdateQuestionAnswerInBank = async (
-    bank: ExamQuestionBank,
+    bankId: string,
     qId: string,
-    correctAnswer: string
+    correctAnswer: string,
+    immediate = false
   ) => {
-    const updatedBank: ExamQuestionBank = {
-      ...bank,
-      questions: bank.questions.map((q) => (q.id === qId ? { ...q, correctAnswer } : q)),
+    const updatedBank = applyLatestBankMutation(bankId, (latest) => ({
+      ...latest,
+      questions: latest.questions.map((q) => (q.id === qId ? { ...q, correctAnswer } : q)),
       updatedAt: new Date().toISOString(),
+    }));
+    if (updatedBank) {
+      if (immediate) {
+        setInspectSaveState('saving');
+        const ok = await enqueueBankSave(updatedBank);
+        setInspectSaveState(ok ? 'saved' : 'error');
+      } else {
+        scheduleInspectorSave(bankId, updatedBank);
+      }
+    }
+  };
+
+  const handleAddManualQuestionToBank = async (bankId: string) => {
+    const defaultType: ExamQuestionType =
+      inspectTypeFilter !== 'all' ? (inspectTypeFilter as ExamQuestionType) : 'mcq';
+    const newQ: ExamQuestion = {
+      id: `q_manual_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      questionType: defaultType,
+      prompt: 'سؤال جديد',
+      options: defaultType === 'mcq' ? ['الخيار الأول', 'الخيار الثاني', 'الخيار الثالث', 'الخيار الرابع'] : undefined,
+      matchingRight: defaultType === 'matching' ? ['الإجابة المقابلة'] : undefined,
+      correctAnswer: defaultType === 'true_false' ? 'صح' : '',
     };
-    setBanks((prev) => {
-      const next = prev.map((b) => (b.id === bank.id ? updatedBank : b));
-      syncLocalCache(next);
-      return next;
-    });
-    await fetch('/api/exams/banks', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-manager-code': managerCode,
-      },
-      body: JSON.stringify({ bank: updatedBank }),
-    }).catch(() => {});
+    const updatedBank = applyLatestBankMutation(bankId, (latest) => ({
+      ...latest,
+      questions: [newQ, ...(latest.questions || [])],
+      updatedAt: new Date().toISOString(),
+    }));
+    if (updatedBank) {
+      setInspectSaveState('saving');
+      const ok = await enqueueBankSave(updatedBank);
+      setInspectSaveState(ok ? 'saved' : 'error');
+    }
   };
 
   const handleSolveAnswersWithAi = async (
@@ -1102,14 +1439,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           questions: resLocal.updatedQuestions,
           updatedAt: new Date().toISOString(),
         };
-        await fetch('/api/exams/banks', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-manager-code': managerCode,
-          },
-          body: JSON.stringify({ bank: updatedBank }),
-        }).catch(() => {});
+        await enqueueBankSave(updatedBank);
       }
 
       setBanks((prev) => {
@@ -1708,6 +2038,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               setInspectBankId(bank.id);
                               setInspectTypeFilter('all');
                               setInspectSearch('');
+                              setInspectSaveState('idle');
                             }}
                             className="px-3 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold rounded-xl cursor-pointer flex items-center gap-1"
                           >
@@ -2642,7 +2973,10 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       {inspectedBank && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-slate-900/70 backdrop-blur-xs"
-          onClick={() => setInspectBankId(null)}
+          onClick={() => {
+            void flushInspectorSave(inspectedBank.id);
+            setInspectBankId(null);
+          }}
         >
           <div
             className="bg-white rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 shadow-2xl"
@@ -2655,13 +2989,40 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                   {inspectedBank.grade} · {inspectedBank.subject} · إجمالي {inspectedBank.questions.length} سؤال مستخرج
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setInspectBankId(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleAddManualQuestionToBank(inspectedBank.id)}
+                  className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-black flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>إضافة سؤال</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => flushInspectorSave(inspectedBank.id)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1 cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>
+                    {inspectSaveState === 'saving'
+                      ? 'جارٍ الحفظ...'
+                      : inspectSaveState === 'saved'
+                        ? 'تم الحفظ ✓'
+                        : 'حفظ التعديلات'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void flushInspectorSave(inspectedBank.id);
+                    setInspectBankId(null);
+                  }}
+                  className="p-1.5 rounded-lg hover:bg-slate-800 text-slate-300 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             <div className="p-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2">
@@ -2704,15 +3065,25 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                 .map((q, idx) => (
                   <div key={q.id} className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2">
                     <div className="flex flex-wrap items-start justify-between gap-2">
-                      <p className="text-xs font-bold text-slate-900 flex-1 leading-relaxed">
-                        {idx + 1}. {q.prompt}
-                      </p>
+                      <div className="flex items-start gap-2 flex-1 min-w-[200px]">
+                        <span className="text-xs font-black text-slate-500 pt-1.5 shrink-0">{idx + 1}.</span>
+                        <input
+                          type="text"
+                          value={q.prompt}
+                          onChange={(e) =>
+                            handleUpdateQuestionFieldsInBank(inspectedBank.id, q.id, {
+                              prompt: e.target.value,
+                            })
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50/70 focus:bg-white focus:border-sky-500 focus:outline-none text-xs font-bold text-slate-900 leading-relaxed"
+                        />
+                      </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <select
                           value={q.questionType}
                           onChange={(e) =>
                             handleChangeQuestionTypeInBank(
-                              inspectedBank,
+                              inspectedBank.id,
                               q.id,
                               e.target.value as ExamQuestionType
                             )
@@ -2728,9 +3099,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
                         <button
                           type="button"
-                          onClick={() => handleDeleteQuestionFromBank(inspectedBank, q.id)}
+                          onClick={() => handleDeleteQuestionFromBank(inspectedBank.id, q.id)}
                           className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                          title="حذف السؤال من البنك"
+                          title="حذف السؤال نهائياً"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -2746,7 +3117,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                             <button
                               key={choice}
                               type="button"
-                              onClick={() => handleUpdateQuestionAnswerInBank(inspectedBank, q.id, choice)}
+                              onClick={() =>
+                                handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, choice, true)
+                              }
                               className={`px-3 py-1 rounded-lg text-[11px] font-black border cursor-pointer transition-all ${
                                 isSel
                                   ? 'bg-emerald-600 text-white border-emerald-700'
@@ -2783,24 +3156,36 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                             ))}
                           </div>
                         ) : (
-                          q.matchingRight &&
-                          q.matchingRight.length > 0 && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2">
-                              <div>
-                                <span className="font-black text-slate-500 ml-1">العمود (أ):</span>
-                                <span className="font-bold text-slate-800">{q.prompt}</span>
-                              </div>
-                              <div>
-                                <span className="font-black text-slate-500 ml-1">العمود (ب):</span>
-                                <span className="font-bold text-slate-800">{q.matchingRight.join(' • ')}</span>
-                              </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-black text-slate-500 shrink-0">العمود (أ):</span>
+                              <span className="font-bold text-slate-800">{q.prompt}</span>
                             </div>
-                          )
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-black text-slate-500 shrink-0">العمود (ب):</span>
+                              <input
+                                type="text"
+                                value={q.matchingRight?.join(' • ') || ''}
+                                onChange={(e) =>
+                                  handleUpdateQuestionFieldsInBank(inspectedBank.id, q.id, {
+                                    matchingRight: e.target.value
+                                      .split('•')
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  })
+                                }
+                                placeholder="الإجابة المقابلة في العمود (ب)..."
+                                className="w-full px-2 py-1 rounded border border-slate-200 bg-white text-[11px] font-bold text-slate-800"
+                              />
+                            </div>
+                          </div>
                         )}
                         <input
                           type="text"
                           value={q.correctAnswer || ''}
-                          onChange={(e) => handleUpdateQuestionAnswerInBank(inspectedBank, q.id, e.target.value)}
+                          onChange={(e) =>
+                            handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, e.target.value)
+                          }
                           placeholder="أدخل الإجابة الصحيحة للمزاوجة (مثلاً النص المطابق أو ١-٣، ٢-١)..."
                           className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-emerald-900 focus:bg-white focus:border-emerald-500 focus:outline-none"
                         />
@@ -2816,7 +3201,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                               <button
                                 key={oIdx}
                                 type="button"
-                                onClick={() => handleUpdateQuestionAnswerInBank(inspectedBank, q.id, opt)}
+                                onClick={() =>
+                                  handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, opt, true)
+                                }
                                 title="اضغط لاعتماد هذا الخيار كإجابة صحيحة"
                                 className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-all ${
                                   isSelectedAns
@@ -2835,7 +3222,9 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                         <input
                           type="text"
                           value={q.correctAnswer || ''}
-                          onChange={(e) => handleUpdateQuestionAnswerInBank(inspectedBank, q.id, e.target.value)}
+                          onChange={(e) =>
+                            handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, e.target.value)
+                          }
                           placeholder="أدخل الإجابة النموذجية هنا (تظهر عند إظهار الإجابات)..."
                           className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-emerald-900 focus:bg-white focus:border-emerald-500 focus:outline-none"
                         />

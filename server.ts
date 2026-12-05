@@ -137,6 +137,8 @@ interface DatabaseSchema {
   examBanks?: any[];
   deletedSummaryIds?: string[];
   deletedStudentIds?: string[];
+  deletedExamBankIds?: string[];
+  deletedExamQuestionIds?: string[];
   version: number;
   lastUpdated: string;
   lastUpdatedTimestamp: number;
@@ -155,6 +157,11 @@ function loadDatabase(): DatabaseSchema {
         if (data && typeof data === 'object') {
           const deletedSummaryIds = Array.isArray(data.deletedSummaryIds) ? data.deletedSummaryIds : [];
           const deletedStudentIds = Array.isArray(data.deletedStudentIds) ? data.deletedStudentIds : [];
+          const deletedExamBankIds = Array.isArray(data.deletedExamBankIds) ? data.deletedExamBankIds : [];
+          const deletedExamQuestionIds = Array.isArray(data.deletedExamQuestionIds) ? data.deletedExamQuestionIds : [];
+          const deletedBankSet = new Set<string>(deletedExamBankIds);
+          const deletedQuestionSet = new Set<string>(deletedExamQuestionIds);
+
           const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
           const seenSumIds = new Set<string>();
           const seenSumKeys = new Set<string>();
@@ -169,14 +176,37 @@ function loadDatabase(): DatabaseSchema {
           const loadedStudents = Array.isArray(data.students) ? data.students : [];
           const activeStudents = loadedStudents.filter((s: any) => s && s.id && !deletedStudentIds.includes(s.id));
 
+          const loadedExamBanks = Array.isArray(data.examBanks) ? data.examBanks : [];
+          const activeExamBanks = loadedExamBanks
+            .filter((b: any) => {
+              if (!b || !b.id || deletedBankSet.has(b.id)) return false;
+              const qs = Array.isArray(b.questions) ? b.questions : [];
+              if (b.extractionComplete === false && qs.length === 0) return false;
+              return true;
+            })
+            .map((b: any) => {
+              const bankDeletedQs = new Set<string>([
+                ...deletedQuestionSet,
+                ...(Array.isArray(b.deletedQuestionIds) ? b.deletedQuestionIds : []),
+              ]);
+              return {
+                ...b,
+                questions: (Array.isArray(b.questions) ? b.questions : []).filter(
+                  (q: any) => q && q.id && !bankDeletedQs.has(q.id)
+                ),
+              };
+            });
+
           return {
             config: { ...DEFAULT_CONFIG, ...(data.config || {}) },
             students: activeStudents,
             // CRITICAL FIX: If data.summaries is an array, respect it even if empty! (Never re-inject INITIAL_SUMMARIES if manager deleted them)
             summaries: activeSummaries,
-            examBanks: Array.isArray(data.examBanks) ? data.examBanks : [],
+            examBanks: activeExamBanks,
             deletedSummaryIds,
             deletedStudentIds,
+            deletedExamBankIds,
+            deletedExamQuestionIds,
             version: typeof data.version === 'number' ? data.version : 1,
             lastUpdated: data.lastUpdated || new Date().toISOString(),
             lastUpdatedTimestamp: typeof data.lastUpdatedTimestamp === 'number' ? data.lastUpdatedTimestamp : (data.config?.lastUpdatedTimestamp || 1000),
@@ -196,6 +226,8 @@ function loadDatabase(): DatabaseSchema {
     examBanks: [],
     deletedSummaryIds: [],
     deletedStudentIds: [],
+    deletedExamBankIds: [],
+    deletedExamQuestionIds: [],
     version: 1,
     lastUpdated: new Date().toISOString(),
     lastUpdatedTimestamp: 1000,
@@ -1187,6 +1219,8 @@ async function startServer() {
       examBanks: Array.isArray(db.examBanks) ? db.examBanks : [],
       deletedSummaryIds: db.deletedSummaryIds || [],
       deletedStudentIds: db.deletedStudentIds || [],
+      deletedExamBankIds: db.deletedExamBankIds || [],
+      deletedExamQuestionIds: db.deletedExamQuestionIds || [],
     };
 
     res.setHeader('Content-Type', 'application/json');
@@ -1216,16 +1250,33 @@ async function startServer() {
         db.summaries = backup.summaries;
       }
 
-      if (Array.isArray(backup.examBanks)) {
-        db.examBanks = backup.examBanks;
-      }
-
       if (Array.isArray(backup.deletedSummaryIds)) {
         db.deletedSummaryIds = backup.deletedSummaryIds;
       }
 
       if (Array.isArray(backup.deletedStudentIds)) {
         db.deletedStudentIds = backup.deletedStudentIds;
+      }
+
+      if (Array.isArray(backup.deletedExamBankIds)) {
+        db.deletedExamBankIds = backup.deletedExamBankIds;
+      }
+
+      if (Array.isArray(backup.deletedExamQuestionIds)) {
+        db.deletedExamQuestionIds = backup.deletedExamQuestionIds;
+      }
+
+      if (Array.isArray(backup.examBanks)) {
+        const delBankSet = new Set<string>(db.deletedExamBankIds || []);
+        const delQSet = new Set<string>(db.deletedExamQuestionIds || []);
+        db.examBanks = backup.examBanks
+          .filter((b: any) => b && b.id && !delBankSet.has(b.id))
+          .map((b: any) => ({
+            ...b,
+            questions: (Array.isArray(b.questions) ? b.questions : []).filter(
+              (q: any) => q && q.id && !delQSet.has(q.id)
+            ),
+          }));
       }
 
       db.isManagerConfigured = true;
@@ -1955,20 +2006,53 @@ async function startServer() {
       const lines: string[] = [];
       for (const content of streamContents) {
         let currentLine = '';
-        const tokenRegex = /(\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>)\s*(Tj|'|")|\[((?:[^\]])*)\]\s*TJ|\bT\*|\bET/g;
+        let lastY: number | null = null;
+        const tokenRegex =
+          /(\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>)\s*(Tj|'|")|\[((?:[^\]])*)\]\s*TJ|(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(?:Td|TD)|-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+Tm|\bT\*|\bET/g;
         let tok: RegExpExecArray | null;
         while ((tok = tokenRegex.exec(content)) !== null) {
           if (tok[0] === 'T*' || tok[0] === 'ET') {
             if (currentLine.trim()) lines.push(currentLine.trim());
             currentLine = '';
+            if (tok[0] === 'ET') lastY = null;
+            continue;
+          }
+          if (tok[4] !== undefined && tok[5] !== undefined) {
+            const dx = parseFloat(tok[4]);
+            const dy = parseFloat(tok[5]);
+            if (Math.abs(dy) >= 2) {
+              if (currentLine.trim()) lines.push(currentLine.trim());
+              currentLine = '';
+            } else if (Math.abs(dx) >= 4 && currentLine && !currentLine.endsWith(' ')) {
+              currentLine += ' ';
+            }
+            continue;
+          }
+          if (tok[6] !== undefined && tok[7] !== undefined) {
+            const yVal = parseFloat(tok[7]);
+            if (lastY !== null && Math.abs(yVal - lastY) >= 2) {
+              if (currentLine.trim()) lines.push(currentLine.trim());
+              currentLine = '';
+            } else if (lastY !== null && currentLine && !currentLine.endsWith(' ')) {
+              currentLine += ' ';
+            }
+            lastY = yVal;
             continue;
           }
           if (tok[1]) {
             currentLine += tok[1].startsWith('<') ? decodeHex(tok[1].slice(1, -1)) : decodeLit(tok[1].slice(1, -1));
           } else if (tok[3]) {
-            const arrItems = tok[3].matchAll(/\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>/g);
-            for (const it of arrItems) {
-              currentLine += it[0].startsWith('<') ? decodeHex(it[0].slice(1, -1)) : decodeLit(it[0].slice(1, -1));
+            const arrParts = tok[3].matchAll(/\((?:\\.|[^\\)])*\)|<[0-9a-fA-F\s]+>|-?\d+(?:\.\d+)?/g);
+            for (const it of arrParts) {
+              const rawItem = it[0];
+              if (rawItem.startsWith('(') || rawItem.startsWith('<')) {
+                currentLine += rawItem.startsWith('<') ? decodeHex(rawItem.slice(1, -1)) : decodeLit(rawItem.slice(1, -1));
+              } else {
+                const kern = parseFloat(rawItem);
+                if (!Number.isNaN(kern) && kern <= -120 && currentLine && !currentLine.endsWith(' ')) {
+                  currentLine += ' ';
+                }
+              }
             }
           }
         }
@@ -1981,9 +2065,9 @@ async function startServer() {
         .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
         .trim();
 
-      // Reject Identity-H encoded glyph gibberish streams (e.g. "Q@<y+3;U_l7u!pW%kZ")
+      // Reject Identity-H encoded glyph gibberish streams (e.g. "Q@<y+3;U_l7u!pW%kZ") while keeping short-word PDFs
       const nonWs = joined.replace(/\s+/g, '');
-      if (nonWs.length < 30) return '';
+      if (nonWs.length < 4) return '';
       const arabicCount = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
       const weirdSymbols = (nonWs.match(/[@#$%^&*~\\`|_=+<>]/g) || []).length;
       const tokens = joined.split(/\s+/).filter(Boolean);
@@ -1996,8 +2080,8 @@ async function startServer() {
       if (tokens.length > 0 && gibberishTokens / tokens.length > 0.14) return '';
       if (weirdSymbols / nonWs.length > 0.08 && arabicCount / nonWs.length < 0.35) return '';
 
-      const meaningful = (joined.match(/[\u0600-\u06FFa-zA-Z]/g) || []).length;
-      return meaningful >= 80 ? joined : '';
+      const meaningful = (joined.match(/[\u0600-\u06FFa-zA-Z0-9]/g) || []).length;
+      return meaningful >= 4 ? joined : '';
     } catch {
       return '';
     }
@@ -2126,7 +2210,7 @@ async function startServer() {
       .replace(/\s+/g, ' ')
       .trim();
 
-    if (prompt.length < (qType === 'matching' ? 1 : 3)) return null;
+    if (!prompt || !/[A-Za-z0-9\u0600-\u06FF]/.test(prompt)) return null;
 
     let options: string[] = Array.isArray(rawQ?.options)
       ? rawQ.options
@@ -2147,7 +2231,7 @@ async function startServer() {
     // Extract inline options if stuck in prompt for MCQ
     if ((qType === 'mcq' || options.length === 0) && options.length < 2) {
       const idx = prompt.search(/\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/);
-      if (idx > 2 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(prompt.slice(idx))) {
+      if (idx >= 1 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(prompt.slice(idx))) {
         const inlineOpts = splitOptionSegmentsServer(prompt.slice(idx));
         if (inlineOpts.length >= 2) {
           prompt = prompt.slice(0, idx).trim();
@@ -2253,7 +2337,7 @@ async function startServer() {
       if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
         return 'fill_blank';
       }
-      if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+      if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|(?:ال)?مقالي(?:ة)?|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
         return 'essay';
       }
       return null;
@@ -2353,8 +2437,7 @@ async function startServer() {
 
     const flushCurrent = () => {
       let working = currentPrompt.trim();
-      const minLen = currentHint === 'matching' ? 1 : 3;
-      if (working.length >= minLen) {
+      if (working.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(working)) {
         let ans = currentAnswer;
         const inlineAnsMatch = working.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
         if (inlineAnsMatch) {
@@ -2365,7 +2448,7 @@ async function startServer() {
         let opts = [...currentOptions];
         if (opts.length === 0 && currentHint !== 'matching') {
           const idx = working.search(/\s+[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]]\s*/);
-          if (idx > 2 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(working.slice(idx))) {
+          if (idx >= 1 && /\s+[\(\[]?\s*[بbB]\s*[\)\.\-\:\/\]]\s*/.test(working.slice(idx))) {
             const parsedOpts = splitOptionSegmentsServer(working.slice(idx));
             if (parsedOpts.length >= 2) {
               working = working.slice(0, idx).trim();
@@ -2419,7 +2502,7 @@ async function startServer() {
         const finalMatchingRight =
           qType === 'matching' && currentMatchingRight.length > 0 ? [...currentMatchingRight] : [];
         const dedupeKey = normalizeExamPromptKey(working, finalOpts, finalMatchingRight);
-        if (!seen.has(dedupeKey) && working.length >= (qType === 'matching' ? 1 : 3)) {
+        if (!seen.has(dedupeKey) && working.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(working)) {
           seen.add(dedupeKey);
           results.push({
             id: `q_${Date.now()}_${results.length}_${Math.random().toString(36).slice(2, 6)}`,
@@ -2517,7 +2600,7 @@ async function startServer() {
         continue;
       }
 
-      if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 8 || !currentPrompt)) {
+      if (/^[•\-\*]\s+/.test(rawLine) && rawLine.replace(/^[•\-\*]\s+/, '').trim().length >= 1) {
         flushCurrent();
         currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
         continue;
@@ -2553,7 +2636,7 @@ async function startServer() {
         } else {
           currentPrompt += ' ' + rawLine;
         }
-      } else if (rawLine.length >= 4) {
+      } else if (rawLine.length >= 1 && /[A-Za-z0-9\u0600-\u06FF]/.test(rawLine)) {
         currentPrompt = rawLine;
       }
     }
@@ -2718,6 +2801,7 @@ async function startServer() {
   interface ExamExtractionJob {
     jobId: string;
     bankId: string;
+    pendingBank?: any;
     mode: 'text_chunks' | 'file_iterative' | 'image_batches';
     textChunks?: string[];
     files?: Array<{ mimeType: string; base64Data: string; fileName: string }>;
@@ -2731,6 +2815,38 @@ async function startServer() {
   }
 
   const examExtractionJobs = new Map<string, ExamExtractionJob>();
+
+  const getDeletedExamBankSet = (): Set<string> =>
+    new Set<string>(Array.isArray(db.deletedExamBankIds) ? db.deletedExamBankIds : []);
+
+  const getDeletedExamQuestionSet = (): Set<string> =>
+    new Set<string>(Array.isArray(db.deletedExamQuestionIds) ? db.deletedExamQuestionIds : []);
+
+  const sanitizeBankQuestions = (bank: any): any => {
+    const deletedQSet = new Set<string>([
+      ...getDeletedExamQuestionSet(),
+      ...(Array.isArray(bank?.deletedQuestionIds) ? bank.deletedQuestionIds : []),
+    ]);
+    return {
+      ...bank,
+      questions: (Array.isArray(bank?.questions) ? bank.questions : []).filter(
+        (q: any) => q && q.id && !deletedQSet.has(String(q.id))
+      ),
+    };
+  };
+
+  const getActiveExamBanks = (): any[] => {
+    if (!Array.isArray(db.examBanks)) db.examBanks = [];
+    const deletedBankSet = getDeletedExamBankSet();
+    return db.examBanks
+      .filter((b: any) => {
+        if (!b || !b.id || deletedBankSet.has(String(b.id))) return false;
+        const qs = Array.isArray(b.questions) ? b.questions : [];
+        if (b.extractionComplete === false && qs.length === 0) return false;
+        return true;
+      })
+      .map((b: any) => sanitizeBankQuestions(b));
+  };
 
   const requireManagerExamAuth = (req: express.Request, res: express.Response): boolean => {
     const providedCode = String(req.headers['x-manager-code'] || '').trim();
@@ -2746,44 +2862,133 @@ async function startServer() {
   app.get('/api/exams/banks', (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.json({ banks: Array.isArray(db.examBanks) ? db.examBanks : [] });
+    const cleanBanks = getActiveExamBanks();
+    res.json({
+      banks: cleanBanks,
+      deletedBankIds: Array.isArray(db.deletedExamBankIds) ? db.deletedExamBankIds : [],
+      deletedQuestionIds: Array.isArray(db.deletedExamQuestionIds) ? db.deletedExamQuestionIds : [],
+    });
   });
 
   // Save/update a Question Bank manually (Manager Only)
   app.post('/api/exams/banks', (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     try {
-      const { bank } = req.body || {};
+      const { bank, deletedQuestionIds } = req.body || {};
       if (!bank || !bank.id) {
         return res.status(400).json({ error: 'بيانات بنك الأسئلة غير صالحة.' });
       }
+      if (!Array.isArray(db.deletedExamBankIds)) db.deletedExamBankIds = [];
+      if (!Array.isArray(db.deletedExamQuestionIds)) db.deletedExamQuestionIds = [];
+
+      if (db.deletedExamBankIds.includes(String(bank.id))) {
+        return res.status(410).json({
+          deleted: true,
+          error: 'تم حذف هذا البنك نهائياً ولا يمكن استعادته.',
+        });
+      }
+
+      if (Array.isArray(deletedQuestionIds) && deletedQuestionIds.length > 0) {
+        const qSet = new Set<string>(db.deletedExamQuestionIds);
+        deletedQuestionIds.forEach((qid: any) => {
+          if (qid) qSet.add(String(qid));
+        });
+        db.deletedExamQuestionIds = Array.from(qSet);
+      }
+
       if (!Array.isArray(db.examBanks)) db.examBanks = [];
       const existingIdx = db.examBanks.findIndex((b: any) => b.id === bank.id);
-      const updatedBank = {
+      const existingBank = existingIdx >= 0 ? db.examBanks[existingIdx] : null;
+      const sanitizedIncoming = sanitizeBankQuestions({
+        ...(existingBank || {}),
         ...bank,
+        deletedQuestionIds: Array.from(
+          new Set<string>([
+            ...(Array.isArray(existingBank?.deletedQuestionIds) ? existingBank.deletedQuestionIds : []),
+            ...(Array.isArray(bank?.deletedQuestionIds) ? bank.deletedQuestionIds : []),
+          ])
+        ),
         updatedAt: new Date().toISOString(),
-      };
+      });
+
       if (existingIdx >= 0) {
-        db.examBanks[existingIdx] = updatedBank;
+        db.examBanks[existingIdx] = sanitizedIncoming;
       } else {
-        db.examBanks.unshift(updatedBank);
+        db.examBanks.unshift(sanitizedIncoming);
       }
       saveDatabase();
-      return res.json({ success: true, bank: updatedBank });
+      return res.json({
+        success: true,
+        bank: sanitizedIncoming,
+        deletedBankIds: db.deletedExamBankIds,
+        deletedQuestionIds: db.deletedExamQuestionIds,
+      });
     } catch (err) {
       console.error('Error saving exam bank:', err);
       return res.status(500).json({ error: 'تعذر حفظ بنك الأسئلة.' });
     }
   });
 
-  // Delete a Question Bank permanently (Manager Only)
+  // Atomically delete a single Question from a Bank and tombstone it permanently (Manager Only)
+  app.delete('/api/exams/banks/:bankId/questions/:questionId', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    const bankId = String(req.params.bankId || '');
+    const questionId = String(req.params.questionId || '');
+    if (!questionId) {
+      return res.status(400).json({ error: 'معرف السؤال غير صالح.' });
+    }
+    if (!Array.isArray(db.deletedExamQuestionIds)) db.deletedExamQuestionIds = [];
+    if (!db.deletedExamQuestionIds.includes(questionId)) {
+      db.deletedExamQuestionIds.push(questionId);
+    }
+    if (!Array.isArray(db.examBanks)) db.examBanks = [];
+    const idx = db.examBanks.findIndex((b: any) => b.id === bankId);
+    let updatedBank: any = null;
+    if (idx >= 0) {
+      const bank = db.examBanks[idx];
+      const bankDeletedQs = Array.isArray(bank.deletedQuestionIds) ? bank.deletedQuestionIds : [];
+      if (!bankDeletedQs.includes(questionId)) bankDeletedQs.push(questionId);
+      updatedBank = sanitizeBankQuestions({
+        ...bank,
+        deletedQuestionIds: bankDeletedQs,
+        questions: (Array.isArray(bank.questions) ? bank.questions : []).filter(
+          (q: any) => q && String(q.id) !== questionId
+        ),
+        updatedAt: new Date().toISOString(),
+      });
+      db.examBanks[idx] = updatedBank;
+    }
+    saveDatabase();
+    return res.json({
+      success: true,
+      bank: updatedBank,
+      deletedQuestionId: questionId,
+      deletedQuestionIds: db.deletedExamQuestionIds,
+    });
+  });
+
+  // Delete a Question Bank permanently and tombstone it (Manager Only)
   app.delete('/api/exams/banks/:id', (req, res) => {
     if (!requireManagerExamAuth(req, res)) return;
     const bankId = String(req.params.id || '');
+    if (!Array.isArray(db.deletedExamBankIds)) db.deletedExamBankIds = [];
+    if (bankId && !db.deletedExamBankIds.includes(bankId)) {
+      db.deletedExamBankIds.push(bankId);
+    }
+    for (const [jKey, jVal] of examExtractionJobs.entries()) {
+      if (jVal.bankId === bankId) {
+        examExtractionJobs.delete(jKey);
+      }
+    }
     if (!Array.isArray(db.examBanks)) db.examBanks = [];
-    db.examBanks = db.examBanks.filter((b: any) => b.id !== bankId);
+    db.examBanks = db.examBanks.filter((b: any) => b && b.id !== bankId);
     saveDatabase();
-    return res.json({ success: true, banks: db.examBanks });
+    return res.json({
+      success: true,
+      deletedBankId: bankId,
+      banks: getActiveExamBanks(),
+      deletedBankIds: db.deletedExamBankIds,
+    });
   });
 
   // Step 1: Initialize fast extraction job (supports exact verbatim text mode + native PDF/image AI mode)
@@ -2870,12 +3075,17 @@ async function startServer() {
       }
 
       if (!Array.isArray(db.examBanks)) db.examBanks = [];
-      let bank: any = appendToBankId ? db.examBanks.find((b: any) => b.id === appendToBankId) : null;
+      const deletedBankSet = getDeletedExamBankSet();
+      let bank: any =
+        appendToBankId && !deletedBankSet.has(String(appendToBankId))
+          ? db.examBanks.find((b: any) => b.id === appendToBankId)
+          : null;
+      const isAppending = Boolean(bank);
       const seenPrompts = new Set<string>();
 
       if (bank) {
         for (const existingQ of bank.questions || []) {
-          seenPrompts.add(normalizeExamPromptKey(existingQ.prompt, existingQ.options));
+          seenPrompts.add(normalizeExamPromptKey(existingQ.prompt, existingQ.options, existingQ.matchingRight));
         }
         bank.extractionComplete = false;
         bank.updatedAt = new Date().toISOString();
@@ -2895,22 +3105,18 @@ async function startServer() {
           questions: [],
           extractionComplete: false,
         };
-        db.examBanks.unshift(bank);
       }
 
       // Immediate 100% Verbatim Text Parsing mode (preserves exact wording/options of pasted/DOCX/TXT text)
       if (parseMode === 'verbatim' && combinedExtractedText && nonTextBinaryFiles.length === 0) {
         const parsedQs = parseExamQuestionsVerbatimServer(combinedExtractedText);
         if (parsedQs.length === 0) {
-          if (!appendToBankId) {
-            db.examBanks = db.examBanks.filter((b: any) => b.id !== bank.id);
-          }
           return res.status(400).json({
             error: 'لم يتم التعرف على أسئلة واضحة في النص. تأكد من كتابة الأسئلة بشكل واضح أو استخدم وضع الذكاء الاصطناعي.',
           });
         }
         for (const q of parsedQs) {
-          const key = normalizeExamPromptKey(q.prompt, q.options);
+          const key = normalizeExamPromptKey(q.prompt, q.options, q.matchingRight);
           if (!seenPrompts.has(key)) {
             seenPrompts.add(key);
             bank.questions.push(q);
@@ -2918,6 +3124,9 @@ async function startServer() {
         }
         bank.extractionComplete = true;
         bank.updatedAt = new Date().toISOString();
+        if (!isAppending) {
+          db.examBanks.unshift(bank);
+        }
         saveDatabase();
         return res.json({
           success: true,
@@ -2936,7 +3145,7 @@ async function startServer() {
         });
       }
 
-      saveDatabase();
+      if (isAppending) saveDatabase();
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       if (combinedExtractedText && nonTextBinaryFiles.length === 0) {
@@ -2944,6 +3153,7 @@ async function startServer() {
         examExtractionJobs.set(jobId, {
           jobId,
           bankId: bank.id,
+          pendingBank: isAppending ? undefined : bank,
           mode: 'text_chunks',
           textChunks,
           nextIndex: 0,
@@ -2970,6 +3180,7 @@ async function startServer() {
         examExtractionJobs.set(jobId, {
           jobId,
           bankId: bank.id,
+          pendingBank: isAppending ? undefined : bank,
           mode: 'image_batches',
           files: nonTextBinaryFiles,
           nextIndex: 0,
@@ -2996,6 +3207,7 @@ async function startServer() {
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
+        pendingBank: isAppending ? undefined : bank,
         mode: 'file_iterative',
         textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 6500) : undefined,
         files: nonTextBinaryFiles,
@@ -3037,8 +3249,13 @@ async function startServer() {
         return res.status(404).json({ error: 'انتهت جلسة الاستخراج أو لم يتم العثور عليها.' });
       }
 
+      if (getDeletedExamBankSet().has(job.bankId)) {
+        examExtractionJobs.delete(job.jobId);
+        return res.status(410).json({ error: 'تم حذف بنك الأسئلة نهائياً.' });
+      }
+
       if (!Array.isArray(db.examBanks)) db.examBanks = [];
-      const bank = db.examBanks.find((b: any) => b.id === job.bankId);
+      const bank = db.examBanks.find((b: any) => b.id === job.bankId) || job.pendingBank;
       if (!bank) {
         examExtractionJobs.delete(job.jobId);
         return res.status(404).json({ error: 'لم يتم العثور على بنك الأسئلة المرتبط.' });
@@ -3117,7 +3334,8 @@ async function startServer() {
 3. حقل correctAnswer إلزامي:
    - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية.
    - في mcq اكتب نص الخيار الصحيح حرفياً كما في options، وفي true_false اكتب "صح" أو "خطأ" فقط.
-4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، وتابع استخراج أقسام الصح والخطأ والمقالي والمزاوجة والفراغ حتى آخر صفحة في الملف.`;
+4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، وتابع استخراج أقسام الصح والخطأ والمقالي والمزاوجة والفراغ حتى آخر صفحة في الملف.
+5. استخرج جميع الأسئلة والفقرات بما فيها الكلمات الصغيرة والفقرات القصيرة جداً (من كلمة واحدة أو حرفين مثل: لم، لن، ما، ذا، من، كم...) والخطوط الصغيرة دون إغفال أو حذف أي عنصر.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
@@ -3194,10 +3412,15 @@ async function startServer() {
       const incoming = Array.isArray(parsed.questions) ? parsed.questions : [];
       const newlyAdded: any[] = [];
 
+      if (getDeletedExamBankSet().has(job.bankId)) {
+        examExtractionJobs.delete(job.jobId);
+        return res.status(410).json({ error: 'تم حذف بنك الأسئلة نهائياً.' });
+      }
+
       for (const rawQ of incoming) {
         const cleanedQ = normalizeAndClassifyQuestion(rawQ);
         if (!cleanedQ) continue;
-        const key = normalizeExamPromptKey(cleanedQ.prompt, cleanedQ.options);
+        const key = normalizeExamPromptKey(cleanedQ.prompt, cleanedQ.options, cleanedQ.matchingRight);
         if (job.seenPrompts.has(key)) continue;
         job.seenPrompts.add(key);
         newlyAdded.push(cleanedQ);
@@ -3205,7 +3428,12 @@ async function startServer() {
 
       job.completedSteps += 1;
       if (newlyAdded.length > 0) {
-        bank.questions.push(...newlyAdded);
+        if (!db.examBanks.some((b: any) => b.id === bank.id)) {
+          db.examBanks.unshift(bank);
+          job.pendingBank = undefined;
+        }
+        const liveBank = db.examBanks.find((b: any) => b.id === bank.id) || bank;
+        liveBank.questions.push(...newlyAdded);
         job.consecutiveEmpty = 0;
         const lastQ = newlyAdded[newlyAdded.length - 1];
         job.lastQuestionHint = String(parsed.lastQuestionSnippet || lastQ.prompt).slice(0, 140);
@@ -3221,25 +3449,30 @@ async function startServer() {
         hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 2 && job.nextIndex < maxPdfBatches;
       }
 
-      bank.extractionComplete = !hasMore;
-      bank.updatedAt = new Date().toISOString();
-      saveDatabase();
+      const activeBankRef = db.examBanks.find((b: any) => b.id === bank.id) || bank;
+      activeBankRef.extractionComplete = !hasMore;
+      activeBankRef.updatedAt = new Date().toISOString();
+
+      if (db.examBanks.some((b: any) => b.id === bank.id)) {
+        if (!hasMore) {
+          activeBankRef.questions.sort((a: any, b: any) => {
+            const na = typeof a?.sourceNumber === 'number' ? a.sourceNumber : 999999;
+            const nb = typeof b?.sourceNumber === 'number' ? b.sourceNumber : 999999;
+            return na - nb;
+          });
+        }
+        saveDatabase();
+      }
 
       if (!hasMore) {
-        bank.questions.sort((a: any, b: any) => {
-          const na = typeof a?.sourceNumber === 'number' ? a.sourceNumber : 999999;
-          const nb = typeof b?.sourceNumber === 'number' ? b.sourceNumber : 999999;
-          return na - nb;
-        });
-        saveDatabase();
         examExtractionJobs.delete(job.jobId);
       }
 
       return res.json({
         success: true,
-        bank,
+        bank: activeBankRef,
         addedCount: newlyAdded.length,
-        totalCount: bank.questions.length,
+        totalCount: activeBankRef.questions.length,
         hasMore,
         stepCurrent: job.completedSteps,
         stepTotal: Math.max(job.totalStepsEstimated, job.completedSteps),
@@ -3402,19 +3635,33 @@ ${qSummaryText}
         );
       }
 
+      if (getDeletedExamBankSet().has(bank.id)) {
+        return res.status(410).json({ error: 'تم حذف بنك الأسئلة.' });
+      }
+      const liveBank = db.examBanks.find((b: any) => b.id === bank.id);
+      if (!liveBank) {
+        return res.status(404).json({ error: 'لم يتم العثور على بنك الأسئلة.' });
+      }
+      const deletedQSet = new Set<string>([
+        ...getDeletedExamQuestionSet(),
+        ...(Array.isArray(liveBank.deletedQuestionIds) ? liveBank.deletedQuestionIds : []),
+      ]);
+
       let updatedCount = 0;
-      bank.questions = bank.questions.map((q: any) => {
-        const rawAns = answerMap.get(q.id);
-        if (!rawAns) return q;
-        const cleanedAns = resolveAnswerForQuestionObject(q, rawAns);
-        if (!cleanedAns) return q;
-        updatedCount++;
-        return { ...q, correctAnswer: cleanedAns };
-      });
-      bank.updatedAt = new Date().toISOString();
+      liveBank.questions = (Array.isArray(liveBank.questions) ? liveBank.questions : [])
+        .filter((q: any) => q && q.id && !deletedQSet.has(String(q.id)))
+        .map((q: any) => {
+          const rawAns = answerMap.get(q.id);
+          if (!rawAns) return q;
+          const cleanedAns = resolveAnswerForQuestionObject(q, rawAns);
+          if (!cleanedAns) return q;
+          updatedCount++;
+          return { ...q, correctAnswer: cleanedAns };
+        });
+      liveBank.updatedAt = new Date().toISOString();
       saveDatabase();
 
-      return res.json({ success: true, bank, updatedCount });
+      return res.json({ success: true, bank: liveBank, updatedCount });
     } catch (err: any) {
       console.error('Error in /api/exams/solve-answers:', err);
       const rawMsg = String(err?.message || '');
