@@ -1823,7 +1823,8 @@ async function startServer() {
         .replace(/&quot;/g, '"')
         .replace(/&apos;/g, "'")
         .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/[ ]{2,}/g, ' ')
+        .replace(/\t{2,}/g, '\t')
         .replace(/\n{3,}/g, '\n\n')
         .trim();
     } catch (e) {
@@ -2058,7 +2059,7 @@ async function startServer() {
     return chunks;
   };
 
-  const normalizeExamPromptKey = (prompt: string, options?: string[]): string => {
+  const normalizeExamPromptKey = (prompt: string, options?: string[], matchingRight?: string[]): string => {
     const base = normalizeArabicCompareServer(
       (prompt || '').replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '')
     );
@@ -2066,7 +2067,11 @@ async function startServer() {
       Array.isArray(options) && options.length > 0
         ? '::' + options.map((o) => normalizeArabicCompareServer(o)).join('|')
         : '';
-    return base + optsKey;
+    const matchKey =
+      Array.isArray(matchingRight) && matchingRight.length > 0
+        ? '::M:' + matchingRight.map((r) => normalizeArabicCompareServer(r)).join('|')
+        : '';
+    return base + optsKey + matchKey;
   };
 
   const resolveAnswerForQuestionObject = (q: any, rawAns: string): string => {
@@ -2121,7 +2126,7 @@ async function startServer() {
       .replace(/\s+/g, ' ')
       .trim();
 
-    if (prompt.length < 3) return null;
+    if (prompt.length < (qType === 'matching' ? 1 : 3)) return null;
 
     let options: string[] = Array.isArray(rawQ?.options)
       ? rawQ.options
@@ -2211,7 +2216,13 @@ async function startServer() {
       if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean) && !startsSectionWord) return null;
       if (/[؟?]/.test(clean) && !startsSectionWord) return null;
       if (/_{3,}|\.{4,}|…{2,}/.test(clean)) return null;
-      if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
+      if (
+        !startsSectionWord &&
+        !/(?:صل|طابق|زاوج|اربط|العمود)/i.test(clean) &&
+        /[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)
+      ) {
+        return null;
+      }
 
       if (
         /^(?:السؤال\s*(?:الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن)|أولاً|ثانياً|ثالثاً|رابعاً|خامساً|سادساً|سابعاً|ثامناً)\s*[:\-]?\s*$/i.test(
@@ -2230,7 +2241,7 @@ async function startServer() {
       if (/(اختر\s*ال[إا]جابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح|اختر\s*الحرف|ضع\s*دائرة|ظلل|Multiple\s*Choice|Choose\s*the\s*correct)/i.test(clean)) {
         return 'mcq';
       }
-      if (/(صل\s*(?:العمود|من|بين)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
+      if (/((?:^|[\s:\-])صل\s*(?:العمود|من|بين|كل|ما|الكلمات?|العبارات?|الجمل|[^\s]+)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
         return 'matching';
       }
       if (/(صندوق\s*الكلمات|اختر\s*(?:الكلمة|مما|من)\s*(?:بين\s*القوسين|القوسين|الصندوق|الكلمات)|بنك\s*الكلمات|Word\s*Bank)/i.test(clean)) {
@@ -2242,7 +2253,7 @@ async function startServer() {
       if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
         return 'fill_blank';
       }
-      if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*ال[أا]سئلة|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+      if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
         return 'essay';
       }
       return null;
@@ -2278,9 +2289,63 @@ async function startServer() {
       lines.push(line);
     }
 
+    const isMarksBadgeLineServer = (normLine: string): boolean =>
+      /^(?:\d+(?:[\.,]\d+)?\s*(?:درجة|درجات|marks?|pts?)|درجتان|درجة\s*واحدة|الدرجات?)\s*$/i.test(
+        normLine.trim()
+      );
+
+    const isMatchingColumnHeaderServer = (normLine: string): boolean => {
+      const clean = normLine.trim();
+      const singleCol =
+        /^[\(\[\{]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:أ|ب|الأول|الثاني|A|B)\s*[\)\]\}]?\s*[:\-]?\s*$/i;
+      const pairCol =
+        /^(?:[\(\[]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:أ|الأول|A)\s*[\)\]]?)\s*[\t\s\|]+\s*(?:[\(\[]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:ب|الثاني|B)\s*[\)\]]?)\s*$/i;
+      return singleCol.test(clean) || pairCol.test(clean);
+    };
+
+    const isPureBoxOrDotsServer = (normLine: string): boolean =>
+      /^[\.\s\[\]\(\)_…\-]+$/.test(normLine.trim());
+
+    const cleanMatchingSideServer = (text: string): string =>
+      (text || '')
+        .replace(/^[\(\[]\s*[\._…\s]{2,}\s*[\)\]]\s*/g, '')
+        .replace(/^\.{3,}\s*/g, '')
+        .replace(/\s*[\(\[]\s*[\._…\s]{2,}\s*[\)\]]$/g, '')
+        .replace(/\s*\.{3,}$/g, '')
+        .trim();
+
+    const splitMatchingPairServer = (raw: string): { left: string; right: string } | null => {
+      const trimmed = (raw || '').trim();
+      if (!trimmed) return null;
+
+      if (trimmed.includes('\t')) {
+        const parts = trimmed
+          .split(/\t+/)
+          .map((p) => cleanMatchingSideServer(p))
+          .filter((p) => p.length > 0 && !isPureBoxOrDotsServer(p));
+        if (parts.length >= 2) {
+          return { left: parts[0], right: parts.slice(1).join(' ') };
+        }
+      }
+
+      const sepMatch = trimmed.match(
+        /^(.+?)\s*(?:[\(\[]\s*[\._…\s]{2,}\s*[\)\]]|\.{3,}|_{3,}|[↔←→]|->|=>|—|–)\s*(.+)$/
+      );
+      if (sepMatch) {
+        const left = cleanMatchingSideServer(sepMatch[1]);
+        const right = cleanMatchingSideServer(sepMatch[2]);
+        if (left.length >= 1 && right.length >= 2 && !isPureBoxOrDotsServer(left) && !isPureBoxOrDotsServer(right)) {
+          return { left, right };
+        }
+      }
+
+      return null;
+    };
+
     let currentHint: string | null = null;
     let currentPrompt = '';
     let currentOptions: string[] = [];
+    let currentMatchingRight: string[] = [];
     let currentAnswer = '';
     let currentSourceNumber: number | undefined;
     const seen = new Set<string>();
@@ -2288,7 +2353,8 @@ async function startServer() {
 
     const flushCurrent = () => {
       let working = currentPrompt.trim();
-      if (working.length >= 3) {
+      const minLen = currentHint === 'matching' ? 1 : 3;
+      if (working.length >= minLen) {
         let ans = currentAnswer;
         const inlineAnsMatch = working.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
         if (inlineAnsMatch) {
@@ -2310,7 +2376,7 @@ async function startServer() {
 
         let tfAns = '';
         let isTf = false;
-        if (opts.length === 0) {
+        if (opts.length === 0 && currentHint !== 'matching') {
           const tfBracket = working.match(/[\(\[]\s*([✓✗✔✘√×]|صح|خطأ|صواب|خطا|ص|خ|T|F)?\s*[\)\]]\s*$/i);
           if (tfBracket) {
             isTf = true;
@@ -2337,6 +2403,8 @@ async function startServer() {
             opts.some((o) => /^(صح|صواب|true|✓|✔|√|ص)$/i.test(o.trim())) &&
             opts.some((o) => /^(خطأ|خطا|false|✗|✘|×|خ)$/i.test(o.trim()));
           qType = tfOpts ? 'true_false' : currentHint === 'word_bank' ? 'word_bank' : 'mcq';
+        } else if (currentHint === 'matching') {
+          qType = 'matching';
         } else if (isTf || /^(صح|صواب|خطأ|خطا|true|false|✓|✗|√|×)$/i.test(ans.trim())) {
           qType = 'true_false';
         } else if (!currentHint || currentHint === 'mcq') {
@@ -2348,14 +2416,17 @@ async function startServer() {
         }
 
         const finalOpts = qType === 'true_false' ? [] : opts;
-        const dedupeKey = normalizeExamPromptKey(working, finalOpts);
-        if (!seen.has(dedupeKey) && working.length >= 3) {
+        const finalMatchingRight =
+          qType === 'matching' && currentMatchingRight.length > 0 ? [...currentMatchingRight] : [];
+        const dedupeKey = normalizeExamPromptKey(working, finalOpts, finalMatchingRight);
+        if (!seen.has(dedupeKey) && working.length >= (qType === 'matching' ? 1 : 3)) {
           seen.add(dedupeKey);
           results.push({
             id: `q_${Date.now()}_${results.length}_${Math.random().toString(36).slice(2, 6)}`,
             questionType: qType,
             prompt: working,
             options: finalOpts.length > 0 ? finalOpts : undefined,
+            matchingRight: finalMatchingRight.length > 0 ? finalMatchingRight : undefined,
             correctAnswer: resolveAnswerForQuestionObject({ questionType: qType, options: finalOpts }, ans) || '',
             sourceNumber: currentSourceNumber,
           });
@@ -2363,6 +2434,7 @@ async function startServer() {
       }
       currentPrompt = '';
       currentOptions = [];
+      currentMatchingRight = [];
       currentAnswer = '';
       currentSourceNumber = undefined;
     };
@@ -2374,6 +2446,15 @@ async function startServer() {
         flushCurrent();
         currentHint = hint === 'section_break' ? null : hint;
         continue;
+      }
+
+      if (currentHint !== null && isMarksBadgeLineServer(normLine)) {
+        continue;
+      }
+      if (currentHint === 'matching') {
+        if (isMatchingColumnHeaderServer(normLine) || isPureBoxOrDotsServer(normLine)) {
+          continue;
+        }
       }
 
       const ansMatch = rawLine.match(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|Answer)\s*[:\-]\s*(.+)$/i);
@@ -2392,9 +2473,47 @@ async function startServer() {
       const numMatch = normLine.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
       if (numMatch) {
         const rawSep = rawLine.match(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
+        const afterNum = (rawSep ? rawSep[1] : numMatch[2]).trim();
         flushCurrent();
         currentSourceNumber = parseInt(numMatch[1], 10);
-        currentPrompt = (rawSep ? rawSep[1] : numMatch[2]).trim();
+        if (currentHint === 'matching') {
+          const pair = splitMatchingPairServer(afterNum);
+          if (pair) {
+            currentPrompt = pair.left;
+            currentMatchingRight = [pair.right];
+          } else {
+            currentPrompt = cleanMatchingSideServer(afterNum);
+          }
+        } else {
+          currentPrompt = afterNum;
+        }
+        continue;
+      }
+
+      if (currentHint === 'matching') {
+        const cleanedLine = cleanMatchingSideServer(rawLine);
+        if (!cleanedLine || isPureBoxOrDotsServer(cleanedLine)) continue;
+
+        if (!currentPrompt) {
+          const pair = splitMatchingPairServer(rawLine);
+          if (pair) {
+            currentPrompt = pair.left;
+            currentMatchingRight = [pair.right];
+          } else if (cleanedLine.length >= 2) {
+            currentPrompt = cleanedLine;
+          }
+        } else if (currentMatchingRight.length === 0) {
+          currentMatchingRight.push(cleanedLine);
+        } else {
+          flushCurrent();
+          const pair = splitMatchingPairServer(rawLine);
+          if (pair) {
+            currentPrompt = pair.left;
+            currentMatchingRight = [pair.right];
+          } else if (cleanedLine.length >= 2) {
+            currentPrompt = cleanedLine;
+          }
+        }
         continue;
       }
 
@@ -2426,7 +2545,7 @@ async function startServer() {
 
         if (
           (endsWithQuestionOrBox && (prevComplete || currentPrompt.length > 28)) ||
-          (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'matching' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
+          (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
           (nextStartsQuestion && currentPrompt.length >= 16)
         ) {
           flushCurrent();

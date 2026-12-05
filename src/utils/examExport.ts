@@ -289,6 +289,143 @@ function isCorrectOptionMatch(opt: string, optIdx: number, correctAnswer?: strin
   return false;
 }
 
+interface MatchingRowEntry {
+  colA: string;
+  colB: string;
+  answerNumber?: number;
+}
+
+interface MatchingGroupBlock {
+  subTitle?: string;
+  rows: MatchingRowEntry[];
+  fallbackAnswerNote?: string;
+}
+
+function buildMatchingTableGroups(questions: ExamQuestion[]): MatchingGroupBlock[] {
+  const groups: MatchingGroupBlock[] = [];
+  let singleBuffer: ExamQuestion[] = [];
+
+  const flushSingleBuffer = () => {
+    if (singleBuffer.length === 0) return;
+    const n = singleBuffer.length;
+    const rawPairs = singleBuffer.map((q) => {
+      const a = (q.prompt || '').replace(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*/gi, '').trim();
+      const mr = q.matchingRight && q.matchingRight[0] ? q.matchingRight[0].trim() : '';
+      const opt = q.options && q.options[0] ? q.options[0].trim() : '';
+      const ans = (q.correctAnswer || '').trim();
+      return { a, mr, opt, ans };
+    });
+
+    // Check if source already provided an unaligned/shuffled Column B distinct from correctAnswer
+    const hasDistinctShuffledMr =
+      rawPairs.every((p) => Boolean(p.mr)) &&
+      rawPairs.some((p) => p.ans && normalizeArabicForMatch(p.mr) !== normalizeArabicForMatch(p.ans));
+
+    const allBlankAnswers = rawPairs.every((p) => !p.ans && Boolean(p.mr));
+
+    let rows: MatchingRowEntry[] = [];
+    if (allBlankAnswers) {
+      rows = rawPairs.map((p) => ({
+        colA: p.a,
+        colB: p.mr,
+        answerNumber: undefined,
+      }));
+    } else if (hasDistinctShuffledMr) {
+      rows = rawPairs.map((p) => {
+        let matchNum: number | undefined;
+        if (p.mr) {
+          const mrNorm = normalizeArabicForMatch(p.mr);
+          const ownerIdx = rawPairs.findIndex((cand) => cand.ans && normalizeArabicForMatch(cand.ans) === mrNorm);
+          if (ownerIdx >= 0) matchNum = ownerIdx + 1;
+        }
+        return { colA: p.a, colB: p.mr, answerNumber: matchNum };
+      });
+    } else {
+      const colBSource = rawPairs.map((p) => p.mr || p.ans || p.opt || '......');
+      // Deterministic non-trivial derangement so row i does not sit directly opposite its own answer when n >= 2
+      const perm: number[] = Array.from({ length: n }, (_, i) => i);
+      if (n >= 2) {
+        const shift = n === 2 ? 1 : n === 3 ? 2 : Math.floor(n / 2);
+        for (let i = 0; i < n; i++) {
+          perm[i] = (i + shift) % n;
+        }
+        if (n >= 4) {
+          // Swap two elements safely without creating fixed points
+          const a = perm[0];
+          const b = perm[1];
+          if (a !== 1 && b !== 0) {
+            perm[0] = b;
+            perm[1] = a;
+          }
+        }
+      }
+      rows = rawPairs.map((p, i) => {
+        const srcIdx = perm[i];
+        const hasRealAnswer = Boolean(rawPairs[srcIdx].ans);
+        return {
+          colA: p.a,
+          colB: colBSource[srcIdx],
+          answerNumber: hasRealAnswer ? srcIdx + 1 : undefined,
+        };
+      });
+    }
+
+    groups.push({ rows });
+    singleBuffer = [];
+  };
+
+  for (const q of questions) {
+    if (q.options && q.options.length >= 2) {
+      flushSingleBuffer();
+      const colA = q.options;
+      const colB = q.matchingRight && q.matchingRight.length > 0 ? q.matchingRight : [];
+      const rowCount = Math.max(colA.length, colB.length);
+      const ansMap = new Map<number, number>();
+      let hasParsedMap = false;
+
+      if (q.correctAnswer) {
+        const matches = [...q.correctAnswer.normalize('NFKC').matchAll(/(\d+)\s*[\-\:\=\→>]\s*([^\n،,;]+)/g)];
+        for (const m of matches) {
+          const aNum = parseInt(m[1], 10);
+          const rhs = m[2].trim();
+          const numRhs = parseInt(rhs.replace(/[^\d]/g, ''), 10);
+          if (!Number.isNaN(numRhs) && numRhs >= 1 && numRhs <= rowCount) {
+            ansMap.set(numRhs - 1, aNum);
+            hasParsedMap = true;
+          } else {
+            const bMatchIdx = colB.findIndex((b) => normalizeArabicForMatch(b) === normalizeArabicForMatch(rhs));
+            if (bMatchIdx >= 0) {
+              ansMap.set(bMatchIdx, aNum);
+              hasParsedMap = true;
+            }
+          }
+        }
+      }
+
+      const rows: MatchingRowEntry[] = [];
+      for (let i = 0; i < rowCount; i++) {
+        rows.push({
+          colA: colA[i] || '',
+          colB: colB[i] || '',
+          answerNumber: ansMap.get(i),
+        });
+      }
+
+      const cleanTitle = (q.prompt || '').trim();
+      const isGenericTitle = /^(صل|طابق|زاوج)\s*(بين\s*العمود|العمود|من\s*العمود)/i.test(cleanTitle);
+      groups.push({
+        subTitle: cleanTitle && !isGenericTitle ? cleanTitle : undefined,
+        rows,
+        fallbackAnswerNote: !hasParsedMap && q.correctAnswer ? q.correctAnswer : undefined,
+      });
+    } else {
+      singleBuffer.push(q);
+    }
+  }
+  flushSingleBuffer();
+  return groups;
+}
+
 interface TemplateTheme {
   headerBg: string;
   headerText: string;
@@ -845,6 +982,158 @@ export async function renderExamPagesToCanvases(opts: ExamExportOptions): Promis
 
     cursorY += secHeaderH;
 
+    // Special Official 2-Column Matching Table Layout (( أ ) | [......] + ( ب ))
+    if (section.questionType === 'matching') {
+      const matchingGroups = buildMatchingTableGroups(section.questions);
+      const colAW = Math.round(contentW * 0.46);
+      const colBW = contentW - colAW;
+      const colAX = isRtl ? marginX + colBW : marginX;
+      const colBX = isRtl ? marginX : marginX + colAW;
+      const colHeaderH = 34;
+
+      const drawMatchingColHeaders = () => {
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillRect(colAX, cursorY, colAW, colHeaderH);
+        ctx.fillRect(colBX, cursorY, colBW, colHeaderH);
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(colAX, cursorY, colAW, colHeaderH);
+        ctx.strokeRect(colBX, cursorY, colBW, colHeaderH);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = `900 ${qFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillText(lang === 'en' ? '( A )' : '( أ )', colAX + colAW / 2, cursorY + Math.round(colHeaderH * 0.68));
+        ctx.fillText(lang === 'en' ? '( B )' : '( ب )', colBX + colBW / 2, cursorY + Math.round(colHeaderH * 0.68));
+        cursorY += colHeaderH;
+      };
+
+      matchingGroups.forEach((grp, gIdx) => {
+        if (gIdx > 0 || grp.subTitle) {
+          if (gIdx > 0) cursorY += 10;
+          if (grp.subTitle) {
+            ensureSpace(46, continuationLabel);
+            ctx.fillStyle = theme.sectionBg;
+            ctx.strokeStyle = theme.sectionBorder;
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(marginX, cursorY, contentW, 38);
+            ctx.strokeRect(marginX, cursorY, contentW, 38);
+            ctx.textAlign = isRtl ? 'right' : 'left';
+            ctx.fillStyle = theme.sectionText;
+            ctx.font = '900 18px "Cairo", Tahoma, Arial, sans-serif';
+            ctx.fillText(d(grp.subTitle), isRtl ? pageW - marginX - 14 : marginX + 14, cursorY + 25);
+            cursorY += 38;
+          }
+        }
+
+        ensureSpace(colHeaderH + 46, continuationLabel);
+        drawMatchingColHeaders();
+
+        grp.rows.forEach((row, rIdx) => {
+          const aStr = row.colA ? `${d(rIdx + 1)}. ${d(row.colA)}` : '';
+          const bStr = row.colB ? d(row.colB) : '';
+
+          ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+          const aLines = aStr ? wrapLines(ctx, aStr, colAW - 26) : [''];
+          const bLines = bStr ? wrapLines(ctx, bStr, colBW - 84) : [''];
+          const rowH = Math.max(42, Math.max(aLines.length, bLines.length) * optLineStep + 16);
+
+          const pagesBefore = pageCanvases.length;
+          ensureSpace(rowH + 4, continuationLabel);
+          if (pageCanvases.length > pagesBefore) {
+            drawMatchingColHeaders();
+          }
+
+          // Row Cells
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(colAX, cursorY, colAW, rowH);
+          ctx.fillRect(colBX, cursorY, colBW, rowH);
+          ctx.strokeStyle = '#94a3b8';
+          ctx.lineWidth = 1.2;
+          ctx.strokeRect(colAX, cursorY, colAW, rowH);
+          ctx.strokeRect(colBX, cursorY, colBW, rowH);
+
+          // Column (A) Numbered Item
+          ctx.fillStyle = '#0f172a';
+          ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+          ctx.textAlign = isRtl ? 'right' : 'left';
+          const aTotalTextH = aLines.length * optLineStep;
+          let ay = cursorY + Math.max(Math.round(optFontSize * 1.15) + 4, (rowH - aTotalTextH) / 2 + optFontSize);
+          for (const ln of aLines) {
+            if (ln) {
+              ctx.fillText(ln, isRtl ? colAX + colAW - 14 : colAX + 14, ay);
+            }
+            ay += optLineStep;
+          }
+
+          // Column (B) Small [ ...... ] Answer Box + Text
+          if (row.colB || row.answerNumber !== undefined) {
+            const boxW = 46;
+            const boxH = 26;
+            const boxX = isRtl ? colBX + colBW - boxW - 12 : colBX + 12;
+            const boxY = cursorY + Math.round((rowH - boxH) / 2);
+            const showNum = isAnswerKey && row.answerNumber !== undefined;
+
+            ctx.save();
+            ctx.fillStyle = showNum ? '#bbf7d0' : '#ffffff';
+            ctx.strokeStyle = showNum ? '#16a34a' : '#64748b';
+            ctx.lineWidth = showNum ? 1.6 : 1.2;
+            ctx.beginPath();
+            ctx.roundRect(boxX, boxY, boxW, boxH, 5);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = showNum ? '#065f46' : '#64748b';
+            ctx.font = `${showNum ? '900' : 'bold'} ${Math.max(14, optFontSize - 2)}px "Cairo", Tahoma, Arial, sans-serif`;
+            ctx.textAlign = 'center';
+            ctx.fillText(
+              showNum ? d(row.answerNumber!) : '......',
+              boxX + boxW / 2,
+              boxY + Math.round(boxH * 0.68)
+            );
+            ctx.restore();
+
+            ctx.fillStyle = '#1e293b';
+            ctx.font = `600 ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+            ctx.textAlign = isRtl ? 'right' : 'left';
+            const bTotalTextH = bLines.length * optLineStep;
+            let by = cursorY + Math.max(Math.round(optFontSize * 1.15) + 4, (rowH - bTotalTextH) / 2 + optFontSize);
+            const bTextX = isRtl ? boxX - 12 : boxX + boxW + 12;
+            for (const ln of bLines) {
+              if (ln) {
+                ctx.fillText(ln, bTextX, by);
+              }
+              by += optLineStep;
+            }
+          }
+
+          cursorY += rowH;
+        });
+
+        if (isAnswerKey && grp.fallbackAnswerNote) {
+          ctx.font = `bold ${optFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
+          const noteLines = wrapLines(ctx, `${lang === 'en' ? '✓ Answer: ' : '✓ الإجابة: '}${d(grp.fallbackAnswerNote)}`, contentW - 28);
+          const noteH = Math.max(36, noteLines.length * optLineStep + 14);
+          ensureSpace(noteH + 4, continuationLabel);
+          ctx.fillStyle = '#dcfce7';
+          ctx.fillRect(marginX, cursorY, contentW, noteH);
+          ctx.strokeStyle = '#86efac';
+          ctx.strokeRect(marginX, cursorY, contentW, noteH);
+          ctx.fillStyle = '#065f46';
+          ctx.textAlign = isRtl ? 'right' : 'left';
+          let ny = cursorY + Math.round(optFontSize * 1.15) + 4;
+          for (const ln of noteLines) {
+            if (ln) ctx.fillText(ln, isRtl ? pageW - marginX - 14 : marginX + 14, ny);
+            ny += optLineStep;
+          }
+          cursorY += noteH;
+        }
+      });
+
+      globalQuestionNumber += section.questions.length;
+      cursorY += 18;
+      return;
+    }
+
     // Helper to measure & draw a single question box cleanly inside (colX, colW)
     const measureQuestionBlock = (q: ExamQuestion, qNum: number, boxW: number) => {
       ctx.font = `bold ${qFontSize}px "Cairo", Tahoma, Arial, sans-serif`;
@@ -1203,6 +1492,50 @@ export async function downloadExamWordDoc(opts: ExamExportOptions): Promise<void
     const ord = ORDINAL_ARABIC[secIdx] || d(secIdx + 1);
     const meta = QUESTION_TYPE_META[section.questionType];
     const secTitle = isRtl ? `السؤال ${ord}: ${section.instruction}` : `Question ${secIdx + 1}: ${meta.instructionEn}`;
+
+    if (section.questionType === 'matching') {
+      const mGroups = buildMatchingTableGroups(section.questions);
+      mGroups.forEach((grp, gIdx) => {
+        const hdrText = grp.subTitle ? `${secTitle} — ${d(grp.subTitle)}` : secTitle;
+        sectionsHtml += `
+      <table style="width:100%;border-collapse:collapse;margin-top:${gIdx === 0 ? 14 : 10}px;border:1.5px solid #334155;">
+        <tr style="background:#f1f5f9;">
+          <td style="padding:8px 12px;font-weight:bold;color:#0f172a;border:1px solid #64748b;width:46%;">${esc(gIdx === 0 ? secTitle : hdrText)}</td>
+          <td style="padding:8px 12px;font-weight:bold;color:#0f172a;border:1px solid #64748b;width:54%;text-align:left;">
+            <span style="display:inline-block;padding:2px 10px;border:1px solid #64748b;background:#ffffff;border-radius:4px;">${esc(formatMarksLabel(sectionMarks, lang, useArDigits))}</span>
+          </td>
+        </tr>
+        <tr style="background:#f8fafc;font-weight:bold;text-align:center;">
+          <td style="padding:6px 10px;border:1px solid #94a3b8;width:46%;">${isRtl ? '( أ )' : '( A )'}</td>
+          <td style="padding:6px 10px;border:1px solid #94a3b8;width:54%;">${isRtl ? '( ب )' : '( B )'}</td>
+        </tr>
+        ${grp.rows
+          .map((row, rIdx) => {
+            const showNum = isAnswerKey && row.answerNumber !== undefined;
+            const boxHtml = `<span style="display:inline-block;min-width:34px;text-align:center;padding:1px 6px;margin-${isRtl ? 'left' : 'right'}:8px;border:1px solid ${
+              showNum ? '#16a34a' : '#64748b'
+            };border-radius:4px;background:${showNum ? '#bbf7d0' : '#ffffff'};color:${
+              showNum ? '#065f46' : '#64748b'
+            };font-weight:bold;">${showNum ? esc(d(row.answerNumber!)) : '......'}</span>`;
+            return `
+        <tr>
+          <td style="padding:7px 12px;border:1px solid #94a3b8;font-weight:bold;">${row.colA ? `${esc(d(rIdx + 1))}. ${esc(d(row.colA))}` : ''}</td>
+          <td style="padding:7px 12px;border:1px solid #94a3b8;">${boxHtml}${esc(d(row.colB))}</td>
+        </tr>`;
+          })
+          .join('')}
+        ${
+          isAnswerKey && grp.fallbackAnswerNote
+            ? `<tr><td colspan="2" style="padding:6px 14px;background:#ecfdf5;color:#065f46;font-weight:bold;border:1px solid #94a3b8;">✓ ${
+                isRtl ? 'الإجابة' : 'Answer'
+              }: ${esc(d(grp.fallbackAnswerNote))}</td></tr>`
+            : ''
+        }
+      </table>`;
+      });
+      qCounter += section.questions.length;
+      return;
+    }
 
     sectionsHtml += `
       <table style="width:100%;border-collapse:collapse;margin-top:14px;border:1.5px solid #334155;">

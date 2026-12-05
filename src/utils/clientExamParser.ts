@@ -102,10 +102,11 @@ export async function extractTextFromDocxFileBrowser(file: File): Promise<string
         .replace(/<\/w:p>/g, '\n')
         .replace(/<\/w:tr>/g, '\n')
         .replace(/<w:br[^>]*\/>/g, '\n')
-        .replace(/<w:tab[^>]*\/>/g, ' ')
+        .replace(/<w:tab[^>]*\/>/g, '\t')
         .replace(/<[^>]+>/g, '')
     )
-      .replace(/[ \t]{2,}/g, ' ')
+      .replace(/[ ]{2,}/g, ' ')
+      .replace(/\t{2,}/g, '\t')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   } catch (err) {
@@ -336,7 +337,13 @@ function detectSectionTypeHint(line: string): ExamQuestionType | 'section_break'
   if (/^(?:س\s*|Q\s*)?[\(\[]?\d+[\)\]]?\s*[\-\.\:\)\/]/i.test(clean) && !startsSectionWord) return null;
   if (/[؟?]/.test(clean) && !startsSectionWord) return null;
   if (/_{3,}|\.{4,}|…{2,}/.test(clean)) return null;
-  if (/[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)) return null;
+  if (
+    !startsSectionWord &&
+    !/(?:صل|طابق|زاوج|اربط|العمود)/i.test(clean) &&
+    /[\(\[]?\s*[أاaA]\s*[\)\.\-\:\/\]].+[\(\[]?\s*[بbB]\s*[\)\.\-\:\]/]/.test(clean)
+  ) {
+    return null;
+  }
 
   // Standalone ordinal-only heading line (e.g. "السؤال الثاني:") acts as section divider
   if (
@@ -356,7 +363,7 @@ function detectSectionTypeHint(line: string): ExamQuestionType | 'section_break'
   if (/(اختر\s*ال[إا]جابة|اختيار\s*من\s*متعدد|اختر\s*الصحيح|اختر\s*الحرف|ضع\s*دائرة|ظلل|Multiple\s*Choice|Choose\s*the\s*correct)/i.test(clean)) {
     return 'mcq';
   }
-  if (/(صل\s*(?:العمود|من|بين)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
+  if (/((?:^|[\s:\-])صل\s*(?:العمود|من|بين|كل|ما|الكلمات?|العبارات?|الجمل|[^\s]+)|مزاوجة|زاوج|طابق|اربط\s*بين|العمود\s*\(\s*أ\s*\)|Match)/i.test(clean)) {
     return 'matching';
   }
   if (/(صندوق\s*الكلمات|اختر\s*(?:الكلمة|مما|من)\s*(?:بين\s*القوسين|القوسين|الصندوق|الكلمات)|بنك\s*الكلمات|Word\s*Bank)/i.test(clean)) {
@@ -368,7 +375,7 @@ function detectSectionTypeHint(line: string): ExamQuestionType | 'section_break'
   if (/([أا]كمل\s*(?:الفراغ|الفراغات|العبارات|الجمل|ما\s*يلي|ما\s*يأتي)|امل[أا]\s*الفراغ|Fill\s*in)/i.test(clean)) {
     return 'fill_blank';
   }
-  if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*ال[أا]سئلة|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
+  if (/(ال?[أا]سئلة\s*(?:ال)?مقالية|المقالي|[أا]جب\s*(?:عن\s*(?:ال[أا]سئلة|السؤال)|عما\s*يلي|عما\s*يأتي)|علل\s*(?:لما\s*يأتي|ما\s*يلي)|اذكر\s*(?:ما\s*يلي|أهم|كل)|قارن\s*بين|عرف\s*(?:المصطلح|المفاهيم|ما\s*يلي|كلا)|وضح\s*(?:المقصود|ما\s*يلي)|المصطلح\s*العلمي|Short\s*Answer|Essay)/i.test(clean)) {
     return 'essay';
   }
   return null;
@@ -558,6 +565,62 @@ function preprocessExamLines(rawText: string): string[] {
   return merged;
 }
 
+function isMarksBadgeLine(normLine: string): boolean {
+  return /^(?:\d+(?:[\.,]\d+)?\s*(?:درجة|درجات|marks?|pts?)|درجتان|درجة\s*واحدة|الدرجات?)\s*$/i.test(
+    normLine.trim()
+  );
+}
+
+function isMatchingColumnHeaderLine(normLine: string): boolean {
+  const clean = normLine.trim();
+  const singleCol =
+    /^[\(\[\{]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:أ|ب|الأول|الثاني|A|B)\s*[\)\]\}]?\s*[:\-]?\s*$/i;
+  const pairCol =
+    /^(?:[\(\[]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:أ|الأول|A)\s*[\)\]]?)\s*[\t\s\|]+\s*(?:[\(\[]?\s*(?:العمود|القائمة|المجموعة)?\s*[\(\[]?\s*(?:ب|الثاني|B)\s*[\)\]]?)\s*$/i;
+  return singleCol.test(clean) || pairCol.test(clean);
+}
+
+function isPureBoxOrDotsLine(normLine: string): boolean {
+  return /^[\.\s\[\]\(\)_…\-]+$/.test(normLine.trim());
+}
+
+function cleanMatchingSideText(text: string): string {
+  return (text || '')
+    .replace(/^[\(\[]\s*[\._…\s]{2,}\s*[\)\]]\s*/g, '')
+    .replace(/^\.{3,}\s*/g, '')
+    .replace(/\s*[\(\[]\s*[\._…\s]{2,}\s*[\)\]]$/g, '')
+    .replace(/\s*\.{3,}$/g, '')
+    .trim();
+}
+
+function splitMatchingPairLine(raw: string): { left: string; right: string } | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+
+  if (trimmed.includes('\t')) {
+    const parts = trimmed
+      .split(/\t+/)
+      .map((p) => cleanMatchingSideText(p))
+      .filter((p) => p.length > 0 && !isPureBoxOrDotsLine(p));
+    if (parts.length >= 2) {
+      return { left: parts[0], right: parts.slice(1).join(' ') };
+    }
+  }
+
+  const sepMatch = trimmed.match(
+    /^(.+?)\s*(?:[\(\[]\s*[\._…\s]{2,}\s*[\)\]]|\.{3,}|_{3,}|[↔←→]|->|=>|—|–)\s*(.+)$/
+  );
+  if (sepMatch) {
+    const left = cleanMatchingSideText(sepMatch[1]);
+    const right = cleanMatchingSideText(sepMatch[2]);
+    if (left.length >= 1 && right.length >= 2 && !isPureBoxOrDotsLine(left) && !isPureBoxOrDotsLine(right)) {
+      return { left, right };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Parses raw Arabic/English document text into structured, verbatim ExamQuestions
  * preserving the author's exact wording character-for-character while classifying accurately.
@@ -568,6 +631,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
   let currentHint: ExamQuestionType | null = null;
   let currentPrompt = '';
   let currentOptions: string[] = [];
+  let currentMatchingRight: string[] = [];
   let currentAnswer = '';
   let currentSourceNumber: number | undefined;
   const seen = new Set<string>();
@@ -575,7 +639,8 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
 
   const flushCurrent = () => {
     const rawPrompt = currentPrompt.trim();
-    if (rawPrompt.length >= 3) {
+    const minPromptLen = currentHint === 'matching' ? 1 : 3;
+    if (rawPrompt.length >= minPromptLen) {
       let workingPrompt = rawPrompt;
       let inlineAns = currentAnswer;
       const inlineAnsMatch = workingPrompt.match(/[\(\[]\s*(?:الإجابة|الجواب|الحل)\s*[:\-]\s*([^\)\]]+)[\)\]]\s*$/i);
@@ -590,7 +655,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
           : { prompt: workingPrompt, options: currentOptions };
 
       const tfInfo =
-        extractedOpts.length === 0
+        extractedOpts.length === 0 && currentHint !== 'matching'
           ? extractInlineTrueFalseInfo(extractedPrompt)
           : { prompt: extractedPrompt, isTrueFalse: false, detectedAnswer: '' };
 
@@ -599,22 +664,25 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       }
 
       let qType: ExamQuestionType =
-        tfInfo.isTrueFalse && extractedOpts.length === 0
-          ? 'true_false'
-          : classifyQuestion(tfInfo.prompt, extractedOpts, currentHint);
+        currentHint === 'matching' && extractedOpts.length < 2
+          ? 'matching'
+          : tfInfo.isTrueFalse && extractedOpts.length === 0
+            ? 'true_false'
+            : classifyQuestion(tfInfo.prompt, extractedOpts, currentHint);
 
       if (qType === 'essay' && /^(صح|صواب|خطأ|خطا|true|false|✓|✗|√|×)$/i.test(inlineAns.trim())) {
         qType = 'true_false';
       }
 
       const finalOptions = qType === 'true_false' ? [] : extractedOpts;
+      const finalMatchingRight = qType === 'matching' && currentMatchingRight.length > 0 ? [...currentMatchingRight] : [];
       const finalPrompt = (qType === 'true_false' ? tfInfo.prompt : extractedPrompt).trim();
 
       const dedupeKey = `${normalizeArabicComparison(finalPrompt)}::${finalOptions
         .map((o) => normalizeArabicComparison(o))
-        .join('|')}`;
+        .join('|')}::${finalMatchingRight.map((r) => normalizeArabicComparison(r)).join('|')}`;
 
-      if (!seen.has(dedupeKey) && finalPrompt.length >= 3) {
+      if (!seen.has(dedupeKey) && finalPrompt.length >= (qType === 'matching' ? 1 : 3)) {
         seen.add(dedupeKey);
         const cleanAns = resolveCleanAnswer(qType, inlineAns, finalOptions);
         results.push({
@@ -622,6 +690,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
           questionType: qType,
           prompt: finalPrompt,
           options: finalOptions.length > 0 ? finalOptions : undefined,
+          matchingRight: finalMatchingRight.length > 0 ? finalMatchingRight : undefined,
           correctAnswer: cleanAns || undefined,
           sourceNumber: currentSourceNumber,
         });
@@ -629,6 +698,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     }
     currentPrompt = '';
     currentOptions = [];
+    currentMatchingRight = [];
     currentAnswer = '';
     currentSourceNumber = undefined;
   };
@@ -642,6 +712,16 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
       flushCurrent();
       currentHint = hint === 'section_break' ? null : hint;
       continue;
+    }
+
+    // 1b. Skip marks badges and matching column headers / placeholder box lines
+    if (currentHint !== null && isMarksBadgeLine(normLine)) {
+      continue;
+    }
+    if (currentHint === 'matching') {
+      if (isMatchingColumnHeaderLine(normLine) || isPureBoxOrDotsLine(normLine)) {
+        continue;
+      }
     }
 
     // 2. Explicit answer line belonging to current question
@@ -662,20 +742,59 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
     const numMatch = normLine.match(/^(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
     if (numMatch) {
       const rawSepMatch = rawLine.match(/^(?:س\s*|Q\s*)?[\(\[]?[\d٠-٩]{1,4}[\)\]]?\s*[\-\.\:\)\/]\s*(.+)$/i);
+      const afterNum = (rawSepMatch ? rawSepMatch[1] : numMatch[2]).trim();
       flushCurrent();
       currentSourceNumber = parseInt(numMatch[1], 10);
-      currentPrompt = (rawSepMatch ? rawSepMatch[1] : numMatch[2]).trim();
+      if (currentHint === 'matching') {
+        const pair = splitMatchingPairLine(afterNum);
+        if (pair) {
+          currentPrompt = pair.left;
+          currentMatchingRight = [pair.right];
+        } else {
+          currentPrompt = cleanMatchingSideText(afterNum);
+        }
+      } else {
+        currentPrompt = afterNum;
+      }
       continue;
     }
 
-    // 5. Bulleted question line
+    // 5. Dedicated matching section flow for two-line or same-line rows without leading numbers
+    if (currentHint === 'matching') {
+      const cleanedLine = cleanMatchingSideText(rawLine);
+      if (!cleanedLine || isPureBoxOrDotsLine(cleanedLine)) continue;
+
+      if (!currentPrompt) {
+        const pair = splitMatchingPairLine(rawLine);
+        if (pair) {
+          currentPrompt = pair.left;
+          currentMatchingRight = [pair.right];
+        } else if (cleanedLine.length >= 2) {
+          currentPrompt = cleanedLine;
+        }
+      } else if (currentMatchingRight.length === 0) {
+        currentMatchingRight.push(cleanedLine);
+      } else {
+        flushCurrent();
+        const pair = splitMatchingPairLine(rawLine);
+        if (pair) {
+          currentPrompt = pair.left;
+          currentMatchingRight = [pair.right];
+        } else if (cleanedLine.length >= 2) {
+          currentPrompt = cleanedLine;
+        }
+      }
+      continue;
+    }
+
+    // 6. Bulleted question line
     if (/^[•\-\*]\s+/.test(rawLine) && (rawLine.includes('؟') || rawLine.includes('?') || rawLine.length > 8 || !currentPrompt)) {
       flushCurrent();
       currentPrompt = rawLine.replace(/^[•\-\*]\s+/, '').trim();
       continue;
     }
 
-    // 6. Unnumbered line after options already finished
+    // 7. Unnumbered line after options already finished
     if (currentPrompt && currentOptions.length > 0) {
       flushCurrent();
       currentPrompt = rawLine;
@@ -698,7 +817,7 @@ export function parseQuestionsFromText(rawText: string): ExamQuestion[] {
 
       if (
         (endsWithQuestionOrBox && (prevComplete || currentPrompt.length > 28)) ||
-        (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'matching' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
+        (prevComplete && (currentHint === 'true_false' || currentHint === 'fill_blank' || currentHint === 'ordering' || currentHint === 'essay' || nextStartsQuestion)) ||
         (nextStartsQuestion && currentPrompt.length >= 16)
       ) {
         flushCurrent();

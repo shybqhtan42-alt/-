@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796332185133,
+    "lastUpdatedTimestamp": 1796424476560,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -178,8 +178,8 @@
   "deletedStudentIds": [
     "std-1793564992227-1ics"
   ],
-  "version": 48,
-  "lastUpdated": "2026-12-03T21:09:45.133Z",
-  "lastUpdatedTimestamp": 1796332185133,
+  "version": 50,
+  "lastUpdated": "2026-12-04T22:47:56.560Z",
+  "lastUpdatedTimestamp": 1796424476560,
   "isManagerConfigured": true
 }

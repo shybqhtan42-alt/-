@@ -2758,6 +2758,53 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                           );
                         })}
                       </div>
+                    ) : q.questionType === 'matching' ? (
+                      <div className="space-y-2 pr-3">
+                        {q.options && q.options.length > 0 ? (
+                          <div className="border border-slate-200 rounded-lg overflow-hidden text-[11px]">
+                            <div className="grid grid-cols-2 bg-slate-100 font-black text-slate-700 border-b border-slate-200">
+                              <div className="px-2.5 py-1.5 border-l border-slate-200 text-center">العمود (أ)</div>
+                              <div className="px-2.5 py-1.5 text-center">العمود (ب)</div>
+                            </div>
+                            {Array.from({
+                              length: Math.max(q.options.length, q.matchingRight?.length || 0),
+                            }).map((_, rIdx) => (
+                              <div
+                                key={rIdx}
+                                className="grid grid-cols-2 border-b last:border-b-0 border-slate-200 bg-white"
+                              >
+                                <div className="px-2.5 py-1.5 border-l border-slate-200 font-bold text-slate-800">
+                                  {rIdx + 1}. {q.options?.[rIdx] || '—'}
+                                </div>
+                                <div className="px-2.5 py-1.5 text-slate-700">
+                                  {q.matchingRight?.[rIdx] || '—'}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : (
+                          q.matchingRight &&
+                          q.matchingRight.length > 0 && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2">
+                              <div>
+                                <span className="font-black text-slate-500 ml-1">العمود (أ):</span>
+                                <span className="font-bold text-slate-800">{q.prompt}</span>
+                              </div>
+                              <div>
+                                <span className="font-black text-slate-500 ml-1">العمود (ب):</span>
+                                <span className="font-bold text-slate-800">{q.matchingRight.join(' • ')}</span>
+                              </div>
+                            </div>
+                          )
+                        )}
+                        <input
+                          type="text"
+                          value={q.correctAnswer || ''}
+                          onChange={(e) => handleUpdateQuestionAnswerInBank(inspectedBank, q.id, e.target.value)}
+                          placeholder="أدخل الإجابة الصحيحة للمزاوجة (مثلاً النص المطابق أو ١-٣، ٢-١)..."
+                          className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-emerald-900 focus:bg-white focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
                     ) : q.options && q.options.length > 0 ? (
                       <div className="space-y-1.5 pr-3">
                         <div className="flex flex-wrap gap-1.5 text-[11px]">
