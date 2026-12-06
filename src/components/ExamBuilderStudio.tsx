@@ -18,6 +18,7 @@ import {
   shareExamPdf,
   downloadExamWordDoc,
   renderExamPreviewDataUrls,
+  findWinningOptionIndex,
 } from '../utils/examExport';
 import {
   extractTextFromDocxFileBrowser,
@@ -3222,28 +3223,29 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
                     ) : q.options && q.options.length > 0 ? (
                       <div className="space-y-1.5 pr-3">
                         <div className="flex flex-wrap gap-1.5 text-[11px]">
-                          {q.options.map((opt, oIdx) => {
-                            const normAns = (q.correctAnswer || '').trim().toLowerCase();
-                            const normOpt = opt.trim().toLowerCase();
-                            const isSelectedAns = Boolean(normAns && (normAns === normOpt || normAns.includes(normOpt)));
-                            return (
-                              <button
-                                key={oIdx}
-                                type="button"
-                                onClick={() =>
-                                  handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, opt, true)
-                                }
-                                title="اضغط لاعتماد هذا الخيار كإجابة صحيحة"
-                                className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-all ${
-                                  isSelectedAns
-                                    ? 'bg-emerald-600 text-white border-emerald-700 font-black'
-                                    : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-emerald-50'
-                                }`}
-                              >
-                                {opt}
-                              </button>
-                            );
-                          })}
+                          {(() => {
+                            const matchedIdx = findWinningOptionIndex(q.options, q.correctAnswer);
+                            return q.options.map((opt, oIdx) => {
+                              const isSelectedAns = matchedIdx === oIdx;
+                              return (
+                                <button
+                                  key={oIdx}
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateQuestionAnswerInBank(inspectedBank.id, q.id, opt, true)
+                                  }
+                                  title="اضغط لاعتماد هذا الخيار كإجابة صحيحة"
+                                  className={`px-2.5 py-1 rounded-lg border cursor-pointer transition-all ${
+                                    isSelectedAns
+                                      ? 'bg-emerald-600 text-white border-emerald-700 font-black'
+                                      : 'bg-slate-100 text-slate-700 border-slate-200 hover:bg-emerald-50'
+                                  }`}
+                                >
+                                  {opt}
+                                </button>
+                              );
+                            });
+                          })()}
                         </div>
                       </div>
                     ) : (

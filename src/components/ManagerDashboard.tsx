@@ -131,6 +131,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   // Settings Form State
   const [settingsForm, setSettingsForm] = useState<SchoolConfig>({ ...config });
+  const settingsFormRef = React.useRef<SchoolConfig>({ ...config });
+  settingsFormRef.current = settingsForm;
   const [isSettingsDirty, setIsSettingsDirty] = useState<boolean>(false);
   const [showStudentCode, setShowStudentCode] = useState<boolean>(false);
   const [showManagerCode, setShowManagerCode] = useState<boolean>(false);
@@ -605,25 +607,32 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   // --- Settings Handlers ---
   const handleSaveSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!settingsForm.studentSchoolCode.trim() || !settingsForm.managerSchoolCode.trim()) {
+    const formSnap = settingsFormRef.current;
+    if (!formSnap.studentSchoolCode.trim() || !formSnap.managerSchoolCode.trim()) {
       alert('يرجى إدخال رمز المدرسة ورمز المدير وعدم تركهما فارغين.');
       return;
     }
-    const updated: SchoolConfig = {
+    const patch: Partial<SchoolConfig> = {
+      ...formSnap,
+      studentSchoolCode: formSnap.studentSchoolCode.trim(),
+      managerSchoolCode: formSnap.managerSchoolCode.trim(),
+      authorName: (formSnap.authorName || config.authorName || '').trim() || 'صهيب القحطاني',
+      schoolName: (formSnap.schoolName || config.schoolName || '').trim() || 'مدرسة عبد الملك بن مروان',
+      studentLoginMode: formSnap.studentLoginMode || config.studentLoginMode || 'full_credentials',
+    };
+    const optimistic: SchoolConfig = {
       ...config,
-      ...settingsForm,
-      studentSchoolCode: settingsForm.studentSchoolCode.trim(),
-      managerSchoolCode: settingsForm.managerSchoolCode.trim(),
-      authorName: (settingsForm.authorName || config.authorName || '').trim() || 'صهيب القحطاني',
-      schoolName: (settingsForm.schoolName || config.schoolName || '').trim() || 'مدرسة عبد الملك بن مروان',
+      ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
     setIsSettingsDirty(false);
-    setSettingsForm(updated);
-    await storageService.saveConfig(updated);
-    onUpdateConfig(updated);
-    showToast('تم حفظ وتثبيت كافة بيانات المدرسة ورمز المدير بشكل دائم ومطلق!');
+    setSettingsForm(optimistic);
+    onUpdateConfig(optimistic);
+    const saved = await storageService.updateConfigFields(patch);
+    setSettingsForm(saved);
+    onUpdateConfig(saved);
+    showToast('تم حفظ وتثبيت كافة بيانات المدرسة ورمز المدير بشكل دائم وتعميمها على جميع الأجهزة!');
   };
 
   const handleAutoSaveField = async (field: keyof SchoolConfig, val: string) => {
@@ -631,40 +640,53 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if ((field === 'studentSchoolCode' || field === 'managerSchoolCode') && !trimmed) {
       return;
     }
-    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
-    const updated: SchoolConfig = {
-      ...mergedBase,
+    const formSnap = settingsFormRef.current;
+    const patch: Partial<SchoolConfig> = {
+      ...(isSettingsDirty ? formSnap : {}),
       [field]: trimmed,
+    };
+    const optimistic: SchoolConfig = {
+      ...config,
+      ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
     setIsSettingsDirty(false);
-    setSettingsForm(updated);
-    await storageService.saveConfig(updated);
-    onUpdateConfig(updated);
-    showToast(`تم حفظ وتثبيت (${field === 'authorName' ? 'اسم المشرف' : field === 'schoolName' ? 'اسم المدرسة' : field === 'studentSchoolCode' ? 'رمز المدرسة للطلاب' : field === 'managerSchoolCode' ? 'رمز المدير' : 'البيانات'}) بنجاح!`);
+    setSettingsForm(optimistic);
+    onUpdateConfig(optimistic);
+    const saved = await storageService.updateConfigFields(patch);
+    setSettingsForm(saved);
+    onUpdateConfig(saved);
+    showToast(`تم حفظ وتثبيت (${field === 'authorName' ? 'اسم المشرف' : field === 'schoolName' ? 'اسم المدرسة' : field === 'studentSchoolCode' ? 'رمز المدرسة للطلاب' : field === 'managerSchoolCode' ? 'رمز المدير' : 'البيانات'}) وتعميمه بنجاح!`);
   };
 
   const handleUpdateLoginMode = async (mode: 'code_only' | 'full_credentials') => {
-    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
+    const formSnap = settingsFormRef.current;
+    const mergedBase = isSettingsDirty ? { ...config, ...formSnap } : { ...config };
     const safeStudentCode = (mergedBase.studentSchoolCode || config.studentSchoolCode || '').trim() || config.studentSchoolCode;
     const safeManagerCode = (mergedBase.managerSchoolCode || config.managerSchoolCode || '').trim() || config.managerSchoolCode;
-    const updated: SchoolConfig = {
-      ...mergedBase,
+    const patch: Partial<SchoolConfig> = {
+      ...(isSettingsDirty ? formSnap : {}),
       studentSchoolCode: safeStudentCode,
       managerSchoolCode: safeManagerCode,
       studentLoginMode: mode,
+    };
+    const optimistic: SchoolConfig = {
+      ...mergedBase,
+      ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
     setIsSettingsDirty(false);
-    setSettingsForm(updated);
-    await storageService.saveConfig(updated);
-    onUpdateConfig(updated);
+    setSettingsForm(optimistic);
+    onUpdateConfig(optimistic);
+    const saved = await storageService.updateConfigFields(patch);
+    setSettingsForm(saved);
+    onUpdateConfig(saved);
     showToast(
       mode === 'code_only'
-        ? 'تم تثبيت الدخول: الآن يمكن للطلاب الدخول برمز المدرسة فقط!'
-        : 'تم تثبيت الدخول: الآن يشترط اسم المستخدم وكلمة المرور مع رمز المدرسة!'
+        ? 'تم تثبيت الدخول برمز المدرسة فقط وتعميمه على جميع الجوالات والمتصفحات!'
+        : 'تم تثبيت الدخول باسم المستخدم وكلمة المرور ورمز المدرسة وتعميمه على جميع الجوالات والمتصفحات!'
     );
   };
 
@@ -673,10 +695,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     value: any,
     toastMsg: string
   ) => {
-    const mergedBase = isSettingsDirty ? { ...config, ...settingsForm } : { ...config };
-    const updated: SchoolConfig = {
-      ...mergedBase,
+    const formSnap = settingsFormRef.current;
+    const mergedBase = isSettingsDirty ? { ...config, ...formSnap } : { ...config };
+    const patch: Partial<SchoolConfig> = {
+      ...(isSettingsDirty ? formSnap : {}),
       [field]: value,
+    };
+    const optimistic: SchoolConfig = {
+      ...mergedBase,
+      ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
@@ -684,9 +711,11 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       setIsAppBackgroundEnabled(value !== false);
     }
     setIsSettingsDirty(false);
-    setSettingsForm(updated);
-    await storageService.saveConfig(updated);
-    onUpdateConfig(updated);
+    setSettingsForm(optimistic);
+    onUpdateConfig(optimistic);
+    const saved = await storageService.updateConfigFields(patch);
+    setSettingsForm(saved);
+    onUpdateConfig(saved);
     showToast(toastMsg);
   };
 

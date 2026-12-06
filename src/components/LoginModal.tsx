@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { SchoolConfig, Student } from '../types';
 import { storageService } from '../services/storageService';
 import { X, Lock, KeyRound, User, AlertCircle, CheckCircle2, ShieldCheck } from 'lucide-react';
@@ -7,152 +7,213 @@ interface LoginModalProps {
   isOpen: boolean;
   onClose: () => void;
   config: SchoolConfig;
+  onConfigSync?: (freshConfig: SchoolConfig) => void;
   onLoginSuccess: (role: 'student' | 'manager', student?: Student) => void;
+}
+
+const ARABIC_CODE_DIGITS: Record<string, string> = {
+  '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+  '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+  '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+  '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
+};
+
+function matchesSchoolCode(input: string, expected: string): boolean {
+  const a = (input || '').trim();
+  const b = (expected || '').trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const norm = (s: string) => s.replace(/[٠-٩۰-۹]/g, (d) => ARABIC_CODE_DIGITS[d] || d);
+  return norm(a) === norm(b);
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
   isOpen,
   onClose,
   config,
+  onConfigSync,
   onLoginSuccess,
 }) => {
   const [activeTab, setActiveTab] = useState<'student' | 'manager'>('student');
+  const [liveConfig, setLiveConfig] = useState<SchoolConfig>(config);
+  const [isCheckingLogin, setIsCheckingLogin] = useState(false);
 
   // Student form fields
   const [studentUsername, setStudentUsername] = useState('');
   const [studentPassword, setStudentPassword] = useState('');
   const [studentSchoolCode, setStudentSchoolCode] = useState('');
 
-  // Manager form fields (only requires manager school code: 24242)
+  // Manager form fields
   const [managerCode, setManagerCode] = useState('');
 
   // Error & notification states
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    setLiveConfig(config);
+  }, [config]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    setErrorMessage(null);
+    setSuccessMessage(null);
+    storageService.fetchLiveConfig(2500).then((fresh) => {
+      if (active && fresh) {
+        setLiveConfig(fresh);
+        onConfigSync?.(fresh);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
-  const isCodeOnlyMode = config.studentLoginMode === 'code_only';
+  const isCodeOnlyMode = liveConfig.studentLoginMode === 'code_only';
 
   const handleStudentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCheckingLogin) return;
     setErrorMessage(null);
+    setIsCheckingLogin(true);
 
-    const trimmedCode = studentSchoolCode.trim();
+    try {
+      const freshConfig = (await storageService.fetchLiveConfig(2500)) || liveConfig;
+      setLiveConfig(freshConfig);
+      onConfigSync?.(freshConfig);
 
-    // Mode 1: Login by school code only
-    if (isCodeOnlyMode) {
-      if (!trimmedCode) {
-        setErrorMessage('يرجى إدخال رمز المدرسة.');
+      const effectiveCodeOnly = freshConfig.studentLoginMode === 'code_only';
+      const trimmedCode = studentSchoolCode.trim();
+
+      // If manager changed mode to full_credentials right before submit while modal was showing code_only
+      if (!effectiveCodeOnly && isCodeOnlyMode) {
+        setErrorMessage('تم تحديث طريقة الدخول من قِبل الإدارة إلى (اسم المستخدم + كلمة المرور + رمز المدرسة). يرجى تعبئة الحقول المطلوبة.');
         return;
       }
 
-      if (trimmedCode !== config.studentSchoolCode) {
+      // Mode 1: Login by school code only
+      if (effectiveCodeOnly) {
+        if (!trimmedCode) {
+          setErrorMessage('يرجى إدخال رمز المدرسة.');
+          return;
+        }
+
+        if (!matchesSchoolCode(trimmedCode, freshConfig.studentSchoolCode)) {
+          setErrorMessage('رمز المدرسة غير صحيح. يرجى إدخال رمز المدرسة الصحيح.');
+          return;
+        }
+
+        setSuccessMessage('تم التحقق من رمز المدرسة بنجاح! جاري دخول الطالب...');
+        setTimeout(() => {
+          onLoginSuccess('student', {
+            id: 'std-school-code',
+            fullName: `طالب ${freshConfig.schoolName || 'مدرسة عبد الملك بن مروان'}`,
+            username: 'student',
+            password: '',
+            grade: freshConfig.defaultGrade || 'ثاني متوسط',
+            registeredAt: `${freshConfig.yearHijri} هـ / ${freshConfig.yearGregorian} م`,
+          });
+          onClose();
+        }, 700);
+        return;
+      }
+
+      // Mode 2: Login by username + password + school code
+      const trimmedUsername = studentUsername.trim();
+      const trimmedPass = studentPassword.trim();
+
+      if (!trimmedUsername || !trimmedPass || !trimmedCode) {
+        setErrorMessage('يرجى تعبئة كافة الحقول المطلوبة (اسم المستخدم، كلمة المرور، ورمز المدرسة).');
+        return;
+      }
+
+      // 1. Verify student school code against live config
+      if (!matchesSchoolCode(trimmedCode, freshConfig.studentSchoolCode)) {
         setErrorMessage('رمز المدرسة غير صحيح. يرجى إدخال رمز المدرسة الصحيح.');
         return;
       }
 
-      setSuccessMessage('تم التحقق من رمز المدرسة بنجاح! جاري دخول الطالب...');
-      setTimeout(() => {
-        onLoginSuccess('student', {
-          id: 'std-school-code',
-          fullName: 'طالب مدرسة عبد الملك بن مروان',
-          username: 'student',
-          password: '',
-          grade: config.defaultGrade || 'ثاني متوسط',
-          registeredAt: `${config.yearHijri} هـ / ${config.yearGregorian} م`,
-        });
-        onClose();
-      }, 800);
-      return;
-    }
-
-    // Mode 2: Login by username + password + school code
-    const trimmedUsername = studentUsername.trim();
-    const trimmedPass = studentPassword.trim();
-
-    if (!trimmedUsername || !trimmedPass || !trimmedCode) {
-      setErrorMessage('يرجى تعبئة كافة الحقول المطلوبة (اسم المستخدم، كلمة المرور، ورمز المدرسة).');
-      return;
-    }
-
-    // 1. Verify student school code
-    if (trimmedCode !== config.studentSchoolCode) {
-      setErrorMessage('رمز المدرسة غير صحيح. يرجى إدخال رمز المدرسة الصحيح.');
-      return;
-    }
-
-    // 2. Check registered students list from storage & live server fallback
-    let registeredStudents = storageService.getStudents();
-    let matchedStudent = registeredStudents.find(
-      (s) => s.username.toLowerCase() === trimmedUsername.toLowerCase()
-    );
-
-    // If student is not yet found locally, query live server state immediately (instant propagation across all phones)
-    if (!matchedStudent) {
+      // 2. Check registered students list from live server first (fallback to local)
+      let registeredStudents = storageService.getStudents();
       try {
         const liveState = await storageService.fetchServerState();
         if (liveState && Array.isArray(liveState.students)) {
           registeredStudents = liveState.students;
-          matchedStudent = registeredStudents.find(
-            (s) => s.username.toLowerCase() === trimmedUsername.toLowerCase()
-          );
         }
       } catch (err) {
         console.warn('Live student fetch check error:', err);
       }
-    }
 
-    if (registeredStudents.length === 0) {
-      setErrorMessage(
-        'الموقع حالياً لا يحتوي على أي طالب مسجل. يجب على مدير المدرسة أولاً تسجيل بيانات الطلاب من لوحة التحكم.'
+      const matchedStudent = registeredStudents.find(
+        (s) => s.username.toLowerCase() === trimmedUsername.toLowerCase()
       );
-      return;
-    }
 
-    if (!matchedStudent) {
-      setErrorMessage(
-        'عذراً، اسم المستخدم هذا غير مسجل في النظام من قِبل إدارة المدرسة. تواصل مع إدارة المدرسة لتسجيل اسمك أولاً.'
-      );
-      return;
-    }
+      if (registeredStudents.length === 0) {
+        setErrorMessage(
+          'الموقع حالياً لا يحتوي على أي طالب مسجل. يجب على مدير المدرسة أولاً تسجيل بيانات الطلاب من لوحة التحكم.'
+        );
+        return;
+      }
 
-    if (matchedStudent.password !== trimmedPass) {
-      setErrorMessage('كلمة المرور غير صحيحة، يرجى المحاولة مرة أخرى.');
-      return;
-    }
+      if (!matchedStudent) {
+        setErrorMessage(
+          'عذراً، اسم المستخدم هذا غير مسجل في النظام من قِبل إدارة المدرسة. تواصل مع إدارة المدرسة لتسجيل اسمك أولاً.'
+        );
+        return;
+      }
 
-    // Login successful
-    setSuccessMessage(`أهلاً بك يا ${matchedStudent.fullName}، تم تسجيل دخولك بنجاح!`);
-    setTimeout(() => {
-      onLoginSuccess('student', matchedStudent);
-      onClose();
-    }, 1000);
+      if (matchedStudent.password !== trimmedPass) {
+        setErrorMessage('كلمة المرور غير صحيحة، يرجى المحاولة مرة أخرى.');
+        return;
+      }
+
+      // Login successful
+      setSuccessMessage(`أهلاً بك يا ${matchedStudent.fullName}، تم تسجيل دخولك بنجاح!`);
+      setTimeout(() => {
+        onLoginSuccess('student', matchedStudent);
+        onClose();
+      }, 800);
+    } finally {
+      setIsCheckingLogin(false);
+    }
   };
 
-  const handleManagerSubmit = (e: React.FormEvent) => {
+  const handleManagerSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCheckingLogin) return;
     setErrorMessage(null);
+    setIsCheckingLogin(true);
 
-    const trimmedCode = managerCode.trim();
+    try {
+      const freshConfig = (await storageService.fetchLiveConfig(2500)) || liveConfig;
+      setLiveConfig(freshConfig);
+      onConfigSync?.(freshConfig);
 
-    if (!trimmedCode) {
-      setErrorMessage('يرجى إدخال رمز مدرسة المدير.');
-      return;
+      const trimmedCode = managerCode.trim();
+
+      if (!trimmedCode) {
+        setErrorMessage('يرجى إدخال رمز مدرسة المدير.');
+        return;
+      }
+
+      // Verify manager school code against latest server config
+      if (!matchesSchoolCode(trimmedCode, freshConfig.managerSchoolCode)) {
+        setErrorMessage('رمز مدرسة المدير غير صحيح.');
+        return;
+      }
+
+      // Login successful
+      setSuccessMessage('مرحباً بك يا مدير المدرسة، جاري فتح لوحة التحكم...');
+      setTimeout(() => {
+        onLoginSuccess('manager');
+        onClose();
+      }, 800);
+    } finally {
+      setIsCheckingLogin(false);
     }
-
-    // Verify manager school code
-    if (trimmedCode !== config.managerSchoolCode) {
-      setErrorMessage('رمز مدرسة المدير غير صحيح.');
-      return;
-    }
-
-    // Login successful
-    setSuccessMessage('مرحباً بك يا مدير المدرسة، جاري فتح لوحة التحكم...');
-    setTimeout(() => {
-      onLoginSuccess('manager');
-      onClose();
-    }, 1000);
   };
 
   return (
@@ -164,8 +225,8 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         {/* Header */}
         <div className="bg-emerald-900 text-white p-5 flex items-center justify-between">
           <div>
-            <h3 className="font-bold text-lg">{config.platformTitle}</h3>
-            <p className="text-xs text-emerald-200">{config.schoolName}</p>
+            <h3 className="font-bold text-lg">{liveConfig.platformTitle}</h3>
+            <p className="text-xs text-emerald-200">{liveConfig.schoolName}</p>
           </div>
           <button
             onClick={onClose}
@@ -238,7 +299,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
                       <span>طريقة الدخول: برمز المدرسة فقط</span>
                     </div>
                     <p className="text-[11px] text-emerald-800 leading-relaxed">
-                      حددت إدارة مدرسة عبد الملك بن مروان إمكانية دخول الطالب مباشرة بإدخال رمز المدرسة المعتمد للطلاب دون الحاجة لاسم مستخدم أو كلمة مرور.
+                      حددت إدارة {liveConfig.schoolName || 'المدرسة'} إمكانية دخول الطالب مباشرة بإدخال رمز المدرسة المعتمد للطلاب دون الحاجة لاسم مستخدم أو كلمة مرور.
                     </p>
                   </div>
 
@@ -262,9 +323,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
                   <button
                     type="submit"
-                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 active:scale-95 text-white font-bold text-xs rounded-xl shadow-sm transition-all mt-2"
+                    disabled={isCheckingLogin}
+                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 active:scale-95 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition-all mt-2"
                   >
-                    دخول الطالب برمز المدرسة
+                    {isCheckingLogin ? 'جاري التحقق...' : 'دخول الطالب برمز المدرسة'}
                   </button>
                 </>
               ) : (
@@ -327,9 +389,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
                   <button
                     type="submit"
-                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs rounded-xl shadow-sm transition-colors mt-2"
+                    disabled={isCheckingLogin}
+                    className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition-colors mt-2"
                   >
-                    دخول الطالب إلى المنصة
+                    {isCheckingLogin ? 'جاري التحقق...' : 'دخول الطالب إلى المنصة'}
                   </button>
                 </>
               )}
@@ -361,9 +424,10 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-sm transition-colors mt-2"
+                disabled={isCheckingLogin}
+                className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-sm transition-colors mt-2"
               >
-                دخول المدير إلى لوحة التحكم
+                {isCheckingLogin ? 'جاري التحقق...' : 'دخول المدير إلى لوحة التحكم'}
               </button>
             </form>
           )}

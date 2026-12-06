@@ -512,8 +512,11 @@ function classifyQuestion(
 }
 
 function normalizeArabicComparison(str: string): string {
-  return (str || '')
-    .normalize('NFKC')
+  return normalizeDigits((str || '').normalize('NFKC'))
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .replace(/٪/g, '%')
+    .replace(/٫/g, '.')
+    .replace(/[٬،]/g, ',')
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[أإآ]/g, 'ا')
     .replace(/ى/g, 'ي')
@@ -524,29 +527,44 @@ function normalizeArabicComparison(str: string): string {
 }
 
 function resolveCleanAnswer(qType: ExamQuestionType, rawAnswer: string, options: string[]): string {
-  const clean = normalizeDigits((rawAnswer || '').normalize('NFKC')).trim();
+  const clean = normalizeDigits((rawAnswer || '').normalize('NFKC'))
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .trim();
   if (!clean) return '';
   if (qType === 'true_false') {
     if (/^(صح|صواب|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'صح';
     if (/^(خطأ|خطا|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(clean.replace(/[\(\)\.\-\:\s]/g, ''))) return 'خطأ';
   }
   if (qType === 'mcq' && options.length >= 2) {
-    const letter = clean.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
-    const map: Record<string, number> = {
-      أ: 0, ا: 0, a: 0, '1': 0,
-      ب: 1, b: 1, '2': 1,
-      ج: 2, c: 2, '3': 2,
-      د: 3, d: 3, '4': 3,
-      'هـ': 4, ه: 4, e: 4, '5': 4,
-      و: 5, f: 5, '6': 5,
-    };
-    if (letter in map && options[map[letter]]) {
-      return options[map[letter]];
-    }
-    const stripped = clean.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\]]\s*/, '').trim();
+    const stripped = clean.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '').trim();
     const normStripped = normalizeArabicComparison(stripped);
     const exactMatch = options.find((opt) => normalizeArabicComparison(opt) === normStripped);
     if (exactMatch) return exactMatch;
+
+    const compact = (s: string) => normalizeArabicComparison(s).replace(/[\s\(\)\[\]\{\}\.\-\:\;\,\_\/\%]+/g, '');
+    const compactStripped = compact(stripped);
+    if (compactStripped) {
+      const compactMatch = options.find((opt) => compact(opt) === compactStripped);
+      if (compactMatch) return compactMatch;
+    }
+
+    const letter = clean.replace(/[\(\)\.\-\:\s]/g, '').toLowerCase();
+    const map: Record<string, number> = {
+      أ: 0, ا: 0, a: 0,
+      ب: 1, b: 1,
+      ج: 2, c: 2,
+      د: 3, d: 3,
+      'هـ': 4, ه: 4, e: 4,
+      و: 5, f: 5,
+    };
+    const optsHaveDigits = options.some((opt) => /\d/.test(normalizeArabicComparison(opt)));
+    if (!optsHaveDigits && /^[1-6]$/.test(letter)) {
+      const idx = parseInt(letter, 10) - 1;
+      if (options[idx]) return options[idx];
+    }
+    if (letter in map && options[map[letter]]) {
+      return options[map[letter]];
+    }
     const partialMatch = options.find((opt) => {
       const nOpt = normalizeArabicComparison(opt);
       return nOpt.length >= 2 && normStripped.length >= 2 && (nOpt.includes(normStripped) || normStripped.includes(nOpt));

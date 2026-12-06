@@ -139,6 +139,8 @@ const pendingCreateSummaryIds = new Set<string>();
 const pendingCreateStudentIds = new Set<string>();
 let inFlightMutations = 0;
 let lastLocalMutationAt = 0;
+let configSaveQueue: Promise<any> = Promise.resolve();
+let hasPendingConfigSync = false;
 
 function isJsonResponse(res: Response): boolean {
   if (!res.ok) return false;
@@ -506,14 +508,34 @@ export const storageService = {
           }).catch(() => {});
         }
 
-        // Only adopt server config if it is at least as fresh as local customized config (never revert custom school codes!)
-        const serverConfigTs = typeof data.config?.lastUpdatedTimestamp === 'number'
-          ? data.config.lastUpdatedTimestamp
-          : (typeof data.lastUpdatedTimestamp === 'number' ? data.lastUpdatedTimestamp : 0);
-        const localConfigTs = typeof localConfig.lastUpdatedTimestamp === 'number' ? localConfig.lastUpdatedTimestamp : 0;
-        const shouldAdoptServerConfig = Boolean(data.config) && (
+        // If an offline config save hasn't synced to server yet, push it first before adopting server config
+        if (hasPendingConfigSync) {
+          try {
+            const retryRes = await fetch('/api/config', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(localConfig),
+            });
+            if (isJsonResponse(retryRes)) {
+              const retryData = await retryRes.json();
+              hasPendingConfigSync = false;
+              if (retryData?.config) {
+                const syncedCfg: SchoolConfig = { ...DEFAULT_CONFIG, ...retryData.config };
+                this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(syncedCfg));
+                data.config = syncedCfg;
+                data.isManagerConfigured = true;
+              }
+            }
+          } catch (_) {}
+        }
+
+        // Adopt authoritative server config cleanly across all phones & browsers (independent of client wall-clock skew)
+        const serverVersion = typeof data.version === 'number' ? data.version : 0;
+        const localVersion = this.getLocalVersion();
+        const shouldAdoptServerConfig = Boolean(data.config) && !hasPendingConfigSync && (
+          Boolean(data.isManagerConfigured) ||
           !this.isManagerCustomized() ||
-          Boolean(data.isManagerConfigured && serverConfigTs >= localConfigTs)
+          serverVersion >= localVersion
         );
 
         const resolvedConfig: SchoolConfig = shouldAdoptServerConfig
@@ -589,6 +611,44 @@ export const storageService = {
     return null;
   },
 
+  // Fetch latest config directly from server with no-store (used immediately when opening LoginModal or validating credentials)
+  async fetchLiveConfig(timeoutMs: number = 3000): Promise<SchoolConfig | null> {
+    if (hasPendingConfigSync || inFlightMutations > 0) {
+      return this.getConfig();
+    }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(`/api/config?_t=${Date.now()}`, {
+        cache: 'no-store',
+        signal: controller?.signal,
+        headers: {
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+          'Pragma': 'no-cache',
+        },
+      });
+      if (isJsonResponse(res)) {
+        const data = await res.json();
+        if (data && typeof data === 'object' && (data.studentSchoolCode || data.managerSchoolCode)) {
+          const merged: SchoolConfig = { ...DEFAULT_CONFIG, ...data };
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(merged));
+          if (typeof data.serverVersion === 'number') {
+            this.setLocalVersion(data.serverVersion);
+          }
+          if (typeof data.lastUpdatedTimestamp === 'number') {
+            this.setLocalTimestamp(data.lastUpdatedTimestamp);
+          }
+          return merged;
+        }
+      }
+    } catch {
+      // ignore offline timeout and allow fallback to local config
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return null;
+  },
+
   // Config
   getConfig(): SchoolConfig {
     try {
@@ -604,52 +664,131 @@ export const storageService = {
   },
 
   async saveConfig(config: SchoolConfig): Promise<SchoolConfig> {
-    const currentLocalTs = this.getLocalTimestamp();
-    const timestamp = Math.max(Date.now(), (config.lastUpdatedTimestamp || 0), currentLocalTs + 1);
-    lastLocalMutationAt = timestamp;
-    inFlightMutations++;
+    const run = configSaveQueue.then(async () => {
+      const currentLocalTs = this.getLocalTimestamp();
+      const timestamp = Math.max(Date.now(), (config.lastUpdatedTimestamp || 0), currentLocalTs + 1);
+      lastLocalMutationAt = timestamp;
+      inFlightMutations++;
 
-    const finalConfig: SchoolConfig = {
-      ...config,
-      isManagerConfigured: true,
-      lastUpdatedTimestamp: timestamp,
-    };
+      const finalConfig: SchoolConfig = {
+        ...this.getConfig(),
+        ...config,
+        isManagerConfigured: true,
+        lastUpdatedTimestamp: timestamp,
+      };
 
-    this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(finalConfig));
-    this.setManagerCustomized(true);
-    this.setLocalTimestamp(timestamp);
-    this.backupToVault(finalConfig, this.getStudents(), this.getSummaries(), timestamp);
+      this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(finalConfig));
+      this.setManagerCustomized(true);
+      this.setLocalTimestamp(timestamp);
+      this.backupToVault(finalConfig, this.getStudents(), this.getSummaries(), timestamp);
 
-    // Publish to server so all phones receive it immediately
-    try {
-      const res = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(finalConfig),
-      });
-      if (isJsonResponse(res)) {
-        const data = await res.json();
-        if (data && typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
+      // Publish to server so all phones & Chrome browsers receive it immediately
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(finalConfig),
+        });
+        if (isJsonResponse(res)) {
+          hasPendingConfigSync = false;
+          const data = await res.json();
+          if (data && typeof data.version === 'number') {
+            this.setLocalVersion(data.version);
+          }
+          if (data && data.config) {
+            const mergedServerConfig: SchoolConfig = {
+              ...DEFAULT_CONFIG,
+              ...data.config,
+              lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
+            };
+            this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
+            this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
+            this.backupToVault(mergedServerConfig, this.getStudents(), this.getSummaries(), mergedServerConfig.lastUpdatedTimestamp || timestamp);
+            return mergedServerConfig;
+          }
+        } else if (!isStaticMissingEndpoint(res)) {
+          hasPendingConfigSync = true;
         }
-        if (data && data.config) {
-          const mergedServerConfig: SchoolConfig = {
-            ...DEFAULT_CONFIG,
-            ...data.config,
-            lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
-          };
-          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
-          this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
-          return mergedServerConfig;
-        }
+      } catch (err) {
+        hasPendingConfigSync = true;
+        console.error('Failed to sync config to server:', err);
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
       }
-    } catch (err) {
-      console.error('Failed to sync config to server:', err);
-    } finally {
-      inFlightMutations = Math.max(0, inFlightMutations - 1);
-      lastLocalMutationAt = Date.now();
-    }
-    return finalConfig;
+      return finalConfig;
+    });
+    configSaveQueue = run.catch(() => {});
+    return run;
+  },
+
+  async updateConfigFields(patch: Partial<SchoolConfig>): Promise<SchoolConfig> {
+    const run = configSaveQueue.then(async () => {
+      const base = this.getConfig();
+      const currentLocalTs = this.getLocalTimestamp();
+      const timestamp = Math.max(Date.now(), (base.lastUpdatedTimestamp || 0) + 1, currentLocalTs + 1);
+      lastLocalMutationAt = timestamp;
+      inFlightMutations++;
+
+      const finalConfig: SchoolConfig = {
+        ...base,
+        ...patch,
+        studentSchoolCode:
+          typeof patch.studentSchoolCode === 'string' && patch.studentSchoolCode.trim()
+            ? patch.studentSchoolCode.trim()
+            : base.studentSchoolCode,
+        managerSchoolCode:
+          typeof patch.managerSchoolCode === 'string' && patch.managerSchoolCode.trim()
+            ? patch.managerSchoolCode.trim()
+            : base.managerSchoolCode,
+        isManagerConfigured: true,
+        lastUpdatedTimestamp: timestamp,
+      };
+
+      this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(finalConfig));
+      this.setManagerCustomized(true);
+      this.setLocalTimestamp(timestamp);
+      this.backupToVault(finalConfig, this.getStudents(), this.getSummaries(), timestamp);
+
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(finalConfig),
+        });
+        if (isJsonResponse(res)) {
+          hasPendingConfigSync = false;
+          const data = await res.json();
+          if (data && typeof data.version === 'number') {
+            this.setLocalVersion(data.version);
+          }
+          if (data && data.config) {
+            const mergedServerConfig: SchoolConfig = {
+              ...DEFAULT_CONFIG,
+              ...data.config,
+              lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
+            };
+            this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
+            this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
+            this.backupToVault(mergedServerConfig, this.getStudents(), this.getSummaries(), mergedServerConfig.lastUpdatedTimestamp || timestamp);
+            return mergedServerConfig;
+          }
+        } else if (!isStaticMissingEndpoint(res)) {
+          hasPendingConfigSync = true;
+        }
+      } catch (err) {
+        hasPendingConfigSync = true;
+        console.error('Failed to sync config patch to server:', err);
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
+      }
+      return finalConfig;
+    });
+    configSaveQueue = run.catch(() => {});
+    return run;
   },
 
   // Students

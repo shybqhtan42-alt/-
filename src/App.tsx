@@ -117,16 +117,11 @@ export default function App() {
     setSummaries(storageService.getSummaries());
     setFavorites(storageService.getFavorites());
 
-    // 2. Fetch latest live state from server (sync across all phones)
+    // 2. Fetch latest live state from server (sync across all phones & Chrome browsers)
     const doSync = async () => {
       const serverState = await storageService.fetchServerState();
       if (serverState && serverState.config) {
         setConfig((prev) => {
-          const prevTs = prev.lastUpdatedTimestamp || 0;
-          const serverTs = serverState.config.lastUpdatedTimestamp || 0;
-          if (serverTs < prevTs && prev.isManagerConfigured) {
-            return prev;
-          }
           if (JSON.stringify(prev) === JSON.stringify(serverState.config)) {
             return prev;
           }
@@ -169,10 +164,21 @@ export default function App() {
 
     doSync();
 
-    // 3. Periodic real-time background sync (every 1.2s) so changes and presence publish live to all phones
+    // 3. Real-time Server-Sent Events subscription so changes on one device push instantly to every phone & Chrome tab
+    let eventSource: EventSource | null = null;
+    try {
+      if (typeof EventSource !== 'undefined') {
+        eventSource = new EventSource('/api/events');
+        eventSource.addEventListener('sync', () => {
+          doSync();
+        });
+      }
+    } catch (_) {}
+
+    // 4. Periodic background sync fallback (every 1.2s)
     const intervalId = setInterval(doSync, 1200);
 
-    // 4. Sync immediately when manager publishes or updates, or student switches tabs or storage updates
+    // 5. Sync immediately when tab resumes, comes online, opens from Chrome bfcache, or local storage updates
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         doSync();
@@ -183,13 +189,22 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', doSync);
+    window.addEventListener('online', doSync);
+    window.addEventListener('pageshow', doSync);
     window.addEventListener('storage', doSync);
     window.addEventListener('al_basheer_data_updated', handleDataUpdated);
 
     return () => {
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch (_) {}
+      }
       clearInterval(intervalId);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', doSync);
+      window.removeEventListener('online', doSync);
+      window.removeEventListener('pageshow', doSync);
       window.removeEventListener('storage', doSync);
       window.removeEventListener('al_basheer_data_updated', handleDataUpdated);
     };
@@ -338,12 +353,7 @@ export default function App() {
     if (live) {
       setStudents(live.students);
       setSummaries(storageService.deduplicateSummaries(live.summaries));
-      setConfig((prev) => {
-        const prevTs = prev.lastUpdatedTimestamp || 0;
-        const serverTs = live.config.lastUpdatedTimestamp || 0;
-        if (serverTs < prevTs && prev.isManagerConfigured) return prev;
-        return live.config;
-      });
+      if (live.config) setConfig(live.config);
     }
   };
 
@@ -353,12 +363,7 @@ export default function App() {
     if (live) {
       setStudents(live.students);
       setSummaries(storageService.deduplicateSummaries(live.summaries));
-      setConfig((prev) => {
-        const prevTs = prev.lastUpdatedTimestamp || 0;
-        const serverTs = live.config.lastUpdatedTimestamp || 0;
-        if (serverTs < prevTs && prev.isManagerConfigured) return prev;
-        return live.config;
-      });
+      if (live.config) setConfig(live.config);
     }
   };
 
@@ -695,7 +700,11 @@ export default function App() {
                           {currentUser.role === 'student' ? currentUser.student?.fullName : 'دخول الطلاب'}
                         </h3>
                         <p className="text-[10px] text-amber-800 font-semibold line-clamp-1 mt-0.5">
-                          {currentUser.role === 'student' ? 'حساب الطالب نشط ومتاح' : 'بالاسم والرمز المدرسي'}
+                          {currentUser.role === 'student'
+                            ? 'حساب الطالب نشط ومتاح'
+                            : config.studentLoginMode === 'code_only'
+                            ? 'برمز المدرسة فقط'
+                            : 'بالاسم والرمز المدرسي'}
                         </p>
                       </div>
                     </div>
@@ -1141,6 +1150,7 @@ export default function App() {
         isOpen={isLoginModalOpen}
         onClose={() => setIsLoginModalOpen(false)}
         config={config}
+        onConfigSync={handleUpdateConfig}
         onLoginSuccess={handleLoginSuccess}
       />
 

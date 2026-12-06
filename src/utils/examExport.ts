@@ -244,9 +244,21 @@ function formatMarksLabel(marks: number, lang: ExamLanguageMode, arabicDigits?: 
   return `${numStr} درجة`;
 }
 
-function normalizeArabicForMatch(text: string): string {
+const MATCH_DIGIT_MAP: Record<string, string> = {
+  '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+  '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+  '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+  '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
+};
+
+export function normalizeArabicForMatch(text: string): string {
   return (text || '')
     .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .replace(/[٠-٩۰-۹]/g, (ch) => MATCH_DIGIT_MAP[ch] || ch)
+    .replace(/٪/g, '%')
+    .replace(/٫/g, '.')
+    .replace(/[٬،]/g, ',')
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[أإآ]/g, 'ا')
     .replace(/ى/g, 'ي')
@@ -254,6 +266,20 @@ function normalizeArabicForMatch(text: string): string {
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
+}
+
+function stripMcqPrefixForMatch(text: string): string {
+  return (text || '')
+    .normalize('NFKC')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .trim()
+    .replace(/^(?:الاجابه(?:\s*الصحيحه)?|الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?)\s*[:\-]\s*/i, '')
+    .replace(/^[\(\[]?\s*(?:[أابجدهوa-fA-F]|هـ|[1-6١-٦])\s*[\)\.\-\:\/\]]\s*/, '')
+    .trim();
+}
+
+function compactNormalizedForMatch(text: string): string {
+  return normalizeArabicForMatch(text).replace(/[\s\(\)\[\]\{\}\.\-\:\;\,\،\_\/\\\+\*\%\"\'`]+/g, '');
 }
 
 function classifyTrueFalseAnswer(raw?: string): 'true' | 'false' | null {
@@ -276,61 +302,112 @@ function classifyTrueFalseAnswer(raw?: string): 'true' | 'false' | null {
   return null;
 }
 
-function findWinningOptionIndex(options: string[] | undefined, correctAnswer?: string): number {
+export function findWinningOptionIndex(options: string[] | undefined, correctAnswer?: string): number {
   if (!options || options.length === 0 || !correctAnswer) return -1;
   const rawAnsClean = correctAnswer
     .normalize('NFKC')
-    .replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?)\s*[:\-]\s*/i, '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?(?:\s*هو)?)\s*[:\-]?\s*/i, '')
     .trim();
   if (!rawAnsClean) return -1;
 
-  const cleanAns = normalizeArabicForMatch(
-    rawAnsClean.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '')
-  );
+  const cleanAns = normalizeArabicForMatch(stripMcqPrefixForMatch(rawAnsClean));
   const fullAnsNorm = normalizeArabicForMatch(rawAnsClean);
-  const normOpts = options.map((opt) =>
-    normalizeArabicForMatch(opt.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, ''))
-  );
+  const compactAns = compactNormalizedForMatch(stripMcqPrefixForMatch(rawAnsClean));
+  const compactFullAns = compactNormalizedForMatch(rawAnsClean);
 
-  // 1. Exact text match first
-  const exactIdx = normOpts.findIndex((no) => no && (no === cleanAns || no === fullAnsNorm));
+  const normOpts = options.map((opt) => normalizeArabicForMatch(stripMcqPrefixForMatch(opt)));
+  const fullNormOpts = options.map((opt) => normalizeArabicForMatch(opt));
+  const compactOpts = options.map((opt) => compactNormalizedForMatch(stripMcqPrefixForMatch(opt)));
+
+  // 1. Exact text match first (normalized with digits & directional marks unified)
+  const exactIdx = normOpts.findIndex(
+    (no, i) =>
+      (no && (no === cleanAns || no === fullAnsNorm)) ||
+      (fullNormOpts[i] && (fullNormOpts[i] === cleanAns || fullNormOpts[i] === fullAnsNorm))
+  );
   if (exactIdx >= 0) return exactIdx;
 
-  // 2. Exact option letter or number ("أ", "(ب)", "الخيار ج", "1")
+  // 1b. Compact alphanumeric match (e.g. "5 سم" vs "٥سم", "50%" vs "٥٠ %")
+  if (compactAns) {
+    const compactIdx = compactOpts.findIndex(
+      (co) => co && (co === compactAns || co === compactFullAns)
+    );
+    if (compactIdx >= 0) return compactIdx;
+  }
+
+  // 2. Numeric exact-value match (when answer is numeric like "60" or "5 سم" and one option has the exact same numeric value)
+  const ansNumMatch = cleanAns.match(/^([+\-]?\d+(?:\.\d+)?)\s*([^\d]*)$/);
+  if (ansNumMatch) {
+    const ansNumVal = Number(ansNumMatch[1]);
+    const ansUnit = compactNormalizedForMatch(ansNumMatch[2] || '');
+    const numericCandidates: number[] = [];
+    normOpts.forEach((no, idx) => {
+      const optNumMatch = no.match(/^([+\-]?\d+(?:\.\d+)?)\s*([^\d]*)$/);
+      if (optNumMatch && Number(optNumMatch[1]) === ansNumVal) {
+        const optUnit = compactNormalizedForMatch(optNumMatch[2] || '');
+        if (!ansUnit || !optUnit || ansUnit === optUnit) {
+          numericCandidates.push(idx);
+        }
+      }
+    });
+    if (numericCandidates.length === 1) {
+      return numericCandidates[0];
+    }
+  }
+
+  // 3. Exact option letter or index ("أ", "(ب)", "الخيار ج", "a"-"f")
   const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
   const altLetters = ['ا', 'ب', 'ج', 'د', 'ه', 'و'];
   const enLetters = ['a', 'b', 'c', 'd', 'e', 'f'];
-  const stripped = rawAnsClean
-    .toLowerCase()
-    .replace(/^(?:الخيار|حرف|الحرف)\s*/, '')
+  const strippedLetter = normalizeArabicForMatch(rawAnsClean)
+    .replace(/^(?:الخيار(?:\s*الصحيح)?|حرف|الحرف|رقم)\s*(?:هو)?\s*/i, '')
     .replace(/[\(\)\[\]\.\-\:\s]/g, '');
+  const optionsHaveDigits = normOpts.some((no) => /\d/.test(no));
   for (let i = 0; i < options.length; i++) {
     if (
-      stripped === letters[i] ||
-      stripped === altLetters[i] ||
-      stripped === enLetters[i] ||
-      stripped === String(i + 1)
+      strippedLetter === letters[i] ||
+      strippedLetter === altLetters[i] ||
+      strippedLetter === 'ا' && i === 0 ||
+      strippedLetter === 'ه' && i === 4 ||
+      strippedLetter === enLetters[i] ||
+      (!optionsHaveDigits && strippedLetter === String(i + 1))
     ) {
       return i;
     }
   }
 
-  // 3. Unique substring inclusion match
-  if (cleanAns.length >= 2) {
-    const inclIdx = normOpts.findIndex(
-      (no) => no && (cleanAns.includes(no) || (no.length >= 2 && no.includes(cleanAns)))
-    );
-    if (inclIdx >= 0) return inclIdx;
+  // 4. Unique substring inclusion match (with digit & space normalization)
+  if (cleanAns.length >= 2 || compactAns.length >= 2) {
+    const subMatches: number[] = [];
+    normOpts.forEach((no, idx) => {
+      const co = compactOpts[idx];
+      if (
+        (no && (cleanAns.includes(no) || (no.length >= 2 && no.includes(cleanAns)))) ||
+        (co && compactAns && (compactAns.includes(co) || (co.length >= 2 && co.includes(compactAns))))
+      ) {
+        subMatches.push(idx);
+      }
+    });
+    if (subMatches.length === 1) return subMatches[0];
+    // If multiple matched substring (e.g. "5" inside "15"), prefer exact number/word boundary or longest match
+    if (subMatches.length > 1) {
+      const boundaryIdx = subMatches.find((idx) => {
+        const no = normOpts[idx];
+        return new RegExp(`(?:^|\\s)${cleanAns.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|\\s)`).test(no);
+      });
+      if (boundaryIdx !== undefined) return boundaryIdx;
+    }
   }
 
-  // 4. Token-overlap fuzzy match
-  const ansTokens = new Set(cleanAns.split(/\s+/).filter((t) => t.length >= 2));
+  // 5. Token-overlap fuzzy match
+  const ansTokens = new Set(cleanAns.split(/\s+/).filter((t) => t.length >= 1));
   if (ansTokens.size > 0) {
     let bestIdx = -1;
     let bestScore = 0;
     let secondScore = 0;
     normOpts.forEach((no, idx) => {
-      const optTokens = no.split(/\s+/).filter((t) => t.length >= 2);
+      const optTokens = no.split(/\s+/).filter((t) => t.length >= 1);
       if (optTokens.length === 0) return;
       const overlap = optTokens.filter((t) => ansTokens.has(t)).length;
       const score = overlap / Math.max(ansTokens.size, optTokens.length);
@@ -342,7 +419,7 @@ function findWinningOptionIndex(options: string[] | undefined, correctAnswer?: s
         secondScore = score;
       }
     });
-    if (bestIdx >= 0 && bestScore >= 0.45 && bestScore > secondScore) {
+    if (bestIdx >= 0 && bestScore >= 0.4 && bestScore > secondScore) {
       return bestIdx;
     }
   }

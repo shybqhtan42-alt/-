@@ -249,7 +249,7 @@ let db = loadDatabase();
 function saveDatabase() {
   db.version += 1;
   db.lastUpdated = new Date().toISOString();
-  db.lastUpdatedTimestamp = Date.now();
+  db.lastUpdatedTimestamp = Math.max(Date.now(), (db.lastUpdatedTimestamp || 0) + 1);
   db.isManagerConfigured = true;
   db.config.isManagerConfigured = true;
   db.config.lastUpdatedTimestamp = db.lastUpdatedTimestamp;
@@ -678,6 +678,41 @@ async function startServer() {
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
     next();
+  });
+
+  // Real-time Server-Sent Events (SSE) channel to notify all open phones & Chrome tabs instantly
+  const syncEventClients = new Set<express.Response>();
+  const broadcastSyncUpdate = (reason: string = 'update') => {
+    const payload = `event: sync\ndata: ${JSON.stringify({ reason, version: db.version, timestamp: db.lastUpdatedTimestamp })}\n\n`;
+    for (const clientRes of syncEventClients) {
+      try {
+        clientRes.write(payload);
+      } catch {
+        syncEventClients.delete(clientRes);
+      }
+    }
+  };
+
+  app.get('/api/events', (req, res) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+    res.write(`event: connected\ndata: ${JSON.stringify({ version: db.version, timestamp: db.lastUpdatedTimestamp })}\n\n`);
+    syncEventClients.add(res);
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': ping\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        syncEventClients.delete(res);
+      }
+    }, 20000);
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      syncEventClients.delete(res);
+    });
   });
 
   // Health check endpoints for deployment probes (Cloud Run / load balancers)
@@ -1119,16 +1154,39 @@ async function startServer() {
 
   // 3. Config endpoints
   app.get('/api/config', (req, res) => {
-    res.json(db.config);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.json({
+      ...DEFAULT_CONFIG,
+      ...db.config,
+      isManagerConfigured: db.isManagerConfigured,
+      lastUpdatedTimestamp: db.lastUpdatedTimestamp,
+      serverVersion: db.version,
+    });
   });
 
   app.post('/api/config', (req, res) => {
     const incoming = req.body || {};
-    const timestamp = Math.max(incoming.lastUpdatedTimestamp || 0, Date.now());
+    const timestamp = Math.max(incoming.lastUpdatedTimestamp || 0, (db.lastUpdatedTimestamp || 0) + 1, Date.now());
+    const nextStudentCode =
+      typeof incoming.studentSchoolCode === 'string' && incoming.studentSchoolCode.trim()
+        ? incoming.studentSchoolCode.trim()
+        : db.config.studentSchoolCode;
+    const nextManagerCode =
+      typeof incoming.managerSchoolCode === 'string' && incoming.managerSchoolCode.trim()
+        ? incoming.managerSchoolCode.trim()
+        : db.config.managerSchoolCode;
+    const nextLoginMode =
+      incoming.studentLoginMode === 'code_only' || incoming.studentLoginMode === 'full_credentials'
+        ? incoming.studentLoginMode
+        : (db.config.studentLoginMode || 'full_credentials');
+
     db.config = {
+      ...DEFAULT_CONFIG,
       ...db.config,
       ...incoming,
-      studentLoginMode: incoming.studentLoginMode || db.config.studentLoginMode || 'full_credentials',
+      studentSchoolCode: nextStudentCode,
+      managerSchoolCode: nextManagerCode,
+      studentLoginMode: nextLoginMode,
       isGamesTabEnabled: incoming.isGamesTabEnabled !== undefined ? Boolean(incoming.isGamesTabEnabled) : Boolean(db.config.isGamesTabEnabled),
       isLatestSpotlightEnabled: incoming.isLatestSpotlightEnabled !== undefined ? Boolean(incoming.isLatestSpotlightEnabled) : Boolean(db.config.isLatestSpotlightEnabled),
       defaultGrade: incoming.defaultGrade || db.config.defaultGrade || 'ثاني متوسط',
@@ -1142,6 +1200,7 @@ async function startServer() {
     };
     db.lastUpdatedTimestamp = timestamp;
     saveDatabase();
+    broadcastSyncUpdate('config');
     res.json({ success: true, config: db.config, version: db.version });
   });
 
@@ -1178,6 +1237,7 @@ async function startServer() {
     }
 
     saveDatabase();
+    broadcastSyncUpdate('students');
     res.json({ success: true, student: newStudent, version: db.version });
   });
 
@@ -1187,6 +1247,7 @@ async function startServer() {
     if (idx !== -1) {
       db.students[idx] = { ...db.students[idx], ...req.body };
       saveDatabase();
+      broadcastSyncUpdate('students');
       res.json({ success: true, student: db.students[idx], version: db.version });
     } else {
       res.status(404).json({ error: 'Student not found' });
@@ -1201,6 +1262,7 @@ async function startServer() {
     }
     db.students = db.students.filter((s) => s.id !== id);
     saveDatabase();
+    broadcastSyncUpdate('students');
     res.json({ success: true, version: db.version, deletedStudentIds: db.deletedStudentIds });
   });
 
@@ -2098,14 +2160,27 @@ async function startServer() {
     '٧': '7',
     '٨': '8',
     '٩': '9',
+    '۰': '0',
+    '۱': '1',
+    '۲': '2',
+    '۳': '3',
+    '۴': '4',
+    '۵': '5',
+    '۶': '6',
+    '۷': '7',
+    '۸': '8',
+    '۹': '9',
   };
 
   const normalizeDigitsServer = (str: string): string =>
-    (str || '').replace(/[٠-٩]/g, (d) => ARABIC_DIGITS_MAP[d] || d);
+    (str || '').replace(/[٠-٩۰-۹]/g, (d) => ARABIC_DIGITS_MAP[d] || d);
 
   const normalizeArabicCompareServer = (str: string): string =>
-    (str || '')
-      .normalize('NFKC')
+    normalizeDigitsServer((str || '').normalize('NFKC'))
+      .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+      .replace(/٪/g, '%')
+      .replace(/٫/g, '.')
+      .replace(/[٬،]/g, ',')
       .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
       .replace(/[أإآ]/g, 'ا')
       .replace(/ى/g, 'ي')
@@ -2184,37 +2259,73 @@ async function startServer() {
       }
     }
     if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
-      const sansLabel = ans.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?)\s*[:\-]\s*/i, '').trim();
-      const cleanLetter = sansLabel.replace(/[\(\)\[\]\.\-\:\s]/g, '').toLowerCase();
+      const stripOptPrefix = (s: string) =>
+        (s || '')
+          .normalize('NFKC')
+          .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+          .replace(/^[\(\[]?\s*(?:[أابجدهوa-fA-F]|هـ|[1-6١-٦])\s*[\)\.\-\:\/\]]\s*/, '')
+          .trim();
+      const compactServer = (s: string) =>
+        normalizeArabicCompareServer(stripOptPrefix(s)).replace(/[\s\(\)\[\]\{\}\.\-\:\;\,\_\/\\\+\*\%]+/g, '');
+
+      const sansLabel = ans
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+        .replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل|الخيار(?:\s*الصحيح)?(?:\s*هو)?)\s*[:\-]?\s*/i, '')
+        .trim();
+      const strippedPrefix = stripOptPrefix(sansLabel);
+      const normStripped = normalizeArabicCompareServer(strippedPrefix);
+
+      // 1. Exact text match first (with unified digits)
+      const exactMatch = q.options.find(
+        (opt: string) =>
+          normalizeArabicCompareServer(stripOptPrefix(opt)) === normStripped ||
+          normalizeArabicCompareServer(opt) === normalizeArabicCompareServer(sansLabel)
+      );
+      if (exactMatch) return exactMatch;
+
+      // 1b. Compact alphanumeric match (e.g. "5 سم" vs "٥سم")
+      const compactAns = compactServer(strippedPrefix);
+      if (compactAns) {
+        const compactMatch = q.options.find((opt: string) => compactServer(opt) === compactAns);
+        if (compactMatch) return compactMatch;
+      }
+
+      // 2. Option letter or index match
+      const cleanLetter = normalizeArabicCompareServer(sansLabel)
+        .replace(/^(?:الخيار(?:\s*الصحيح)?|حرف|الحرف|رقم)\s*(?:هو)?\s*/i, '')
+        .replace(/[\(\)\[\]\.\-\:\s]/g, '');
       const letterMap: Record<string, number> = {
-        أ: 0, ا: 0, a: 0, '1': 0,
-        ب: 1, b: 1, '2': 1,
-        ج: 2, c: 2, '3': 2,
-        د: 3, d: 3, '4': 3,
-        'هـ': 4, ه: 4, e: 4, '5': 4,
-        و: 5, f: 5, '6': 5,
+        أ: 0, ا: 0, a: 0,
+        ب: 1, b: 1,
+        ج: 2, c: 2,
+        د: 3, d: 3,
+        'هـ': 4, ه: 4, e: 4,
+        و: 5, f: 5,
       };
+      const optsHaveDigits = q.options.some((opt: string) => /\d/.test(normalizeArabicCompareServer(opt)));
+      if (!optsHaveDigits && /^[1-6]$/.test(cleanLetter)) {
+        const idx = parseInt(cleanLetter, 10) - 1;
+        if (q.options[idx]) return q.options[idx];
+      }
       if (cleanLetter in letterMap && q.options[letterMap[cleanLetter]]) {
         return q.options[letterMap[cleanLetter]];
       }
-      const strippedPrefix = sansLabel.replace(/^[\(\[]?\s*[أابجدهوa-fA-F1-6]\s*[\)\.\-\:\/\]]\s*/, '').trim();
-      const normStripped = normalizeArabicCompareServer(strippedPrefix);
-      const exactMatch = q.options.find((opt: string) => normalizeArabicCompareServer(opt) === normStripped);
-      if (exactMatch) return exactMatch;
-      const partialMatch = q.options.find((opt: string) => {
-        const nOpt = normalizeArabicCompareServer(opt);
+
+      // 3. Unique substring inclusion match
+      const partialMatches = q.options.filter((opt: string) => {
+        const nOpt = normalizeArabicCompareServer(stripOptPrefix(opt));
         return nOpt.length >= 2 && normStripped.length >= 2 && (nOpt.includes(normStripped) || normStripped.includes(nOpt));
       });
-      if (partialMatch) return partialMatch;
+      if (partialMatches.length === 1) return partialMatches[0];
 
-      // Token-overlap fuzzy match against q.options so minor punctuation/phrasing differences still bind to the exact option
-      const ansTokens = new Set(normStripped.split(/\s+/).filter((t) => t.length >= 2));
+      // 4. Token-overlap fuzzy match against q.options
+      const ansTokens = new Set(normStripped.split(/\s+/).filter((t) => t.length >= 1));
       if (ansTokens.size > 0) {
         let bestOpt = '';
         let bestScore = 0;
         let secondScore = 0;
         for (const opt of q.options) {
-          const optTokens = normalizeArabicCompareServer(opt).split(/\s+/).filter((t) => t.length >= 2);
+          const optTokens = normalizeArabicCompareServer(stripOptPrefix(opt)).split(/\s+/).filter((t) => t.length >= 1);
           if (optTokens.length === 0) continue;
           const overlap = optTokens.filter((t) => ansTokens.has(t)).length;
           const score = overlap / Math.max(ansTokens.size, optTokens.length);
@@ -2231,7 +2342,7 @@ async function startServer() {
         }
       }
 
-      const embeddedLetter = sansLabel.match(/^[\s]*(?:الخيار|حرف|الحرف)?\s*[\(\[]?\s*([أابجدهوa-fA-F1-6])\s*[\)\]]?$/i);
+      const embeddedLetter = sansLabel.match(/^[\s]*(?:الخيار|حرف|الحرف)?\s*[\(\[]?\s*([أابجدهوa-fA-F])\s*[\)\]]?$/i);
       if (embeddedLetter) {
         const key = embeddedLetter[1].toLowerCase();
         if (key in letterMap && q.options[letterMap[key]]) {
