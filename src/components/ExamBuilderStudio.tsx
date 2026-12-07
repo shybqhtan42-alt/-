@@ -342,22 +342,24 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   ): Promise<{ isStaticHost: boolean; data: any }> => {
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const raw = await res.text().catch(() => '');
+    const trimmed = raw.trim();
     const looksHtml =
       contentType.includes('text/html') ||
-      raw.trimStart().startsWith('<!') ||
-      raw.trimStart().startsWith('<html');
+      trimmed.startsWith('<!') ||
+      trimmed.startsWith('<html');
 
-    if (res.status === 404 || res.status === 405 || looksHtml) {
+    if (trimmed && (trimmed.startsWith('{') || trimmed.startsWith('[') || contentType.includes('application/json'))) {
+      try {
+        return { isStaticHost: false, data: JSON.parse(trimmed) };
+      } catch {
+        // fall through on truncated JSON
+      }
+    }
+
+    if (looksHtml || res.status === 404 || res.status === 405) {
       return { isStaticHost: true, data: null };
     }
-    if (!raw.trim()) {
-      return { isStaticHost: res.status >= 400 && res.status !== 401 && res.status !== 500, data: null };
-    }
-    try {
-      return { isStaticHost: false, data: JSON.parse(raw) };
-    } catch {
-      return { isStaticHost: false, data: null };
-    }
+    return { isStaticHost: false, data: null };
   };
 
   const enqueueBankSave = (bankToSave: ExamQuestionBank, extraDeletedQuestionIds?: string[]): Promise<boolean> => {
@@ -977,113 +979,126 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
           upsertExtractedBankState(latestBank);
 
-          if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
-          // Run deterministic chunks 2-at-a-time in parallel for ultra-fast extraction!
-          let completedCount = 0;
-          const concurrency = 2;
-          for (let startIdx = 0; startIdx < stepTotal && !cancelExtractionRef.current; startIdx += concurrency) {
-            const batchIndices = Array.from(
-              { length: Math.min(concurrency, stepTotal - startIdx) },
-              (_, k) => startIdx + k
-            );
+          const callExtractBatchWithRetry = async (
+            bIdx?: number
+          ): Promise<{ batchRes: Response; batchParsed: { isStaticHost: boolean; data: any } }> => {
+            const maxAttempts = 3;
+            let lastBatchRes: Response | null = null;
+            let lastParsed: { isStaticHost: boolean; data: any } = { isStaticHost: false, data: null };
 
-            setExtractProgress({
-              stepCurrent: completedCount,
-              stepTotal,
-              totalExtracted: latestBank.questions?.length || 0,
-              bankId: newBankId,
-              statusLabel: `الذكاء الاصطناعي يستخرج الدفعات السريعة (${completedCount + 1} من ${stepTotal})...`,
-            });
-
-            const responses = await Promise.all(
-              batchIndices.map(async (bIdx) => {
+            for (let attempt = 0; attempt < maxAttempts; attempt++) {
+              try {
                 const batchRes = await fetch('/api/exams/extract-next-batch', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
                     'x-manager-code': managerCode,
                   },
-                  body: JSON.stringify({ jobId, batchIndex: bIdx }),
+                  body: JSON.stringify(
+                    typeof bIdx === 'number' ? { jobId, batchIndex: bIdx } : { jobId }
+                  ),
                 });
                 const batchParsed = await safeReadJsonResponse(batchRes);
-                return { batchRes, batchParsed };
-              })
-            );
+                lastBatchRes = batchRes;
+                lastParsed = batchParsed;
 
-            for (const { batchRes, batchParsed } of responses) {
-              if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
-                throw new Error(
-                  batchParsed.data?.error ||
-                    `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
-                );
+                if (batchRes.ok && !batchParsed.isStaticHost && batchParsed.data) {
+                  return { batchRes, batchParsed };
+                }
+
+                const errMsg = String(batchParsed.data?.error || '');
+                const nonRetryable =
+                  batchRes.status === 401 ||
+                  batchRes.status === 403 ||
+                  batchRes.status === 404 ||
+                  batchRes.status === 410 ||
+                  errMsg.includes('الحصة اليومية') ||
+                  errMsg.includes('مفتاح');
+
+                if (nonRetryable) {
+                  break;
+                }
+              } catch {
+                // Transient network failure; retry below
               }
-              latestBank = batchParsed.data.bank;
-              completedCount = Number(batchParsed.data.stepCurrent || completedCount + 1);
-              stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+
+              if (attempt < maxAttempts - 1 && !cancelExtractionRef.current) {
+                await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+              }
             }
 
-            upsertExtractedBankState(latestBank);
-
-            setExtractProgress({
-              stepCurrent: completedCount,
-              stepTotal,
-              totalExtracted: latestBank.questions?.length || 0,
-              bankId: newBankId,
-              statusLabel:
-                completedCount < stepTotal
-                  ? `تم استخراج وتصنيف ${latestBank.questions?.length || 0} سؤالاً...`
-                  : `اكتمل استخراج جميع الأسئلة (${latestBank.questions?.length || 0} سؤالاً)!`,
-            });
-          }
-        } else {
-          // Iterative continuation loop (for single chunk or scanned PDF)
-          let hasMore = true;
-          let stepCurrent = 0;
-
-          while (hasMore && !cancelExtractionRef.current) {
-            setExtractProgress({
-              stepCurrent,
-              stepTotal,
-              totalExtracted: latestBank.questions?.length || 0,
-              bankId: newBankId,
-              statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
-            });
-
-            const batchRes = await fetch('/api/exams/extract-next-batch', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-manager-code': managerCode,
-              },
-              body: JSON.stringify({ jobId }),
-            });
-
-            const batchParsed = await safeReadJsonResponse(batchRes);
-            if (!batchRes.ok || batchParsed.isStaticHost || !batchParsed.data) {
+            if (!lastBatchRes || !lastBatchRes.ok || lastParsed.isStaticHost || !lastParsed.data) {
               throw new Error(
-                batchParsed.data?.error ||
+                lastParsed.data?.error ||
                   `توقفت العملية عند السؤال رقم ${latestBank.questions?.length || 0} وتم حفظ ما تم استخراجه.`
               );
             }
+            return { batchRes: lastBatchRes, batchParsed: lastParsed };
+          };
 
-            latestBank = batchParsed.data.bank;
-            hasMore = Boolean(batchParsed.data.hasMore);
-            stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
-            stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+          if ((mode === 'text_chunks' || mode === 'image_batches') && stepTotal > 1) {
+            // Sequential reliable batching (avoids concurrent 429 spikes and preserves every saved question)
+            let completedCount = 0;
+            for (let bIdx = 0; bIdx < stepTotal && !cancelExtractionRef.current; bIdx++) {
+              setExtractProgress({
+                stepCurrent: completedCount,
+                stepTotal,
+                totalExtracted: latestBank.questions?.length || 0,
+                bankId: newBankId,
+                statusLabel: `الذكاء الاصطناعي يستخرج الدفعة (${completedCount + 1} من ${stepTotal})...`,
+              });
 
-            upsertExtractedBankState(latestBank);
+              const { batchParsed } = await callExtractBatchWithRetry(bIdx);
+              latestBank = batchParsed.data.bank;
+              completedCount = Number(batchParsed.data.stepCurrent || completedCount + 1);
+              stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
 
-            setExtractProgress({
-              stepCurrent,
-              stepTotal,
-              totalExtracted: latestBank.questions?.length || 0,
-              bankId: newBankId,
-              statusLabel: hasMore
-                ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جارٍ إكمال البقية`
-                : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
-            });
+              upsertExtractedBankState(latestBank);
+
+              setExtractProgress({
+                stepCurrent: completedCount,
+                stepTotal,
+                totalExtracted: latestBank.questions?.length || 0,
+                bankId: newBankId,
+                statusLabel:
+                  completedCount < stepTotal
+                    ? `تم استخراج وتصنيف ${latestBank.questions?.length || 0} سؤالاً...`
+                    : `اكتمل استخراج جميع الأسئلة (${latestBank.questions?.length || 0} سؤالاً)!`,
+              });
+            }
+          } else {
+            // Iterative continuation loop (for single chunk or PDF)
+            let hasMore = true;
+            let stepCurrent = 0;
+
+            while (hasMore && !cancelExtractionRef.current) {
+              setExtractProgress({
+                stepCurrent,
+                stepTotal,
+                totalExtracted: latestBank.questions?.length || 0,
+                bankId: newBankId,
+                statusLabel: `الذكاء الاصطناعي يستخرج الدفعة ${stepCurrent + 1} من ${stepTotal}... (تم حفظ ${latestBank.questions?.length || 0} سؤالاً حتى الآن)`,
+              });
+
+              const { batchParsed } = await callExtractBatchWithRetry();
+              latestBank = batchParsed.data.bank;
+              hasMore = Boolean(batchParsed.data.hasMore);
+              stepCurrent = Number(batchParsed.data.stepCurrent || stepCurrent + 1);
+              stepTotal = Number(batchParsed.data.stepTotal || stepTotal);
+
+              upsertExtractedBankState(latestBank);
+
+              setExtractProgress({
+                stepCurrent,
+                stepTotal,
+                totalExtracted: latestBank.questions?.length || 0,
+                bankId: newBankId,
+                statusLabel: hasMore
+                  ? `تم استخراج ${latestBank.questions?.length || 0} سؤالاً... جارٍ إكمال البقية`
+                  : `اكتمل استخراج جميع الأسئلة بنجاح (${latestBank.questions?.length || 0} سؤالاً)!`,
+              });
+            }
           }
-        }
         }
       }
 

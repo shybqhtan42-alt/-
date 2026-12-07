@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796665708639,
+    "lastUpdatedTimestamp": 1796671344967,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -158,13 +158,15 @@
   ],
   "deletedExamBankIds": [
     "bank_1796484509286_nhoqh",
-    "bank_1796513601569_51x42"
+    "bank_1796513601569_51x42",
+    "bank_1796671111502_85tsh",
+    "bank_1796671261870_qfpio"
   ],
   "deletedExamQuestionIds": [
     "q_1796484509294_1_7g3i"
   ],
-  "version": 68,
-  "lastUpdated": "2026-12-07T17:48:28.638Z",
-  "lastUpdatedTimestamp": 1796665708639,
+  "version": 75,
+  "lastUpdated": "2026-12-07T19:22:24.967Z",
+  "lastUpdatedTimestamp": 1796671344967,
   "isManagerConfigured": true
 }

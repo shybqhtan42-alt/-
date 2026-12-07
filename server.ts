@@ -3010,9 +3010,55 @@ async function startServer() {
     return { updatedQuestions: questions, matchedCount: 0 };
   };
 
+  const examAiModelCooldownUntil = new Map<string, number>();
+
+  const parseExamAiJsonSafe = (rawText: string): { questions: any[]; hasMore: boolean; lastQuestionSnippet?: string } => {
+    const cleaned = (rawText || '')
+      .replace(/^```json\s*/i, '')
+      .replace(/^```\s*/i, '')
+      .replace(/```$/i, '')
+      .trim();
+
+    if (!cleaned) {
+      return { questions: [], hasMore: false };
+    }
+
+    try {
+      const parsed = JSON.parse(cleaned);
+      return {
+        questions: Array.isArray(parsed?.questions) ? parsed.questions : [],
+        hasMore: Boolean(parsed?.hasMore),
+        lastQuestionSnippet: typeof parsed?.lastQuestionSnippet === 'string' ? parsed.lastQuestionSnippet : undefined,
+      };
+    } catch {
+      // Salvage partial valid question objects if output JSON was truncated mid-stream
+      let cursor = cleaned.length;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const lastBrace = cleaned.lastIndexOf('}', cursor - 1);
+        if (lastBrace <= 0) break;
+        const candidateSlice = cleaned.slice(0, lastBrace + 1).replace(/,\s*$/, '');
+        try {
+          const recovered = JSON.parse(`${candidateSlice}],"hasMore":true}`);
+          if (Array.isArray(recovered?.questions) && recovered.questions.length > 0) {
+            return {
+              questions: recovered.questions,
+              hasMore: true,
+              lastQuestionSnippet:
+                typeof recovered?.lastQuestionSnippet === 'string' ? recovered.lastQuestionSnippet : undefined,
+            };
+          }
+        } catch {
+          // try an earlier closing brace
+        }
+        cursor = lastBrace;
+      }
+      return { questions: [], hasMore: false };
+    }
+  };
+
   /**
-   * Calls Gemini using primary 'gemini-4-hydrogen' (with ThinkingLevel.LOW) and automatically
-   * falls back to 'gemini-3.1-flash-lite' on transient 503/429 capacity errors so extraction and solving never stall.
+   * Calls Gemini using primary 'gemini-4-hydrogen' (fast-fail on quota/cooldown) and
+   * resiliently falls back to 'gemini-3.1-flash-lite' with per-attempt timeout so extraction never hangs or stalls.
    */
   const generateExamAiContentWithFallback = async (
     ai: GoogleGenAI,
@@ -3020,16 +3066,25 @@ async function startServer() {
       contents: any;
       systemInstruction?: string;
       responseSchema: any;
+      timeoutMs?: number;
     }
   ) => {
     const modelPlans: Array<{ model: string; useThinkingLow: boolean; attempts: number }> = [
-      { model: 'gemini-4-hydrogen', useThinkingLow: true, attempts: 2 },
-      { model: 'gemini-3.1-flash-lite', useThinkingLow: false, attempts: 2 },
+      { model: 'gemini-4-hydrogen', useThinkingLow: true, attempts: 1 },
+      { model: 'gemini-3.1-flash-lite', useThinkingLow: false, attempts: 3 },
     ];
 
+    const perAttemptTimeoutMs = opts.timeoutMs ?? 38000;
     let lastErr: any;
+
     for (const plan of modelPlans) {
+      const cooldownUntil = examAiModelCooldownUntil.get(plan.model) || 0;
+      if (Date.now() < cooldownUntil) {
+        continue;
+      }
+
       for (let attempt = 0; attempt < plan.attempts; attempt++) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
         try {
           const configObj: any = {
             responseMimeType: 'application/json',
@@ -3041,32 +3096,64 @@ async function startServer() {
           if (plan.useThinkingLow) {
             configObj.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
           }
-          return await ai.models.generateContent({
+
+          const generatePromise = ai.models.generateContent({
             model: plan.model,
             contents: opts.contents,
             config: configObj,
           });
+
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`AI_TIMEOUT_${perAttemptTimeoutMs}MS`));
+            }, perAttemptTimeoutMs);
+          });
+
+          return await Promise.race([generatePromise, timeoutPromise]);
         } catch (err: any) {
           lastErr = err;
           const msg = String(err?.message || err || '');
-          const retryable =
-            msg.includes('503') ||
-            msg.includes('UNAVAILABLE') ||
-            msg.includes('429') ||
-            msg.includes('RESOURCE_EXHAUSTED') ||
+          const isDailyOrMissingModel =
+            msg.includes('PerDay') ||
+            msg.includes('GenerateRequestsPerDay') ||
+            msg.includes('limit: 0') ||
+            msg.includes('limit: 20') ||
             msg.includes('NOT_FOUND') ||
             msg.includes('404');
+
+          const isQuota429 = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+          const retryable =
+            isDailyOrMissingModel ||
+            isQuota429 ||
+            msg.includes('503') ||
+            msg.includes('UNAVAILABLE') ||
+            msg.includes('AI_TIMEOUT_') ||
+            msg.includes('ECONNRESET') ||
+            msg.includes('ETIMEDOUT') ||
+            msg.includes('fetch failed');
+
           console.error(`Exam AI call failed [${plan.model}] attempt ${attempt + 1}:`, msg.slice(0, 220));
+
+          if (isDailyOrMissingModel) {
+            // Put exhausted/unavailable model on 30-min cooldown and fail over immediately
+            examAiModelCooldownUntil.set(plan.model, Date.now() + 30 * 60 * 1000);
+            break;
+          }
+
           if (!retryable) {
             throw err;
           }
+
           if (attempt < plan.attempts - 1) {
-            await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+            const backoffMs = isQuota429 ? 1200 * (attempt + 1) : 650 * (attempt + 1);
+            await new Promise((r) => setTimeout(r, backoffMs));
           }
+        } finally {
+          if (timer) clearTimeout(timer);
         }
       }
     }
-    throw lastErr;
+    throw lastErr || new Error('503 AI fallback exhausted');
   };
 
   interface ExamExtractionJob {
@@ -3076,10 +3163,12 @@ async function startServer() {
     mode: 'text_chunks' | 'file_iterative' | 'image_batches';
     textChunks?: string[];
     files?: Array<{ mimeType: string; base64Data: string; fileName: string }>;
+    uploadedFileParts?: Array<{ fileUri: string; mimeType: string; fileName?: string }>;
     nextIndex: number;
     completedSteps: number;
     totalStepsEstimated: number;
     lastQuestionHint: string;
+    recentPrompts: string[];
     consecutiveEmpty: number;
     seenPrompts: Set<string>;
     createdAt: number;
@@ -3420,7 +3509,7 @@ async function startServer() {
       const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
       if (combinedExtractedText && nonTextBinaryFiles.length === 0) {
-        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 6500);
+        const textChunks = splitExamTextIntoChunks(combinedExtractedText, 2600);
         examExtractionJobs.set(jobId, {
           jobId,
           bankId: bank.id,
@@ -3431,6 +3520,7 @@ async function startServer() {
           completedSteps: 0,
           totalStepsEstimated: Math.max(1, textChunks.length),
           lastQuestionHint: '',
+          recentPrompts: [],
           consecutiveEmpty: 0,
           seenPrompts,
           createdAt: now,
@@ -3458,6 +3548,7 @@ async function startServer() {
           completedSteps: 0,
           totalStepsEstimated: totalSteps,
           lastQuestionHint: '',
+          recentPrompts: [],
           consecutiveEmpty: 0,
           seenPrompts,
           createdAt: now,
@@ -3472,20 +3563,21 @@ async function startServer() {
         });
       }
 
-      // PDF iterative continuation mode (30 questions per batch for fast, 503-free verbatim accuracy)
+      // PDF iterative continuation mode (16 questions per batch for fast, timeout-free verbatim accuracy)
       const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
-      const estimatedPdfBatches = Math.max(1, Math.min(12, Math.ceil(pdfSizeMb * 2.5) + 1));
+      const estimatedPdfBatches = Math.max(2, Math.min(18, Math.ceil(pdfSizeMb * 3) + 2));
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
         pendingBank: isAppending ? undefined : bank,
         mode: 'file_iterative',
-        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 6500) : undefined,
+        textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 2600) : undefined,
         files: nonTextBinaryFiles,
         nextIndex: 0,
         completedSteps: 0,
         totalStepsEstimated: estimatedPdfBatches,
         lastQuestionHint: '',
+        recentPrompts: [],
         consecutiveEmpty: 0,
         seenPrompts,
         createdAt: now,
@@ -3576,7 +3668,7 @@ async function startServer() {
                   description: 'رقم السؤال الأصلي في الملف إن وُجد',
                 },
               },
-              required: ['questionType', 'prompt', 'correctAnswer'],
+              required: ['questionType', 'prompt'],
             },
           },
           hasMore: {
@@ -3602,8 +3694,8 @@ async function startServer() {
    - word_bank: أسئلة اختيار الكلمة من القوسين أو صندوق الكلمات (ضع الكلمات في options).
    - ordering: أسئلة الترتيب.
    - essay: الأسئلة المقالية (عرف، علل، اذكر، اشرح، قارن، وضح، مسألة، المصطلح العلمي، أجب).
-3. حقل correctAnswer إلزامي:
-   - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية.
+3. حقل correctAnswer:
+   - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية مختصرة.
    - في mcq اكتب نص الخيار الصحيح حرفياً كما في options، وفي true_false اكتب "صح" أو "خطأ" فقط.
 4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، وتابع استخراج أقسام الصح والخطأ والمقالي والمزاوجة والفراغ حتى آخر صفحة في الملف.
 5. استخرج جميع الأسئلة والفقرات بما فيها الكلمات الصغيرة والفقرات القصيرة جداً (من كلمة واحدة أو حرفين مثل: لم، لن، ما، ذا، من، كم...) والخطوط الصغيرة دون إغفال أو حذف أي عنصر.`;
@@ -3641,14 +3733,56 @@ async function startServer() {
         contentsPayload = { parts };
         hasMoreDeterministic = true;
       } else {
-        const parts: any[] = (job.files || []).map((f) => ({
-          inlineData: { mimeType: f.mimeType, data: f.base64Data },
-        }));
+        // Upload large PDFs (> 1 MB) once via Gemini File API so subsequent batches don't re-upload megabytes
+        if (!job.uploadedFileParts && Array.isArray(job.files) && job.files.length > 0) {
+          const totalBytes = job.files.reduce((acc, f) => acc + Math.floor((f.base64Data.length * 3) / 4), 0);
+          if (totalBytes > 1024 * 1024) {
+            try {
+              const uploadedParts: Array<{ fileUri: string; mimeType: string; fileName?: string }> = [];
+              for (const f of job.files) {
+                const buf = Buffer.from(f.base64Data, 'base64');
+                const blob = new Blob([buf], { type: f.mimeType || 'application/pdf' });
+                const upRes = await ai.files.upload({
+                  file: blob,
+                  config: { mimeType: f.mimeType || 'application/pdf', displayName: f.fileName || 'exam.pdf' },
+                });
+                if (upRes?.uri && (!upRes.state || upRes.state === 'ACTIVE')) {
+                  uploadedParts.push({
+                    fileUri: upRes.uri,
+                    mimeType: f.mimeType || 'application/pdf',
+                    fileName: upRes.name,
+                  });
+                } else {
+                  uploadedParts.length = 0;
+                  break;
+                }
+              }
+              if (uploadedParts.length === job.files.length) {
+                job.uploadedFileParts = uploadedParts;
+              }
+            } catch (uploadErr) {
+              console.warn('Gemini File API upload skipped, falling back to inlineData:', (uploadErr as any)?.message || uploadErr);
+            }
+          }
+        }
+
+        const parts: any[] = job.uploadedFileParts && job.uploadedFileParts.length > 0
+          ? job.uploadedFileParts.map((u) => ({
+              fileData: { fileUri: u.fileUri, mimeType: u.mimeType },
+            }))
+          : (job.files || []).map((f) => ({
+              inlineData: { mimeType: f.mimeType, data: f.base64Data },
+            }));
+
         const isFirst = job.nextIndex === 0;
+        const recentContext =
+          job.recentPrompts.length > 0
+            ? `\nآخر أسئلة تم استخراجها بالفعل (تجاوزها ولا تكررها): ${job.recentPrompts.map((p) => `«${p}»`).join(' ، ')}`
+            : '';
         const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 45 سؤالاً بالترتيب بجميع أنواعها (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة مع تصنيف كل سؤال في مكانه الصحيح وإجابته الصحيحة. تنبيه مهم: لا تتوقف عند نهاية أسئلة الاختيار من متعدد إذا كان بعدها أقسام أخرى (صح وخطأ أو مقالي أو غيرها)؛ اجعل hasMore = false فقط عند انتهاء آخر سؤال في آخر صفحة من الملف.`
-          : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 45 سؤالاً بجميع أنواعها: اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة دون تكرار. لا تجعل hasMore = false إلا بعد انتهاء آخر سؤال في آخر صفحة من الملف.`;
+          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 16 سؤالاً بالترتيب فقط بجميع أنواعها (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة مع تصنيف كل سؤال في مكانه الصحيح وإجابته الصحيحة. إذا كان يوجد أسئلة أخرى بعد السؤال السادس عشر فاجعل hasMore = true، واجعل hasMore = false فقط عند انتهاء آخر سؤال في آخر صفحة من الملف.`
+          : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».${recentContext}
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 16 سؤالاً فقط بجميع أنواعها: اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة دون تكرار. لا تجعل hasMore = false إلا بعد انتهاء آخر سؤال في آخر صفحة من الملف.`;
         parts.push({ text: batchPrompt });
         contentsPayload = { parts };
         job.nextIndex += 1;
@@ -3660,26 +3794,7 @@ async function startServer() {
         responseSchema,
       });
 
-      const rawJson = (aiRes.text || '{"questions":[],"hasMore":false}')
-        .replace(/^```json\s*/i, '')
-        .replace(/```$/i, '')
-        .trim();
-
-      let parsed: any = { questions: [], hasMore: false };
-      try {
-        parsed = JSON.parse(rawJson);
-      } catch {
-        const lastObjEnd = rawJson.lastIndexOf('}');
-        if (lastObjEnd > 0) {
-          try {
-            const recovered = rawJson.slice(0, lastObjEnd + 1) + '],"hasMore":true}';
-            parsed = JSON.parse(recovered);
-          } catch {
-            parsed = { questions: [], hasMore: false };
-          }
-        }
-      }
-
+      const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[],"hasMore":false}');
       const incoming = Array.isArray(parsed.questions) ? parsed.questions : [];
       const newlyAdded: any[] = [];
 
@@ -3708,6 +3823,7 @@ async function startServer() {
         job.consecutiveEmpty = 0;
         const lastQ = newlyAdded[newlyAdded.length - 1];
         job.lastQuestionHint = String(parsed.lastQuestionSnippet || lastQ.prompt).slice(0, 140);
+        job.recentPrompts = newlyAdded.slice(-3).map((q) => String(q.prompt).slice(0, 80));
       } else {
         job.consecutiveEmpty += 1;
       }
@@ -3716,8 +3832,8 @@ async function startServer() {
       if (hasMoreDeterministic !== null) {
         hasMore = job.completedSteps < job.totalStepsEstimated;
       } else {
-        const maxPdfBatches = 16;
-        hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 2 && job.nextIndex < maxPdfBatches;
+        const maxPdfBatches = 30;
+        hasMore = Boolean(parsed.hasMore) && job.consecutiveEmpty < 3 && job.nextIndex < maxPdfBatches;
       }
 
       const activeBankRef = db.examBanks.find((b: any) => b.id === bank.id) || bank;
@@ -3736,6 +3852,13 @@ async function startServer() {
       }
 
       if (!hasMore) {
+        if (Array.isArray(job.uploadedFileParts)) {
+          for (const u of job.uploadedFileParts) {
+            if (u.fileName) {
+              ai.files.delete({ name: u.fileName }).catch(() => {});
+            }
+          }
+        }
         examExtractionJobs.delete(job.jobId);
       }
 
