@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796671344967,
+    "lastUpdatedTimestamp": 1796672175413,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -150,7 +150,26 @@
       "isExclusive": false
     }
   ],
-  "examBanks": [],
+  "examBanks": [
+    {
+      "id": "bank_1796672145591_gxol1",
+      "title": "TEST_REV_PDF",
+      "grade": "ثاني متوسط",
+      "subject": "الاجتماعيات",
+      "sourceFileName": "reversed.pdf",
+      "createdAt": "2026-12-07T19:35:45.591Z",
+      "updatedAt": "2026-12-07T19:35:45.592Z",
+      "questions": [
+        {
+          "id": "q_1796672145592_0_u4jg",
+          "questionType": "essay",
+          "prompt": "ûäã òç íÌ3 1- ð ßíß ôaíÌ3ß ßíß 3ô3 ã ãË ñ òß",
+          "correctAnswer": ""
+        }
+      ],
+      "extractionComplete": true
+    }
+  ],
   "deletedSummaryIds": [],
   "deletedStudentIds": [
     "std-1793564992227-1ics",
@@ -160,13 +179,14 @@
     "bank_1796484509286_nhoqh",
     "bank_1796513601569_51x42",
     "bank_1796671111502_85tsh",
-    "bank_1796671261870_qfpio"
+    "bank_1796671261870_qfpio",
+    "bank_1796672145711_5xzo3"
   ],
   "deletedExamQuestionIds": [
     "q_1796484509294_1_7g3i"
   ],
-  "version": 75,
-  "lastUpdated": "2026-12-07T19:22:24.967Z",
-  "lastUpdatedTimestamp": 1796671344967,
+  "version": 82,
+  "lastUpdated": "2026-12-07T19:36:15.413Z",
+  "lastUpdatedTimestamp": 1796672175413,
   "isManagerConfigured": true
 }

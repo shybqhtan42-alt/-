@@ -342,14 +342,58 @@ export async function extractTextFromPdfFileBrowser(file: File): Promise<string>
       if (currentLine.trim()) lines.push(currentLine.trim());
     }
 
-    const joined = lines
+    const rawJoined = lines
       .join('\n')
-      .normalize('NFKC')
       .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
       .trim();
+
+    // Reject Arabic Presentation Forms (FE70-FEFC / FB50-FDFF) before NFKC because PDF visual glyph streams emit reversed/disconnected Arabic
+    const presentationFormMatches = rawJoined.match(/[\uFB50-\uFDFF\uFE70-\uFEFC]/g) || [];
+    const rawArabicLetters = (rawJoined.match(/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFC]/g) || []).length;
+    if (
+      presentationFormMatches.length >= 6 ||
+      (rawArabicLetters > 20 && presentationFormMatches.length / rawArabicLetters > 0.02)
+    ) {
+      return '';
+    }
+
+    const joined = rawJoined.normalize('NFKC').trim();
     if (!joined || isGarbageExtractedText(joined)) {
       return '';
     }
+
+    const tokens = joined.split(/\s+/).filter(Boolean);
+    const nonWs = joined.replace(/\s+/g, '');
+    const arabicCount = (nonWs.match(/[\u0600-\u06FF]/g) || []).length;
+
+    // Reject spaced single Arabic letters (تباعد حروف)
+    const spacedArabicRuns = joined.match(/(?:^|\s)[\u0621-\u064A](?:\s+[\u0621-\u064A]){2,}(?=\s|$)/g) || [];
+    const arabicWordTokens = tokens.filter((t) => /^[\u0621-\u064A\u064B-\u065F]+$/.test(t));
+    const singleLetterArabicTokens = arabicWordTokens.filter((t) => t.length === 1);
+    if (
+      spacedArabicRuns.length >= 3 ||
+      (arabicWordTokens.length >= 16 && singleLetterArabicTokens.length / arabicWordTokens.length > 0.25)
+    ) {
+      return '';
+    }
+
+    // Reject visually reversed RTL Arabic lines
+    if (arabicCount >= 20) {
+      const reversedHints = (
+        joined.match(
+          /(?:^|\s)(?:يف|نم|ىلع|ىلإ|ىلا|ام|وه|يه|لاؤسلا|ةباجإلا|ةباجالا|رتخا|ححص|أطخ|اطخ|ةلودلا|ةيدوعسلا|ىلوألا|ىلولا|مامإلا|مامالا|زيزعلادبع|دمحم|دوعس|ماع|ىتم|نيب)(?=\s|$)/g
+        ) || []
+      ).length;
+      const forwardHints = (
+        joined.match(
+          /(?:^|\s)(?:في|من|على|إلى|الى|ما|هو|هي|السؤال|الإجابة|الاجابة|اختر|صح|خطأ|خطا|الدولة|السعودية|الأولى|الاولى|الإمام|الامام|عبدالعزيز|محمد|سعود|عام|متى|بين)(?=\s|$)/g
+        ) || []
+      ).length;
+      if (reversedHints >= 3 && reversedHints >= Math.max(3, Math.floor(forwardHints * 0.6))) {
+        return '';
+      }
+    }
+
     return joined;
   } catch (err) {
     console.warn('Browser PDF extraction error:', err);

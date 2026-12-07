@@ -2229,11 +2229,22 @@ async function startServer() {
         if (currentLine.trim()) lines.push(currentLine.trim());
       }
 
-      const joined = lines
+      const rawJoined = lines
         .join('\n')
-        .normalize('NFKC')
         .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '')
         .trim();
+
+      // Reject Arabic Presentation Forms (FE70-FEFC / FB50-FDFF) before NFKC because PDF visual glyph streams emit reversed/disconnected Arabic
+      const presentationFormMatches = rawJoined.match(/[\uFB50-\uFDFF\uFE70-\uFEFC]/g) || [];
+      const rawArabicLetters = (rawJoined.match(/[\u0600-\u06FF\uFB50-\uFDFF\uFE70-\uFEFC]/g) || []).length;
+      if (
+        presentationFormMatches.length >= 6 ||
+        (rawArabicLetters > 20 && presentationFormMatches.length / rawArabicLetters > 0.02)
+      ) {
+        return '';
+      }
+
+      const joined = rawJoined.normalize('NFKC').trim();
 
       // Reject Identity-H encoded glyph gibberish streams (e.g. "Q@<y+3;U_l7u!pW%kZ") while keeping short-word PDFs
       const nonWs = joined.replace(/\s+/g, '');
@@ -2250,10 +2261,48 @@ async function startServer() {
       if (tokens.length > 0 && gibberishTokens / tokens.length > 0.14) return '';
       if (weirdSymbols / nonWs.length > 0.08 && arabicCount / nonWs.length < 0.35) return '';
 
+      // Reject spaced single Arabic letters (تباعد حروف مثل: "ب ا ل ق ص ي م" أو "ع ب د ال ع ز ي ز")
+      const spacedArabicRuns = joined.match(/(?:^|\s)[\u0621-\u064A](?:\s+[\u0621-\u064A]){2,}(?=\s|$)/g) || [];
+      const arabicWordTokens = tokens.filter((t) => /^[\u0621-\u064A\u064B-\u065F]+$/.test(t));
+      const singleLetterArabicTokens = arabicWordTokens.filter((t) => t.length === 1);
+      if (
+        spacedArabicRuns.length >= 3 ||
+        (arabicWordTokens.length >= 16 && singleLetterArabicTokens.length / arabicWordTokens.length > 0.25)
+      ) {
+        return '';
+      }
+
+      // Reject visually reversed RTL Arabic lines (e.g. "ى لوألا ةيدوعسلا ةلودلا سيسأت مت ماع يأ يف")
+      if (arabicCount >= 20) {
+        const reversedHints = (
+          joined.match(
+            /(?:^|\s)(?:يف|نم|ىلع|ىلإ|ىلا|ام|وه|يه|لاؤسلا|ةباجإلا|ةباجالا|رتخا|ححص|أطخ|اطخ|ةلودلا|ةيدوعسلا|ىلوألا|ىلولا|مامإلا|مامالا|زيزعلادبع|دمحم|دوعس|ماع|ىتم|نيب)(?=\s|$)/g
+          ) || []
+        ).length;
+        const forwardHints = (
+          joined.match(
+            /(?:^|\s)(?:في|من|على|إلى|الى|ما|هو|هي|السؤال|الإجابة|الاجابة|اختر|صح|خطأ|خطا|الدولة|السعودية|الأولى|الاولى|الإمام|الامام|عبدالعزيز|محمد|سعود|عام|متى|بين)(?=\s|$)/g
+          ) || []
+        ).length;
+        if (reversedHints >= 3 && reversedHints >= Math.max(3, Math.floor(forwardHints * 0.6))) {
+          return '';
+        }
+      }
+
       const meaningful = (joined.match(/[\u0600-\u06FFa-zA-Z0-9]/g) || []).length;
       return meaningful >= 4 ? joined : '';
     } catch {
       return '';
+    }
+  };
+
+  const countPdfPagesInBuffer = (buf: Buffer): number => {
+    try {
+      const latin1 = buf.toString('latin1');
+      const matches = latin1.match(/\/Type\s*\/Page(?!s)\b/g);
+      return matches ? matches.length : 0;
+    } catch {
+      return 0;
     }
   };
 
@@ -3164,6 +3213,8 @@ async function startServer() {
     textChunks?: string[];
     files?: Array<{ mimeType: string; base64Data: string; fileName: string }>;
     uploadedFileParts?: Array<{ fileUri: string; mimeType: string; fileName?: string }>;
+    pageRanges?: Array<{ startPage: number; endPage: number }>;
+    totalPages?: number;
     nextIndex: number;
     completedSteps: number;
     totalStepsEstimated: number;
@@ -3379,6 +3430,7 @@ async function startServer() {
 
       let combinedExtractedText = String(rawText || '').trim();
       const nonTextBinaryFiles: Array<{ mimeType: string; base64Data: string; fileName: string }> = [];
+      let detectedTotalPdfPages = 0;
 
       for (const f of uploadedFiles) {
         if (!f || !f.base64Data) continue;
@@ -3402,11 +3454,23 @@ async function startServer() {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${decoded}` : decoded;
           }
         } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
+          const pageCount = countPdfPagesInBuffer(buf);
           const pdfText = extractTextFromPdfBuffer(buf);
           const verbatimCount = pdfText ? parseExamQuestionsVerbatimServer(pdfText).length : 0;
-          if (pdfText && ((parseMode === 'verbatim' && verbatimCount > 0) || verbatimCount >= 5)) {
+          const hasEmbeddedImages = /\/Subtype\s*\/Image\b/.test(buf.toString('latin1'));
+          const lowTextForMultiPage = pageCount >= 2 && pdfText.length / pageCount < 220;
+
+          // Only use raw PDF text stream in explicit verbatim mode when PDF has clean, complete, non-image logical text;
+          // otherwise send the real PDF to Gemini Vision page-by-page so ALL questions, tables & Arabic letters render cleanly!
+          if (
+            parseMode === 'verbatim' &&
+            pdfText &&
+            verbatimCount > 0 &&
+            !(hasEmbeddedImages && lowTextForMultiPage)
+          ) {
             combinedExtractedText = combinedExtractedText ? `${combinedExtractedText}\n\n${pdfText}` : pdfText;
           } else {
+            detectedTotalPdfPages += pageCount;
             nonTextBinaryFiles.push({
               mimeType: 'application/pdf',
               base64Data: b64Clean,
@@ -3563,9 +3627,25 @@ async function startServer() {
         });
       }
 
-      // PDF iterative continuation mode (16 questions per batch for fast, timeout-free verbatim accuracy)
+      // PDF deterministic page-by-page extraction (1 page/batch for <= 12 pages, 2 pages/batch for > 12 pages)
+      const isSinglePdfJob =
+        nonTextBinaryFiles.length === 1 && nonTextBinaryFiles[0].mimeType === 'application/pdf';
+      const buildPageRanges = (totalPages: number): Array<{ startPage: number; endPage: number }> => {
+        const ranges: Array<{ startPage: number; endPage: number }> = [];
+        const step = totalPages <= 12 ? 1 : 2;
+        for (let p = 1; p <= totalPages; p += step) {
+          ranges.push({ startPage: p, endPage: Math.min(totalPages, p + step - 1) });
+        }
+        return ranges;
+      };
+
+      const initialPageRanges =
+        isSinglePdfJob && detectedTotalPdfPages >= 1 ? buildPageRanges(detectedTotalPdfPages) : undefined;
       const pdfSizeMb = nonTextBinaryFiles.reduce((sum, f) => sum + (f.base64Data.length * 0.75) / (1024 * 1024), 0);
-      const estimatedPdfBatches = Math.max(2, Math.min(18, Math.ceil(pdfSizeMb * 3) + 2));
+      const estimatedPdfBatches = initialPageRanges
+        ? initialPageRanges.length
+        : Math.max(2, Math.min(18, Math.ceil(pdfSizeMb * 3) + 2));
+
       examExtractionJobs.set(jobId, {
         jobId,
         bankId: bank.id,
@@ -3573,6 +3653,8 @@ async function startServer() {
         mode: 'file_iterative',
         textChunks: combinedExtractedText ? splitExamTextIntoChunks(combinedExtractedText, 2600) : undefined,
         files: nonTextBinaryFiles,
+        pageRanges: initialPageRanges,
+        totalPages: detectedTotalPdfPages > 0 ? detectedTotalPdfPages : undefined,
         nextIndex: 0,
         completedSteps: 0,
         totalStepsEstimated: estimatedPdfBatches,
@@ -3675,6 +3757,10 @@ async function startServer() {
             type: Type.BOOLEAN,
             description: 'هل لا تزال هناك أسئلة تالية في الملف لم تُستخرج في هذه الدفعة بعد؟',
           },
+          totalPagesInDocument: {
+            type: Type.INTEGER,
+            description: 'إجمالي عدد صفحات ملف PDF المرفق',
+          },
           lastQuestionSnippet: {
             type: Type.STRING,
             description: 'نص مختصر لآخر سؤال تم استخراجه في هذه الدفعة',
@@ -3685,7 +3771,7 @@ async function startServer() {
 
       const systemInstruction = `أنت نظام متخصص في نسخ واستخراج أسئلة الاختبارات المدرسية (${bank.subject} - ${bank.grade}) بدقة حرفية 100% من الملفات والنصوص العربية والإنجليزية.
 القواعد الصارمة:
-1. النسخ الحرفي التام: انقل نص كل سؤال (prompt) وجميع خياراته (options) حرفياً كلمة بكلمة بالضبط كما وردت في المصدر! يُمنع منعاً باتاً إعادة صياغة السؤال أو اختصاره أو تغيير ألفاظه أو دمجه مع غيره. احذف فقط رقم السؤال الخارجي في بداية السطر وأحرف الخيارات (أ/ب/ج/د).
+1. النسخ الحرفي التام وسلامة الحروف: انقل نص كل سؤال (prompt) وجميع خياراته (options) حرفياً كلمة بكلمة بالضبط كما تُقرأ بالعين في الملف! اكتب الكلمات العربية متصلة وسليمة الإملاء تماماً، ويُمنع منعاً باتاً تقطيع الكلمات إلى حروف متباعدة (مثل: ب ا ل ق ص ي م) أو قلب ترتيب الحروف والكلمات (مثل: ى لوألا ةيدوعسلا). احذف فقط رقم السؤال الخارجي في بداية السطر وأحرف الخيارات (أ/ب/ج/د).
 2. استخرج جميع أنواع الأسئلة الموجودة في الملف ولا تقتصر أبداً على الاختيار من متعدد! صنّف كل سؤال بدقة في نوعه الصحيح:
    - mcq: أسئلة الاختيار من متعدد فقط (ضع جميع الخيارات كاملة في options).
    - true_false: أسئلة الصواب والخطأ فقط (اترك options فارغة [] واكتب "صح" أو "خطأ" في correctAnswer).
@@ -3697,11 +3783,12 @@ async function startServer() {
 3. حقل correctAnswer:
    - إذا وُجدت الإجابة أو التظليل في الملف فانقلها بالضبط، وإلا فقم بحل السؤال بدقة علمية مختصرة.
    - في mcq اكتب نص الخيار الصحيح حرفياً كما في options، وفي true_false اكتب "صح" أو "خطأ" فقط.
-4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، وتابع استخراج أقسام الصح والخطأ والمقالي والمزاوجة والفراغ حتى آخر صفحة في الملف.
+4. لا تخترع أي سؤال من عندك أبداً — استخرج فقط الأسئلة الموجودة فعلياً في المصدر المرسل، ولا تترك أو تسقط أي سؤال في الجداول أو الأعمدة الجانبية أو نهاية الصفحات.
 5. استخرج جميع الأسئلة والفقرات بما فيها الكلمات الصغيرة والفقرات القصيرة جداً (من كلمة واحدة أو حرفين مثل: لم، لن، ما، ذا، من، كم...) والخطوط الصغيرة دون إغفال أو حذف أي عنصر.`;
 
       let contentsPayload: any;
       let hasMoreDeterministic: boolean | null = null;
+      let usedPageRangeBatch = false;
 
       if (job.mode === 'text_chunks' && job.textChunks) {
         const targetIdx = typeof batchIndex === 'number' ? batchIndex : job.nextIndex++;
@@ -3728,15 +3815,15 @@ async function startServer() {
           inlineData: { mimeType: f.mimeType, data: f.base64Data },
         }));
         parts.push({
-          text: 'استخرج جميع الأسئلة الموجودة في هذه الصور بجميع أنواعها (الاختيار من متعدد، صح وخطأ، مقالي، أكمل الفراغ، مزاوجة) حرفياً كلمة بكلمة مع وضع كل سؤال في نوعه الصحيح وإجاباته الصحيحة.',
+          text: 'اقرأ كل صورة بالكامل من الأعلى للأسفل واستخرج جميع الأسئلة الموجودة فيها بجميع أنواعها (الاختيار من متعدد، صح وخطأ، مقالي، أكمل الفراغ، مزاوجة) حرفياً كلمة بكلمة مع كتابة النص العربي متصلاً سليماً دون تباعد حروف أو قلب للكلمات.',
         });
         contentsPayload = { parts };
         hasMoreDeterministic = true;
       } else {
-        // Upload large PDFs (> 1 MB) once via Gemini File API so subsequent batches don't re-upload megabytes
+        // Upload PDFs once via Gemini File API so subsequent page batches run quickly without re-uploading bytes
         if (!job.uploadedFileParts && Array.isArray(job.files) && job.files.length > 0) {
           const totalBytes = job.files.reduce((acc, f) => acc + Math.floor((f.base64Data.length * 3) / 4), 0);
-          if (totalBytes > 1024 * 1024) {
+          if (totalBytes > 512 * 1024) {
             try {
               const uploadedParts: Array<{ fileUri: string; mimeType: string; fileName?: string }> = [];
               for (const f of job.files) {
@@ -3774,18 +3861,37 @@ async function startServer() {
               inlineData: { mimeType: f.mimeType, data: f.base64Data },
             }));
 
-        const isFirst = job.nextIndex === 0;
-        const recentContext =
-          job.recentPrompts.length > 0
-            ? `\nآخر أسئلة تم استخراجها بالفعل (تجاوزها ولا تكررها): ${job.recentPrompts.map((p) => `«${p}»`).join(' ، ')}`
-            : '';
-        const batchPrompt = isFirst
-          ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 16 سؤالاً بالترتيب فقط بجميع أنواعها (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة مع تصنيف كل سؤال في مكانه الصحيح وإجابته الصحيحة. إذا كان يوجد أسئلة أخرى بعد السؤال السادس عشر فاجعل hasMore = true، واجعل hasMore = false فقط عند انتهاء آخر سؤال في آخر صفحة من الملف.`
-          : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».${recentContext}
-استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 16 سؤالاً فقط بجميع أنواعها: اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة دون تكرار. لا تجعل hasMore = false إلا بعد انتهاء آخر سؤال في آخر صفحة من الملف.`;
-        parts.push({ text: batchPrompt });
-        contentsPayload = { parts };
-        job.nextIndex += 1;
+        if (job.pageRanges && job.pageRanges.length > 0 && job.nextIndex < job.pageRanges.length) {
+          const range = job.pageRanges[job.nextIndex];
+          const totalPages = job.totalPages || job.pageRanges[job.pageRanges.length - 1].endPage;
+          const pageLabel =
+            range.startPage === range.endPage
+              ? `الصفحة رقم ${range.startPage} فقط`
+              : `الصفحات من رقم ${range.startPage} إلى رقم ${range.endPage} فقط`;
+          parts.push({
+            text: `اقرأ ${pageLabel} (من أصل ${totalPages} صفحات) في الملف المرفق، واستخرج **جميع الأسئلة الموجودة في ${pageLabel} بالكامل من أولها إلى آخرها دون إسقاط أو ترك أي سؤال أو قسم** (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، صندوق الكلمات، ترتيب، مقالي...). اكتب النص العربي متصلاً وسليماً تماماً كما يُقرأ بالعين دون قلب أو تباعد حروف. لا تستخرج أسئلة من صفحات أخرى خارج هذا النطاق.`,
+          });
+          contentsPayload = { parts };
+          job.nextIndex += 1;
+          usedPageRangeBatch = true;
+          hasMoreDeterministic = true;
+        } else {
+          const isFirst = job.nextIndex === 0;
+          const isSinglePdfUnverifiedPages = isFirst && job.files?.length === 1 && !job.totalPages;
+          const recentContext =
+            job.recentPrompts.length > 0
+              ? `\nآخر أسئلة تم استخراجها بالفعل (تجاوزها ولا تكررها): ${job.recentPrompts.map((p) => `«${p}»`).join(' ، ')}`
+              : '';
+          const batchPrompt = isSinglePdfUnverifiedPages
+            ? `اقرأ الصفحة رقم 1 فقط من الملف المرفق واستخرج جميع الأسئلة الموجودة في الصفحة رقم 1 بالكامل دون استثناء أي سؤال، وأرجع أيضاً العدد الكلي لصفحات الملف في حقل totalPagesInDocument. اكتب النص العربي متصلاً وسليماً دون تباعد حروف أو قلب للكلمات.`
+            : isFirst
+            ? `هذه الدفعة الأولى: اقرأ الملف المرفق واستخرج أول 16 سؤالاً بالترتيب فقط بجميع أنواعها (اختيار من متعدد، صح وخطأ، مزاوجة، أكمل الفراغ، مقالي...) منسوخة حرفياً كلمة بكلمة دون تباعد حروف أو قلب كلمات. إذا كان يوجد أسئلة أخرى بعدها فاجعل hasMore = true، واجعل hasMore = false فقط عند انتهاء آخر سؤال في آخر صفحة من الملف.`
+            : `أكمل استخراج الأسئلة من الملف المرفق. الدفعة السابقة توقفت عند السؤال: «${job.lastQuestionHint}».${recentContext}
+استخرج الآن الدفعة التالية من الأسئلة التي تأتي مباشرة بعد ذلك السؤال (حتى 16 سؤالاً فقط بجميع أنواعها) منسوخة حرفياً كلمة بكلمة دون تكرار ودون تباعد حروف أو قلب كلمات. لا تجعل hasMore = false إلا بعد انتهاء آخر سؤال في آخر صفحة من الملف.`;
+          parts.push({ text: batchPrompt });
+          contentsPayload = { parts };
+          job.nextIndex += 1;
+        }
       }
 
       const aiRes = await generateExamAiContentWithFallback(ai, {
@@ -3794,7 +3900,31 @@ async function startServer() {
         responseSchema,
       });
 
-      const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[],"hasMore":false}');
+      const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[],"hasMore":false}') as {
+        questions: any[];
+        hasMore: boolean;
+        totalPagesInDocument?: number;
+        lastQuestionSnippet?: string;
+      };
+      // Also parse raw totalPagesInDocument if valid JSON
+      try {
+        const rawClean = (aiRes.text || '').replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+        const rawObj = JSON.parse(rawClean);
+        if (typeof rawObj?.totalPagesInDocument === 'number' && rawObj.totalPagesInDocument > 1 && !job.pageRanges) {
+          const tp = Math.min(40, Math.max(2, Math.floor(rawObj.totalPagesInDocument)));
+          const step = tp <= 12 ? 1 : 2;
+          const ranges: Array<{ startPage: number; endPage: number }> = [{ startPage: 1, endPage: 1 }];
+          for (let p = 2; p <= tp; p += step) {
+            ranges.push({ startPage: p, endPage: Math.min(tp, p + step - 1) });
+          }
+          job.pageRanges = ranges;
+          job.totalPages = tp;
+          job.totalStepsEstimated = ranges.length;
+          usedPageRangeBatch = true;
+          hasMoreDeterministic = true;
+        }
+      } catch {}
+
       const incoming = Array.isArray(parsed.questions) ? parsed.questions : [];
       const newlyAdded: any[] = [];
 
@@ -3829,7 +3959,10 @@ async function startServer() {
       }
 
       let hasMore = false;
-      if (hasMoreDeterministic !== null) {
+      if (usedPageRangeBatch && job.pageRanges) {
+        hasMore = job.completedSteps < job.pageRanges.length;
+        job.totalStepsEstimated = job.pageRanges.length;
+      } else if (hasMoreDeterministic !== null) {
         hasMore = job.completedSteps < job.totalStepsEstimated;
       } else {
         const maxPdfBatches = 30;
@@ -3841,13 +3974,6 @@ async function startServer() {
       activeBankRef.updatedAt = new Date().toISOString();
 
       if (db.examBanks.some((b: any) => b.id === bank.id)) {
-        if (!hasMore) {
-          activeBankRef.questions.sort((a: any, b: any) => {
-            const na = typeof a?.sourceNumber === 'number' ? a.sourceNumber : 999999;
-            const nb = typeof b?.sourceNumber === 'number' ? b.sourceNumber : 999999;
-            return na - nb;
-          });
-        }
         saveDatabase();
       }
 
