@@ -146,8 +146,14 @@ interface DatabaseSchema {
 }
 
 function loadDatabase(): DatabaseSchema {
-  // Check main file first, then fallback file
-  const candidateFiles = [DB_FILE, BACKUP_DB_FILE];
+  // Scan all persisted DB copies and select the valid one with the highest (lastUpdatedTimestamp, version)
+  const candidateFiles = [
+    DB_FILE,
+    BACKUP_DB_FILE,
+    path.join(BACKUPS_DIR, 'latest-backup.json'),
+  ];
+
+  let bestCandidate: { data: any; ts: number; ver: number } | null = null;
 
   for (const file of candidateFiles) {
     try {
@@ -155,68 +161,85 @@ function loadDatabase(): DatabaseSchema {
         const content = fs.readFileSync(file, 'utf-8');
         const data = JSON.parse(content);
         if (data && typeof data === 'object') {
-          const deletedSummaryIds = Array.isArray(data.deletedSummaryIds) ? data.deletedSummaryIds : [];
-          const deletedStudentIds = Array.isArray(data.deletedStudentIds) ? data.deletedStudentIds : [];
-          const deletedExamBankIds = Array.isArray(data.deletedExamBankIds) ? data.deletedExamBankIds : [];
-          const deletedExamQuestionIds = Array.isArray(data.deletedExamQuestionIds) ? data.deletedExamQuestionIds : [];
-          const deletedBankSet = new Set<string>(deletedExamBankIds);
-          const deletedQuestionSet = new Set<string>(deletedExamQuestionIds);
-
-          const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
-          const seenSumIds = new Set<string>();
-          const seenSumKeys = new Set<string>();
-          const activeSummaries = loadedSummaries.filter((s: any) => {
-            if (!s || !s.id || deletedSummaryIds.includes(s.id)) return false;
-            const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
-            if (seenSumIds.has(s.id) || seenSumKeys.has(key)) return false;
-            seenSumIds.add(s.id);
-            seenSumKeys.add(key);
-            return true;
-          });
-          const loadedStudents = Array.isArray(data.students) ? data.students : [];
-          const activeStudents = loadedStudents.filter((s: any) => s && s.id && !deletedStudentIds.includes(s.id));
-
-          const loadedExamBanks = Array.isArray(data.examBanks) ? data.examBanks : [];
-          const activeExamBanks = loadedExamBanks
-            .filter((b: any) => {
-              if (!b || !b.id || deletedBankSet.has(b.id)) return false;
-              const qs = Array.isArray(b.questions) ? b.questions : [];
-              if (b.extractionComplete === false && qs.length === 0) return false;
-              return true;
-            })
-            .map((b: any) => {
-              const bankDeletedQs = new Set<string>([
-                ...deletedQuestionSet,
-                ...(Array.isArray(b.deletedQuestionIds) ? b.deletedQuestionIds : []),
-              ]);
-              return {
-                ...b,
-                questions: (Array.isArray(b.questions) ? b.questions : []).filter(
-                  (q: any) => q && q.id && !bankDeletedQs.has(q.id)
-                ),
-              };
-            });
-
-          return {
-            config: { ...DEFAULT_CONFIG, ...(data.config || {}) },
-            students: activeStudents,
-            // CRITICAL FIX: If data.summaries is an array, respect it even if empty! (Never re-inject INITIAL_SUMMARIES if manager deleted them)
-            summaries: activeSummaries,
-            examBanks: activeExamBanks,
-            deletedSummaryIds,
-            deletedStudentIds,
-            deletedExamBankIds,
-            deletedExamQuestionIds,
-            version: typeof data.version === 'number' ? data.version : 1,
-            lastUpdated: data.lastUpdated || new Date().toISOString(),
-            lastUpdatedTimestamp: typeof data.lastUpdatedTimestamp === 'number' ? data.lastUpdatedTimestamp : (data.config?.lastUpdatedTimestamp || 1000),
-            isManagerConfigured: Boolean(data.isManagerConfigured || data.config?.isManagerConfigured),
-          };
+          const ts = typeof data.lastUpdatedTimestamp === 'number'
+            ? data.lastUpdatedTimestamp
+            : (typeof data.config?.lastUpdatedTimestamp === 'number' ? data.config.lastUpdatedTimestamp : 1000);
+          const ver = typeof data.version === 'number' ? data.version : 1;
+          if (
+            !bestCandidate ||
+            ts > bestCandidate.ts ||
+            (ts === bestCandidate.ts && ver > bestCandidate.ver)
+          ) {
+            bestCandidate = { data, ts, ver };
+          }
         }
       }
     } catch (err) {
       console.error(`Error reading ${file}:`, err);
     }
+  }
+
+  if (bestCandidate) {
+    const data = bestCandidate.data;
+    const deletedSummaryIds = Array.isArray(data.deletedSummaryIds) ? data.deletedSummaryIds : [];
+    const deletedStudentIds = Array.isArray(data.deletedStudentIds) ? data.deletedStudentIds : [];
+    const deletedExamBankIds = Array.isArray(data.deletedExamBankIds) ? data.deletedExamBankIds : [];
+    const deletedExamQuestionIds = Array.isArray(data.deletedExamQuestionIds) ? data.deletedExamQuestionIds : [];
+    const deletedBankSet = new Set<string>(deletedExamBankIds);
+    const deletedQuestionSet = new Set<string>(deletedExamQuestionIds);
+
+    const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
+    const seenSumIds = new Set<string>();
+    const seenSumKeys = new Set<string>();
+    const activeSummaries = loadedSummaries.filter((s: any) => {
+      if (!s || !s.id || deletedSummaryIds.includes(s.id)) return false;
+      const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
+      if (seenSumIds.has(s.id) || seenSumKeys.has(key)) return false;
+      seenSumIds.add(s.id);
+      seenSumKeys.add(key);
+      return true;
+    });
+    const loadedStudents = Array.isArray(data.students) ? data.students : [];
+    const activeStudents = loadedStudents.filter((s: any) => s && s.id && !deletedStudentIds.includes(s.id));
+
+    const loadedExamBanks = Array.isArray(data.examBanks) ? data.examBanks : [];
+    const activeExamBanks = loadedExamBanks
+      .filter((b: any) => {
+        if (!b || !b.id || deletedBankSet.has(b.id)) return false;
+        const qs = Array.isArray(b.questions) ? b.questions : [];
+        if (b.extractionComplete === false && qs.length === 0) return false;
+        return true;
+      })
+      .map((b: any) => {
+        const bankDeletedQs = new Set<string>([
+          ...deletedQuestionSet,
+          ...(Array.isArray(b.deletedQuestionIds) ? b.deletedQuestionIds : []),
+        ]);
+        return {
+          ...b,
+          questions: (Array.isArray(b.questions) ? b.questions : []).filter(
+            (q: any) => q && q.id && !bankDeletedQs.has(q.id)
+          ),
+        };
+      });
+
+    const { serverVersion: _sv, ...cleanStoredConfig } = (data.config && typeof data.config === 'object') ? data.config : {};
+
+    return {
+      config: { ...DEFAULT_CONFIG, ...cleanStoredConfig },
+      students: activeStudents,
+      // CRITICAL FIX: If data.summaries is an array, respect it even if empty! (Never re-inject INITIAL_SUMMARIES if manager deleted them)
+      summaries: activeSummaries,
+      examBanks: activeExamBanks,
+      deletedSummaryIds,
+      deletedStudentIds,
+      deletedExamBankIds,
+      deletedExamQuestionIds,
+      version: typeof data.version === 'number' ? data.version : 1,
+      lastUpdated: data.lastUpdated || new Date().toISOString(),
+      lastUpdatedTimestamp: bestCandidate.ts,
+      isManagerConfigured: Boolean(data.isManagerConfigured || data.config?.isManagerConfigured),
+    };
   }
 
   const initialData: DatabaseSchema = {
@@ -1072,28 +1095,58 @@ async function startServer() {
     });
   });
 
-  // 2. Rehydration endpoint: Safe merge that preserves existing students and files
+  // 2. Rehydration endpoint: Safe merge that preserves existing server config, students, and files
   app.post('/api/rehydrate', (req, res) => {
     const { config, students, summaries, deletedSummaryIds, deletedStudentIds, lastUpdatedTimestamp } = req.body || {};
     const clientTimestamp = typeof lastUpdatedTimestamp === 'number' ? lastUpdatedTimestamp : 0;
+    let changed = false;
 
-    // Only adopt if server is completely unconfigured OR if incoming has new items
     console.log('Processing rehydration request...');
-    if (config && typeof config === 'object' && !db.isManagerConfigured) {
+    // NEVER overwrite already configured server config from client rehydration
+    if (
+      config &&
+      typeof config === 'object' &&
+      !db.isManagerConfigured &&
+      config.isManagerConfigured === true &&
+      clientTimestamp > (db.lastUpdatedTimestamp || 0)
+    ) {
+      const { serverVersion: _sv, ...cleanIncoming } = config;
+      const nextStudentCode =
+        typeof cleanIncoming.studentSchoolCode === 'string' && cleanIncoming.studentSchoolCode.trim()
+          ? cleanIncoming.studentSchoolCode.trim()
+          : db.config.studentSchoolCode;
+      const nextManagerCode =
+        typeof cleanIncoming.managerSchoolCode === 'string' && cleanIncoming.managerSchoolCode.trim()
+          ? cleanIncoming.managerSchoolCode.trim()
+          : db.config.managerSchoolCode;
+      const nextLoginMode =
+        cleanIncoming.studentLoginMode === 'code_only' || cleanIncoming.studentLoginMode === 'full_credentials'
+          ? cleanIncoming.studentLoginMode
+          : db.config.studentLoginMode;
+
       db.config = {
         ...DEFAULT_CONFIG,
-        ...config,
-        isGamesTabEnabled: Boolean(config.isGamesTabEnabled),
-        isLatestSpotlightEnabled: Boolean(config.isLatestSpotlightEnabled),
-        isExplanationsEnabled: config.isExplanationsEnabled !== undefined ? Boolean(config.isExplanationsEnabled) : true,
+        ...cleanIncoming,
+        studentSchoolCode: nextStudentCode,
+        managerSchoolCode: nextManagerCode,
+        studentLoginMode: nextLoginMode,
+        isGamesTabEnabled: Boolean(cleanIncoming.isGamesTabEnabled),
+        isLatestSpotlightEnabled: Boolean(cleanIncoming.isLatestSpotlightEnabled),
+        isExplanationsEnabled: cleanIncoming.isExplanationsEnabled !== undefined ? Boolean(cleanIncoming.isExplanationsEnabled) : true,
         isManagerConfigured: true,
       };
+      db.isManagerConfigured = true;
+      changed = true;
     }
 
     if (Array.isArray(deletedStudentIds) && deletedStudentIds.length > 0) {
       const deletedStudentSet = new Set(db.deletedStudentIds || []);
+      const prevSize = deletedStudentSet.size;
       deletedStudentIds.forEach((id: string) => deletedStudentSet.add(id));
-      db.deletedStudentIds = Array.from(deletedStudentSet);
+      if (deletedStudentSet.size !== prevSize) {
+        db.deletedStudentIds = Array.from(deletedStudentSet);
+        changed = true;
+      }
     }
 
     const activeDeletedStudents = new Set(db.deletedStudentIds || []);
@@ -1106,16 +1159,28 @@ async function startServer() {
       });
       students.forEach((s) => {
         if (s && s.id && !activeDeletedStudents.has(s.id) && !existingMap.has(s.id)) {
-          existingMap.set(s.id, s);
+          existingMap.set(s.id, {
+            ...s,
+            fullName: typeof s.fullName === 'string' ? s.fullName.trim() : s.fullName,
+            username: typeof s.username === 'string' ? s.username.trim() : s.username,
+            password: typeof s.password === 'string' ? s.password.trim() : s.password,
+          });
+          changed = true;
         }
       });
-      db.students = Array.from(existingMap.values());
+      if (changed) {
+        db.students = Array.from(existingMap.values());
+      }
     }
 
     if (Array.isArray(deletedSummaryIds) && deletedSummaryIds.length > 0) {
       const deletedSet = new Set(db.deletedSummaryIds || []);
+      const prevSize = deletedSet.size;
       deletedSummaryIds.forEach((id: string) => deletedSet.add(id));
-      db.deletedSummaryIds = Array.from(deletedSet);
+      if (deletedSet.size !== prevSize) {
+        db.deletedSummaryIds = Array.from(deletedSet);
+        changed = true;
+      }
     }
 
     if (Array.isArray(summaries) && summaries.length > 0) {
@@ -1124,10 +1189,12 @@ async function startServer() {
       db.summaries.forEach((s) => {
         if (s && s.id && !deletedSet.has(s.id)) existingMap.set(s.id, s);
       });
+      let summaryChanged = false;
       for (const s of summaries) {
-        if (s && s.id && !deletedSet.has(s.id)) {
-          const merged = { ...(existingMap.get(s.id) || {}), ...s };
+        if (s && s.id && !deletedSet.has(s.id) && !existingMap.has(s.id)) {
+          const merged = { ...s };
           existingMap.set(s.id, merged);
+          summaryChanged = true;
 
           // Rehydrate files into cache and disk immediately
           const raw = merged.attachmentData || (merged.attachmentUrl?.startsWith('data:') ? merged.attachmentUrl : null);
@@ -1143,13 +1210,19 @@ async function startServer() {
           }
         }
       }
-      db.summaries = Array.from(existingMap.values());
+      if (summaryChanged) {
+        db.summaries = Array.from(existingMap.values());
+        changed = true;
+      }
     }
 
-    db.isManagerConfigured = true;
-    db.lastUpdatedTimestamp = Math.max(clientTimestamp, Date.now());
-    saveDatabase();
-    return res.json({ success: true, message: 'Server synced successfully', version: db.version });
+    if (changed) {
+      db.isManagerConfigured = true;
+      db.lastUpdatedTimestamp = Math.max(clientTimestamp, (db.lastUpdatedTimestamp || 0) + 1, Date.now());
+      saveDatabase();
+      broadcastSyncUpdate('rehydrate');
+    }
+    return res.json({ success: true, message: 'Server synced successfully', version: db.version, changed });
   });
 
   // 3. Config endpoints
@@ -1165,7 +1238,7 @@ async function startServer() {
   });
 
   app.post('/api/config', (req, res) => {
-    const incoming = req.body || {};
+    const { serverVersion: _sv, ...incoming } = (req.body || {}) as Record<string, any>;
     const timestamp = Math.max(incoming.lastUpdatedTimestamp || 0, (db.lastUpdatedTimestamp || 0) + 1, Date.now());
     const nextStudentCode =
       typeof incoming.studentSchoolCode === 'string' && incoming.studentSchoolCode.trim()
@@ -1198,6 +1271,7 @@ async function startServer() {
       isManagerConfigured: true,
       lastUpdatedTimestamp: timestamp,
     };
+    db.isManagerConfigured = true;
     db.lastUpdatedTimestamp = timestamp;
     saveDatabase();
     broadcastSyncUpdate('config');
@@ -1215,10 +1289,17 @@ async function startServer() {
       return res.status(400).json({ error: 'بيانات الطالب غير مكتملة' });
     }
 
-    const newStudent = {
+    const cleanStudentData = {
       ...studentData,
-      id: studentData.id || 'std-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
-      registeredAt: studentData.registeredAt || new Date().toLocaleDateString('ar-SA'),
+      fullName: typeof studentData.fullName === 'string' ? studentData.fullName.trim() : studentData.fullName,
+      username: typeof studentData.username === 'string' ? studentData.username.trim() : studentData.username,
+      password: typeof studentData.password === 'string' ? studentData.password.trim() : studentData.password,
+    };
+
+    const newStudent = {
+      ...cleanStudentData,
+      id: cleanStudentData.id || 'std-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+      registeredAt: cleanStudentData.registeredAt || new Date().toLocaleDateString('ar-SA'),
     };
 
     // Ensure this student ID is NOT marked as deleted
@@ -1228,7 +1309,7 @@ async function startServer() {
 
     // Merge or insert without duplicates
     const existingIndex = db.students.findIndex(
-      (s) => s.id === newStudent.id || s.username.toLowerCase() === newStudent.username.toLowerCase()
+      (s) => s.id === newStudent.id || (s.username && newStudent.username && s.username.trim().toLowerCase() === newStudent.username.trim().toLowerCase())
     );
     if (existingIndex !== -1) {
       db.students[existingIndex] = { ...db.students[existingIndex], ...newStudent };
@@ -1238,20 +1319,47 @@ async function startServer() {
 
     saveDatabase();
     broadcastSyncUpdate('students');
-    res.json({ success: true, student: newStudent, version: db.version });
+    res.json({ success: true, student: existingIndex !== -1 ? db.students[existingIndex] : newStudent, version: db.version });
   });
 
   app.put('/api/students/:id', (req, res) => {
     const { id } = req.params;
-    const idx = db.students.findIndex((s) => s.id === id);
+    const incoming = req.body || {};
+    const cleanPatch = {
+      ...incoming,
+      ...(typeof incoming.fullName === 'string' ? { fullName: incoming.fullName.trim() } : {}),
+      ...(typeof incoming.username === 'string' ? { username: incoming.username.trim() } : {}),
+      ...(typeof incoming.password === 'string' ? { password: incoming.password.trim() } : {}),
+    };
+
+    let idx = db.students.findIndex((s) => s.id === id);
+    if (idx === -1 && cleanPatch.username) {
+      idx = db.students.findIndex(
+        (s) => s.username && s.username.trim().toLowerCase() === String(cleanPatch.username).toLowerCase()
+      );
+    }
+
     if (idx !== -1) {
-      db.students[idx] = { ...db.students[idx], ...req.body };
+      db.students[idx] = { ...db.students[idx], ...cleanPatch };
       saveDatabase();
       broadcastSyncUpdate('students');
-      res.json({ success: true, student: db.students[idx], version: db.version });
-    } else {
-      res.status(404).json({ error: 'Student not found' });
+      return res.json({ success: true, student: db.students[idx], version: db.version });
     }
+
+    // Safe upsert fallback if student exists locally on client after a fresh restart
+    if (!(db.deletedStudentIds || []).includes(id) && cleanPatch.fullName && cleanPatch.username) {
+      const restoredStudent = {
+        ...cleanPatch,
+        id,
+        registeredAt: cleanPatch.registeredAt || new Date().toLocaleDateString('ar-SA'),
+      };
+      db.students.unshift(restoredStudent);
+      saveDatabase();
+      broadcastSyncUpdate('students');
+      return res.json({ success: true, student: restoredStudent, version: db.version });
+    }
+
+    return res.status(404).json({ error: 'Student not found' });
   });
 
   app.delete('/api/students/:id', (req, res) => {

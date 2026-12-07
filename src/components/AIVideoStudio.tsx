@@ -905,14 +905,10 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
   const handleToggleExplanationsVisibility = async () => {
     const nextVal = !isExplanationsVisible;
-    const updated: SchoolConfig = {
-      ...config,
+    const saved = await storageService.updateConfigFields({
       isExplanationsEnabled: nextVal,
-      isManagerConfigured: true,
-      lastUpdatedTimestamp: Date.now(),
-    };
-    await storageService.saveConfig(updated);
-    onUpdateConfig?.(updated);
+    });
+    onUpdateConfig?.(saved);
     setSuccessBanner(
       nextVal
         ? 'تم إظهار خانة «الشروحات» وتعميمها على جميع جوالات الطلاب فوراً!'
@@ -1325,14 +1321,10 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
 
       // Ensure الشروحات tab is enabled if manager publishes a video
       if (config.isExplanationsEnabled === false) {
-        const updated: SchoolConfig = {
-          ...config,
+        const saved = await storageService.updateConfigFields({
           isExplanationsEnabled: true,
-          isManagerConfigured: true,
-          lastUpdatedTimestamp: Date.now(),
-        };
-        await storageService.saveConfig(updated);
-        onUpdateConfig?.(updated);
+        });
+        onUpdateConfig?.(saved);
       }
 
       setGeneratedVideos((prev) =>

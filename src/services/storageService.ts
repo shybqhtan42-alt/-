@@ -12,6 +12,7 @@ const STORAGE_KEYS = {
   VAULT: 'al_basheer_manager_vault_v1',
   DELETED_SUMMARIES: 'al_basheer_deleted_summaries_v1',
   DELETED_STUDENTS: 'al_basheer_deleted_students_v1',
+  PENDING_CONFIG_PATCH: 'al_basheer_pending_config_patch_v1',
 };
 
 export const DEFAULT_CONFIG: SchoolConfig = {
@@ -141,6 +142,37 @@ let inFlightMutations = 0;
 let lastLocalMutationAt = 0;
 let configSaveQueue: Promise<any> = Promise.resolve();
 let hasPendingConfigSync = false;
+
+function getStoredPendingConfigPatch(): Partial<SchoolConfig> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.PENDING_CONFIG_PATCH);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function setStoredPendingConfigPatch(patch: Partial<SchoolConfig> | null): void {
+  try {
+    if (!patch || Object.keys(patch).length === 0) {
+      localStorage.removeItem(STORAGE_KEYS.PENDING_CONFIG_PATCH);
+      hasPendingConfigSync = false;
+    } else {
+      localStorage.setItem(STORAGE_KEYS.PENDING_CONFIG_PATCH, JSON.stringify(patch));
+      hasPendingConfigSync = true;
+    }
+  } catch {
+    // ignore
+  }
+}
+
+if (Object.keys(getStoredPendingConfigPatch()).length > 0) {
+  hasPendingConfigSync = true;
+}
 
 function isJsonResponse(res: Response): boolean {
   if (!res.ok) return false;
@@ -494,11 +526,12 @@ export const storageService = {
           !data.isManagerConfigured &&
           (localStudents.length > 0 || localSummaries.length > INITIAL_SUMMARIES.length)
         ) {
+          const canSendConfig = this.getLocalTimestamp() > (data.lastUpdatedTimestamp || 0);
           fetch('/api/rehydrate', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              config: localConfig,
+              ...(canSendConfig ? { config: localConfig } : {}),
               students: localStudents.filter((s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)),
               summaries: localSummaries.filter((s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)),
               deletedSummaryIds: activeDeletedIds,
@@ -508,22 +541,37 @@ export const storageService = {
           }).catch(() => {});
         }
 
-        // If an offline config save hasn't synced to server yet, push it first before adopting server config
-        if (hasPendingConfigSync) {
+        // If an offline config patch hasn't synced to server yet, push ONLY the pending patch first
+        const pendingPatch = getStoredPendingConfigPatch();
+        if (hasPendingConfigSync || Object.keys(pendingPatch).length > 0) {
           try {
+            const payloadPatch = Object.keys(pendingPatch).length > 0
+              ? pendingPatch
+              : {
+                  studentLoginMode: localConfig.studentLoginMode,
+                  studentSchoolCode: localConfig.studentSchoolCode,
+                  managerSchoolCode: localConfig.managerSchoolCode,
+                };
             const retryRes = await fetch('/api/config', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(localConfig),
+              body: JSON.stringify({
+                ...payloadPatch,
+                isManagerConfigured: true,
+                lastUpdatedTimestamp: Math.max(Date.now(), this.getLocalTimestamp()),
+              }),
             });
             if (isJsonResponse(retryRes)) {
               const retryData = await retryRes.json();
-              hasPendingConfigSync = false;
+              setStoredPendingConfigPatch(null);
               if (retryData?.config) {
                 const syncedCfg: SchoolConfig = { ...DEFAULT_CONFIG, ...retryData.config };
                 this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(syncedCfg));
                 data.config = syncedCfg;
                 data.isManagerConfigured = true;
+              }
+              if (typeof retryData?.version === 'number') {
+                data.version = retryData.version;
               }
             }
           } catch (_) {}
@@ -613,7 +661,7 @@ export const storageService = {
 
   // Fetch latest config directly from server with no-store (used immediately when opening LoginModal or validating credentials)
   async fetchLiveConfig(timeoutMs: number = 3000): Promise<SchoolConfig | null> {
-    if (hasPendingConfigSync || inFlightMutations > 0) {
+    if (hasPendingConfigSync || inFlightMutations > 0 || Date.now() - lastLocalMutationAt < 2500) {
       return this.getConfig();
     }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -630,7 +678,8 @@ export const storageService = {
       if (isJsonResponse(res)) {
         const data = await res.json();
         if (data && typeof data === 'object' && (data.studentSchoolCode || data.managerSchoolCode)) {
-          const merged: SchoolConfig = { ...DEFAULT_CONFIG, ...data };
+          const { serverVersion: _sv, ...cleanData } = data;
+          const merged: SchoolConfig = { ...DEFAULT_CONFIG, ...cleanData };
           this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(merged));
           if (typeof data.serverVersion === 'number') {
             this.setLocalVersion(data.serverVersion);
@@ -664,63 +713,18 @@ export const storageService = {
   },
 
   async saveConfig(config: SchoolConfig): Promise<SchoolConfig> {
-    const run = configSaveQueue.then(async () => {
-      const currentLocalTs = this.getLocalTimestamp();
-      const timestamp = Math.max(Date.now(), (config.lastUpdatedTimestamp || 0), currentLocalTs + 1);
-      lastLocalMutationAt = timestamp;
-      inFlightMutations++;
-
-      const finalConfig: SchoolConfig = {
-        ...this.getConfig(),
-        ...config,
-        isManagerConfigured: true,
-        lastUpdatedTimestamp: timestamp,
-      };
-
-      this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(finalConfig));
-      this.setManagerCustomized(true);
-      this.setLocalTimestamp(timestamp);
-      this.backupToVault(finalConfig, this.getStudents(), this.getSummaries(), timestamp);
-
-      // Publish to server so all phones & Chrome browsers receive it immediately
-      try {
-        const res = await fetch('/api/config', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(finalConfig),
-        });
-        if (isJsonResponse(res)) {
-          hasPendingConfigSync = false;
-          const data = await res.json();
-          if (data && typeof data.version === 'number') {
-            this.setLocalVersion(data.version);
-          }
-          if (data && data.config) {
-            const mergedServerConfig: SchoolConfig = {
-              ...DEFAULT_CONFIG,
-              ...data.config,
-              lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
-            };
-            this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
-            this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
-            this.backupToVault(mergedServerConfig, this.getStudents(), this.getSummaries(), mergedServerConfig.lastUpdatedTimestamp || timestamp);
-            return mergedServerConfig;
-          }
-        } else if (!isStaticMissingEndpoint(res)) {
-          hasPendingConfigSync = true;
-        }
-      } catch (err) {
-        hasPendingConfigSync = true;
-        console.error('Failed to sync config to server:', err);
-      } finally {
-        inFlightMutations = Math.max(0, inFlightMutations - 1);
-        lastLocalMutationAt = Date.now();
-        this.notifyLocalUpdate();
+    const current = this.getConfig();
+    const diffPatch: Partial<SchoolConfig> = {};
+    (Object.keys(config) as (keyof SchoolConfig)[]).forEach((key) => {
+      if (key === 'lastUpdatedTimestamp' || key === 'isManagerConfigured') return;
+      if (JSON.stringify((config as any)[key]) !== JSON.stringify((current as any)[key])) {
+        (diffPatch as any)[key] = (config as any)[key];
       }
-      return finalConfig;
     });
-    configSaveQueue = run.catch(() => {});
-    return run;
+    if (Object.keys(diffPatch).length === 0) {
+      return current;
+    }
+    return this.updateConfigFields(diffPatch);
   },
 
   async updateConfigFields(patch: Partial<SchoolConfig>): Promise<SchoolConfig> {
@@ -731,17 +735,27 @@ export const storageService = {
       lastLocalMutationAt = timestamp;
       inFlightMutations++;
 
+      const cleanPatch: Partial<SchoolConfig> = { ...patch };
+      if (typeof cleanPatch.studentSchoolCode === 'string') {
+        const trimmed = cleanPatch.studentSchoolCode.trim();
+        if (trimmed) {
+          cleanPatch.studentSchoolCode = trimmed;
+        } else {
+          delete cleanPatch.studentSchoolCode;
+        }
+      }
+      if (typeof cleanPatch.managerSchoolCode === 'string') {
+        const trimmed = cleanPatch.managerSchoolCode.trim();
+        if (trimmed) {
+          cleanPatch.managerSchoolCode = trimmed;
+        } else {
+          delete cleanPatch.managerSchoolCode;
+        }
+      }
+
       const finalConfig: SchoolConfig = {
         ...base,
-        ...patch,
-        studentSchoolCode:
-          typeof patch.studentSchoolCode === 'string' && patch.studentSchoolCode.trim()
-            ? patch.studentSchoolCode.trim()
-            : base.studentSchoolCode,
-        managerSchoolCode:
-          typeof patch.managerSchoolCode === 'string' && patch.managerSchoolCode.trim()
-            ? patch.managerSchoolCode.trim()
-            : base.managerSchoolCode,
+        ...cleanPatch,
         isManagerConfigured: true,
         lastUpdatedTimestamp: timestamp,
       };
@@ -751,14 +765,20 @@ export const storageService = {
       this.setLocalTimestamp(timestamp);
       this.backupToVault(finalConfig, this.getStudents(), this.getSummaries(), timestamp);
 
+      const serverPayload: Partial<SchoolConfig> = {
+        ...cleanPatch,
+        isManagerConfigured: true,
+        lastUpdatedTimestamp: timestamp,
+      };
+
       try {
         const res = await fetch('/api/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(finalConfig),
+          body: JSON.stringify(serverPayload),
         });
         if (isJsonResponse(res)) {
-          hasPendingConfigSync = false;
+          setStoredPendingConfigPatch(null);
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
@@ -775,10 +795,12 @@ export const storageService = {
             return mergedServerConfig;
           }
         } else if (!isStaticMissingEndpoint(res)) {
-          hasPendingConfigSync = true;
+          const prevPending = getStoredPendingConfigPatch();
+          setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
         }
       } catch (err) {
-        hasPendingConfigSync = true;
+        const prevPending = getStoredPendingConfigPatch();
+        setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
         console.error('Failed to sync config patch to server:', err);
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
@@ -883,19 +905,36 @@ export const storageService = {
     if (idx !== -1) {
       lastLocalMutationAt = Date.now();
       inFlightMutations++;
-      students[idx] = { ...students[idx], ...updatedFields };
+      pendingCreateStudentIds.add(id);
+      const updatedStudent: Student = { ...students[idx], ...updatedFields };
+      students[idx] = updatedStudent;
       this.saveStudents(students, true);
 
       try {
         const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatedFields),
+          body: JSON.stringify(updatedStudent),
         });
         if (isJsonResponse(res)) {
+          pendingCreateStudentIds.delete(id);
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
+          }
+        } else if (!isStaticMissingEndpoint(res) || res.status === 404) {
+          // If server restarted or missed the student record, upsert via POST /api/students
+          const postRes = await fetch('/api/students', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updatedStudent),
+          });
+          if (isJsonResponse(postRes)) {
+            pendingCreateStudentIds.delete(id);
+            const postData = await postRes.json();
+            if (postData && typeof postData.version === 'number') {
+              this.setLocalVersion(postData.version);
+            }
           }
         }
       } catch (err) {

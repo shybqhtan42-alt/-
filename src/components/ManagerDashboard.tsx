@@ -133,6 +133,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [settingsForm, setSettingsForm] = useState<SchoolConfig>({ ...config });
   const settingsFormRef = React.useRef<SchoolConfig>({ ...config });
   settingsFormRef.current = settingsForm;
+  const dirtyFieldsRef = React.useRef<Set<keyof SchoolConfig>>(new Set());
   const [isSettingsDirty, setIsSettingsDirty] = useState<boolean>(false);
   const [showStudentCode, setShowStudentCode] = useState<boolean>(false);
   const [showManagerCode, setShowManagerCode] = useState<boolean>(false);
@@ -140,12 +141,31 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [pendingDeleteTarget, setPendingDeleteTarget] = useState<{ type: 'summary' | 'student'; id: string; title: string } | null>(null);
   const [isDeletingTarget, setIsDeletingTarget] = useState<boolean>(false);
 
+  const updateSettingsFieldLocal = (field: keyof SchoolConfig, val: any) => {
+    dirtyFieldsRef.current.add(field);
+    setIsSettingsDirty(true);
+    setSettingsForm((prev) => {
+      const next = { ...prev, [field]: val };
+      settingsFormRef.current = next;
+      return next;
+    });
+  };
+
   // Keep settingsForm and previews in sync whenever external config changes,
-  // preserving active unsaved edits when the manager is typing.
+  // preserving only the specific fields the manager is actively typing right now.
   useEffect(() => {
-    if (!isSettingsDirty) {
-      setSettingsForm({ ...config });
-    }
+    setSettingsForm((prev) => {
+      if (dirtyFieldsRef.current.size === 0) {
+        settingsFormRef.current = { ...config };
+        return { ...config };
+      }
+      const next: SchoolConfig = { ...config };
+      dirtyFieldsRef.current.forEach((field) => {
+        (next as any)[field] = (prev as any)[field];
+      });
+      settingsFormRef.current = next;
+      return next;
+    });
     if (config.customLogoUrl !== undefined && activeTab !== 'images') setLogoPreview(config.customLogoUrl);
     if (config.customBannerUrl !== undefined && activeTab !== 'images') setBannerPreview(config.customBannerUrl);
     if (config.customBannerTitle && activeTab !== 'images') setBannerTitle(config.customBannerTitle);
@@ -165,7 +185,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if (config.appBackgroundTheme !== undefined && activeTab !== 'images') {
       setAppBackgroundTheme(config.appBackgroundTheme);
     }
-  }, [config, activeTab, isSettingsDirty]);
+  }, [config, activeTab]);
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -256,10 +276,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     reader.readAsDataURL(file);
   };
 
-  const handleSaveMedia = (e: React.FormEvent) => {
+  const handleSaveMedia = async (e: React.FormEvent) => {
     e.preventDefault();
-    const updated: SchoolConfig = {
-      ...config,
+    const mediaPatch: Partial<SchoolConfig> = {
       customLogoUrl: logoPreview.trim(),
       customBannerUrl: bannerPreview.trim(),
       customBannerTitle: bannerTitle.trim(),
@@ -270,8 +289,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       appBackgroundBlur: appBackgroundBlur,
       appBackgroundTheme: appBackgroundTheme as any,
     };
-    storageService.saveConfig(updated);
-    onUpdateConfig(updated);
+    const optimistic: SchoolConfig = {
+      ...config,
+      ...mediaPatch,
+      isManagerConfigured: true,
+      lastUpdatedTimestamp: Date.now(),
+    };
+    onUpdateConfig(optimistic);
+    const saved = await storageService.updateConfigFields(mediaPatch);
+    onUpdateConfig(saved);
     showToast('تم حفظ وتحديث الشعار وصور الغلاف وخلفية الواجهة بنجاح!');
   };
 
@@ -608,28 +634,39 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const handleSaveSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const formSnap = settingsFormRef.current;
-    if (!formSnap.studentSchoolCode.trim() || !formSnap.managerSchoolCode.trim()) {
+    const studentCodeVal = (formSnap.studentSchoolCode || '').trim();
+    const managerCodeVal = (formSnap.managerSchoolCode || '').trim();
+    if (!studentCodeVal || !managerCodeVal) {
       alert('يرجى إدخال رمز المدرسة ورمز المدير وعدم تركهما فارغين.');
       return;
     }
     const patch: Partial<SchoolConfig> = {
-      ...formSnap,
-      studentSchoolCode: formSnap.studentSchoolCode.trim(),
-      managerSchoolCode: formSnap.managerSchoolCode.trim(),
+      studentSchoolCode: studentCodeVal,
+      managerSchoolCode: managerCodeVal,
       authorName: (formSnap.authorName || config.authorName || '').trim() || 'صهيب القحطاني',
       schoolName: (formSnap.schoolName || config.schoolName || '').trim() || 'مدرسة عبد الملك بن مروان',
-      studentLoginMode: formSnap.studentLoginMode || config.studentLoginMode || 'full_credentials',
+      yearGregorian: (formSnap.yearGregorian || config.yearGregorian || '2026').trim(),
+      yearHijri: (formSnap.yearHijri || config.yearHijri || '1448').trim(),
+      defaultTeacherName: (formSnap.defaultTeacherName ?? config.defaultTeacherName ?? 'صهيب القحطاني').trim(),
+      madrasatiUrl: (formSnap.madrasatiUrl ?? config.madrasatiUrl ?? '').trim(),
+      customShareUrl: (formSnap.customShareUrl ?? config.customShareUrl ?? '').trim(),
     };
+    if (dirtyFieldsRef.current.has('studentLoginMode')) {
+      patch.studentLoginMode = formSnap.studentLoginMode || config.studentLoginMode || 'full_credentials';
+    }
+    dirtyFieldsRef.current.clear();
+    setIsSettingsDirty(false);
     const optimistic: SchoolConfig = {
       ...config,
       ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
-    setIsSettingsDirty(false);
+    settingsFormRef.current = optimistic;
     setSettingsForm(optimistic);
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
+    settingsFormRef.current = saved;
     setSettingsForm(saved);
     onUpdateConfig(saved);
     showToast('تم حفظ وتثبيت كافة بيانات المدرسة ورمز المدير بشكل دائم وتعميمها على جميع الأجهزة!');
@@ -640,9 +677,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if ((field === 'studentSchoolCode' || field === 'managerSchoolCode') && !trimmed) {
       return;
     }
-    const formSnap = settingsFormRef.current;
+    dirtyFieldsRef.current.delete(field);
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
+
+    const existingVal = String((config as any)[field] ?? '').trim();
+    if (trimmed === existingVal) {
+      return;
+    }
+
     const patch: Partial<SchoolConfig> = {
-      ...(isSettingsDirty ? formSnap : {}),
       [field]: trimmed,
     };
     const optimistic: SchoolConfig = {
@@ -651,37 +694,62 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
-    setIsSettingsDirty(false);
-    setSettingsForm(optimistic);
+    setSettingsForm((prev) => {
+      const next = { ...prev, [field]: trimmed };
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
-    setSettingsForm(saved);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...saved };
+      dirtyFieldsRef.current.forEach((f) => {
+        (next as any)[f] = (prev as any)[f];
+      });
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(saved);
     showToast(`تم حفظ وتثبيت (${field === 'authorName' ? 'اسم المشرف' : field === 'schoolName' ? 'اسم المدرسة' : field === 'studentSchoolCode' ? 'رمز المدرسة للطلاب' : field === 'managerSchoolCode' ? 'رمز المدير' : 'البيانات'}) وتعميمه بنجاح!`);
   };
 
   const handleUpdateLoginMode = async (mode: 'code_only' | 'full_credentials') => {
     const formSnap = settingsFormRef.current;
-    const mergedBase = isSettingsDirty ? { ...config, ...formSnap } : { ...config };
-    const safeStudentCode = (mergedBase.studentSchoolCode || config.studentSchoolCode || '').trim() || config.studentSchoolCode;
-    const safeManagerCode = (mergedBase.managerSchoolCode || config.managerSchoolCode || '').trim() || config.managerSchoolCode;
     const patch: Partial<SchoolConfig> = {
-      ...(isSettingsDirty ? formSnap : {}),
-      studentSchoolCode: safeStudentCode,
-      managerSchoolCode: safeManagerCode,
       studentLoginMode: mode,
     };
+    if (dirtyFieldsRef.current.has('studentSchoolCode') && formSnap.studentSchoolCode?.trim()) {
+      patch.studentSchoolCode = formSnap.studentSchoolCode.trim();
+      dirtyFieldsRef.current.delete('studentSchoolCode');
+    }
+    if (dirtyFieldsRef.current.has('managerSchoolCode') && formSnap.managerSchoolCode?.trim()) {
+      patch.managerSchoolCode = formSnap.managerSchoolCode.trim();
+      dirtyFieldsRef.current.delete('managerSchoolCode');
+    }
+    dirtyFieldsRef.current.delete('studentLoginMode');
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
+
     const optimistic: SchoolConfig = {
-      ...mergedBase,
+      ...config,
       ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
     };
-    setIsSettingsDirty(false);
-    setSettingsForm(optimistic);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...prev, ...patch };
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
-    setSettingsForm(saved);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...saved };
+      dirtyFieldsRef.current.forEach((f) => {
+        (next as any)[f] = (prev as any)[f];
+      });
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(saved);
     showToast(
       mode === 'code_only'
@@ -695,14 +763,13 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     value: any,
     toastMsg: string
   ) => {
-    const formSnap = settingsFormRef.current;
-    const mergedBase = isSettingsDirty ? { ...config, ...formSnap } : { ...config };
+    dirtyFieldsRef.current.delete(field);
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
     const patch: Partial<SchoolConfig> = {
-      ...(isSettingsDirty ? formSnap : {}),
       [field]: value,
     };
     const optimistic: SchoolConfig = {
-      ...mergedBase,
+      ...config,
       ...patch,
       isManagerConfigured: true,
       lastUpdatedTimestamp: Date.now(),
@@ -710,11 +777,21 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if (field === 'isAppBackgroundEnabled') {
       setIsAppBackgroundEnabled(value !== false);
     }
-    setIsSettingsDirty(false);
-    setSettingsForm(optimistic);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...prev, ...patch };
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
-    setSettingsForm(saved);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...saved };
+      dirtyFieldsRef.current.forEach((f) => {
+        (next as any)[f] = (prev as any)[f];
+      });
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(saved);
     showToast(toastMsg);
   };
@@ -1238,15 +1315,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 type="button"
                 onClick={async () => {
                   const newVal = config.isExplanationsEnabled === false;
-                  const updated: SchoolConfig = {
+                  const optimistic: SchoolConfig = {
                     ...config,
                     isExplanationsEnabled: newVal,
                     isManagerConfigured: true,
                     lastUpdatedTimestamp: Date.now(),
                   };
                   setSettingsForm((prev) => ({ ...prev, isExplanationsEnabled: newVal }));
-                  await storageService.saveConfig(updated);
-                  onUpdateConfig(updated);
+                  onUpdateConfig(optimistic);
+                  const saved = await storageService.updateConfigFields({ isExplanationsEnabled: newVal });
+                  onUpdateConfig(saved);
                   showToast(
                     newVal
                       ? 'تم إظهار خانة «الشروحات» وتعميمها على جميع الجوالات بنجاح!'
@@ -1276,15 +1354,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 type="button"
                 onClick={async () => {
                   const newVal = !Boolean(config.isLatestSpotlightEnabled);
-                  const updated: SchoolConfig = {
+                  const optimistic: SchoolConfig = {
                     ...config,
                     isLatestSpotlightEnabled: newVal,
                     isManagerConfigured: true,
                     lastUpdatedTimestamp: Date.now(),
                   };
                   setSettingsForm((prev) => ({ ...prev, isLatestSpotlightEnabled: newVal }));
-                  await storageService.saveConfig(updated);
-                  onUpdateConfig(updated);
+                  onUpdateConfig(optimistic);
+                  const saved = await storageService.updateConfigFields({ isLatestSpotlightEnabled: newVal });
+                  onUpdateConfig(saved);
                   showToast(
                     newVal
                       ? 'تم إظهار خانة «أحدث أوراق العمل والملخصات» للطلاب بنجاح!'
@@ -2359,10 +2438,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   </label>
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm((prev) => ({ ...prev, studentSchoolCode: '' }));
-                    }}
+                    onClick={() => updateSettingsFieldLocal('studentSchoolCode', '')}
                     className="text-[10px] text-rose-600 hover:text-rose-700 font-bold hover:underline cursor-pointer"
                   >
                     مسح الرمز وكتابة جديد
@@ -2373,7 +2449,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   <input
                     type={showStudentCode ? 'text' : 'password'}
                     required
-                    autoComplete="off"
+                    autoComplete="new-password"
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck="false"
@@ -2382,10 +2458,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     name="customStudentSchoolCode"
                     id="customStudentSchoolCode"
                     value={settingsForm.studentSchoolCode}
-                    onChange={(e) => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm({ ...settingsForm, studentSchoolCode: e.target.value });
-                    }}
+                    onChange={(e) => updateSettingsFieldLocal('studentSchoolCode', e.target.value)}
                     onBlur={(e) => {
                       if (e.target.value.trim()) {
                         handleAutoSaveField('studentSchoolCode', e.target.value);
@@ -2425,10 +2498,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   </label>
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm((prev) => ({ ...prev, managerSchoolCode: '' }));
-                    }}
+                    onClick={() => updateSettingsFieldLocal('managerSchoolCode', '')}
                     className="text-[10px] text-rose-600 hover:text-rose-700 font-bold hover:underline cursor-pointer"
                   >
                     مسح الرمز وكتابة جديد
@@ -2439,7 +2509,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   <input
                     type={showManagerCode ? 'text' : 'password'}
                     required
-                    autoComplete="off"
+                    autoComplete="new-password"
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck="false"
@@ -2448,10 +2518,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     name="customManagerSchoolCode"
                     id="customManagerSchoolCode"
                     value={settingsForm.managerSchoolCode}
-                    onChange={(e) => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm({ ...settingsForm, managerSchoolCode: e.target.value });
-                    }}
+                    onChange={(e) => updateSettingsFieldLocal('managerSchoolCode', e.target.value)}
                     onBlur={(e) => {
                       if (e.target.value.trim()) {
                         handleAutoSaveField('managerSchoolCode', e.target.value);
@@ -2497,10 +2564,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     type="text"
                     required
                     value={settingsForm.schoolName || ''}
-                    onChange={(e) => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm({ ...settingsForm, schoolName: e.target.value });
-                    }}
+                    onChange={(e) => updateSettingsFieldLocal('schoolName', e.target.value)}
                     onBlur={(e) => handleAutoSaveField('schoolName', e.target.value)}
                     placeholder="مثال: مدرسة عبد الملك بن مروان"
                     className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:bg-white focus:border-emerald-600"
@@ -2527,10 +2591,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     type="text"
                     required
                     value={settingsForm.authorName || ''}
-                    onChange={(e) => {
-                      setIsSettingsDirty(true);
-                      setSettingsForm({ ...settingsForm, authorName: e.target.value });
-                    }}
+                    onChange={(e) => updateSettingsFieldLocal('authorName', e.target.value)}
                     onBlur={(e) => handleAutoSaveField('authorName', e.target.value)}
                     placeholder="مثال: صهيب القحطاني"
                     className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:bg-white focus:border-emerald-600"
@@ -2555,10 +2616,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   type="text"
                   required
                   value={settingsForm.yearGregorian || ''}
-                  onChange={(e) => {
-                    setIsSettingsDirty(true);
-                    setSettingsForm({ ...settingsForm, yearGregorian: e.target.value });
-                  }}
+                  onChange={(e) => updateSettingsFieldLocal('yearGregorian', e.target.value)}
                   onBlur={(e) => handleAutoSaveField('yearGregorian', e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:bg-white focus:border-emerald-600"
                 />
@@ -2572,10 +2630,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   type="text"
                   required
                   value={settingsForm.yearHijri || ''}
-                  onChange={(e) => {
-                    setIsSettingsDirty(true);
-                    setSettingsForm({ ...settingsForm, yearHijri: e.target.value });
-                  }}
+                  onChange={(e) => updateSettingsFieldLocal('yearHijri', e.target.value)}
                   onBlur={(e) => handleAutoSaveField('yearHijri', e.target.value)}
                   className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono focus:bg-white focus:border-emerald-600"
                 />
@@ -2592,8 +2647,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                   value={settingsForm.defaultGrade || config.defaultGrade || 'ثاني متوسط'}
                   onChange={(e) => {
                     const chosen = e.target.value;
-                    setIsSettingsDirty(true);
-                    setSettingsForm({ ...settingsForm, defaultGrade: chosen });
                     handleToggleSettingInstant(
                       'defaultGrade',
                       chosen,
@@ -2895,10 +2948,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 <input
                   type="url"
                   value={settingsForm.madrasatiUrl !== undefined ? settingsForm.madrasatiUrl : (config.madrasatiUrl || 'https://schools.madrasati.sa/login?Language=1')}
-                  onChange={(e) => {
-                    setIsSettingsDirty(true);
-                    setSettingsForm({ ...settingsForm, madrasatiUrl: e.target.value.trim() });
-                  }}
+                  onChange={(e) => updateSettingsFieldLocal('madrasatiUrl', e.target.value.trim())}
                   onBlur={(e) => handleAutoSaveField('madrasatiUrl', e.target.value.trim())}
                   placeholder="https://schools.madrasati.sa/login?Language=1"
                   className="w-full px-3 py-2 bg-white border border-emerald-300 rounded-xl text-xs font-mono text-left focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600"
@@ -3140,8 +3190,6 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     value={settingsForm.downloadStampPlacement || 'header'}
                     onChange={(e) => {
                       const val = e.target.value as any;
-                      setIsSettingsDirty(true);
-                      setSettingsForm({ ...settingsForm, downloadStampPlacement: val });
                       handleToggleSettingInstant(
                         'downloadStampPlacement',
                         val,
@@ -3174,10 +3222,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                     <input
                       type="text"
                       value={settingsForm.defaultTeacherName !== undefined ? settingsForm.defaultTeacherName : (config.defaultTeacherName || 'صهيب القحطاني')}
-                      onChange={(e) => {
-                        setIsSettingsDirty(true);
-                        setSettingsForm({ ...settingsForm, defaultTeacherName: e.target.value });
-                      }}
+                      onChange={(e) => updateSettingsFieldLocal('defaultTeacherName', e.target.value)}
                       onBlur={(e) => handleAutoSaveField('defaultTeacherName', e.target.value)}
                       placeholder="مثال: صهيب القحطاني"
                       className="flex-1 px-3 py-2 bg-white border border-emerald-300 rounded-xl text-xs font-bold text-slate-900 focus:ring-1 focus:ring-emerald-600"
@@ -3205,10 +3250,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               <input
                 type="url"
                 value={settingsForm.customShareUrl || ''}
-                onChange={(e) => {
-                  setIsSettingsDirty(true);
-                  setSettingsForm({ ...settingsForm, customShareUrl: e.target.value.trim() });
-                }}
+                onChange={(e) => updateSettingsFieldLocal('customShareUrl', e.target.value.trim())}
                 onBlur={(e) => handleAutoSaveField('customShareUrl', e.target.value.trim())}
                 placeholder="https://ais-pre-...run.app (أو رابط المدرسة الخاص)"
                 className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono text-left focus:bg-white focus:border-emerald-600"

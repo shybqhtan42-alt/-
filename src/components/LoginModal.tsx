@@ -18,13 +18,24 @@ const ARABIC_CODE_DIGITS: Record<string, string> = {
   '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
 };
 
+function normalizeCodeDigits(s: string): string {
+  return (s || '').trim().replace(/[٠-٩۰-۹]/g, (d) => ARABIC_CODE_DIGITS[d] || d);
+}
+
 function matchesSchoolCode(input: string, expected: string): boolean {
   const a = (input || '').trim();
   const b = (expected || '').trim();
   if (!a || !b) return false;
   if (a === b) return true;
-  const norm = (s: string) => s.replace(/[٠-٩۰-۹]/g, (d) => ARABIC_CODE_DIGITS[d] || d);
-  return norm(a) === norm(b);
+  return normalizeCodeDigits(a) === normalizeCodeDigits(b);
+}
+
+function matchesStudentPassword(input: string, expected: string): boolean {
+  const a = (input || '').trim();
+  const b = (expected || '').trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return normalizeCodeDigits(a) === normalizeCodeDigits(b);
 }
 
 export const LoginModal: React.FC<LoginModalProps> = ({
@@ -59,14 +70,39 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     let active = true;
     setErrorMessage(null);
     setSuccessMessage(null);
-    storageService.fetchLiveConfig(2500).then((fresh) => {
-      if (active && fresh) {
-        setLiveConfig(fresh);
-        onConfigSync?.(fresh);
+
+    const refreshLive = () => {
+      storageService.fetchLiveConfig(2500).then((fresh) => {
+        if (active && fresh) {
+          setLiveConfig(fresh);
+          onConfigSync?.(fresh);
+        }
+      });
+    };
+
+    refreshLive();
+    const interval = setInterval(refreshLive, 1500);
+    let eventSource: EventSource | null = null;
+    try {
+      if (typeof EventSource !== 'undefined') {
+        eventSource = new EventSource('/api/events');
+        eventSource.addEventListener('sync', refreshLive);
       }
-    });
+    } catch (_) {}
+
+    window.addEventListener('focus', refreshLive);
+    window.addEventListener('al_basheer_data_updated', refreshLive);
+
     return () => {
       active = false;
+      clearInterval(interval);
+      if (eventSource) {
+        try {
+          eventSource.close();
+        } catch (_) {}
+      }
+      window.removeEventListener('focus', refreshLive);
+      window.removeEventListener('al_basheer_data_updated', refreshLive);
     };
   }, [isOpen]);
 
@@ -148,7 +184,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
       }
 
       const matchedStudent = registeredStudents.find(
-        (s) => s.username.toLowerCase() === trimmedUsername.toLowerCase()
+        (s) => s.username.trim().toLowerCase() === trimmedUsername.toLowerCase()
       );
 
       if (registeredStudents.length === 0) {
@@ -165,7 +201,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
-      if (matchedStudent.password !== trimmedPass) {
+      if (!matchesStudentPassword(trimmedPass, matchedStudent.password)) {
         setErrorMessage('كلمة المرور غير صحيحة، يرجى المحاولة مرة أخرى.');
         return;
       }

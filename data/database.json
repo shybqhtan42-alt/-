@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796553646887,
+    "lastUpdatedTimestamp": 1796665708639,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -32,8 +32,7 @@
     "downloadStampPlacement": "header",
     "defaultTeacherName": "صهيب القحطاني",
     "isLiveMonitoringEnabled": true,
-    "isExplanationsEnabled": true,
-    "serverVersion": 58
+    "isExplanationsEnabled": true
   },
   "students": [
     {
@@ -154,7 +153,8 @@
   "examBanks": [],
   "deletedSummaryIds": [],
   "deletedStudentIds": [
-    "std-1793564992227-1ics"
+    "std-1793564992227-1ics",
+    "std-verify-1796665708596"
   ],
   "deletedExamBankIds": [
     "bank_1796484509286_nhoqh",
@@ -163,8 +163,8 @@
   "deletedExamQuestionIds": [
     "q_1796484509294_1_7g3i"
   ],
-  "version": 61,
-  "lastUpdated": "2026-12-06T10:40:46.886Z",
-  "lastUpdatedTimestamp": 1796553646887,
+  "version": 68,
+  "lastUpdated": "2026-12-07T17:48:28.638Z",
+  "lastUpdatedTimestamp": 1796665708639,
   "isManagerConfigured": true
 }

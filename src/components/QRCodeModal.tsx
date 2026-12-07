@@ -106,11 +106,13 @@ export const QRCodeModal: React.FC<QRCodeModalProps> = ({
     link.click();
   };
 
-  const handleSaveCustomUrl = () => {
-    const updated = { ...config, customShareUrl: customInputUrl.trim() };
-    storageService.saveConfig(updated);
-    if (onUpdateConfig) onUpdateConfig(updated);
+  const handleSaveCustomUrl = async () => {
+    const trimmed = customInputUrl.trim();
+    const optimistic = { ...config, customShareUrl: trimmed };
+    if (onUpdateConfig) onUpdateConfig(optimistic);
     setIsEditingUrl(false);
+    const saved = await storageService.updateConfigFields({ customShareUrl: trimmed });
+    if (onUpdateConfig) onUpdateConfig(saved);
   };
 
   return (
