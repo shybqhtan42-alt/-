@@ -13,6 +13,8 @@ const STORAGE_KEYS = {
   DELETED_SUMMARIES: 'al_basheer_deleted_summaries_v1',
   DELETED_STUDENTS: 'al_basheer_deleted_students_v1',
   PENDING_CONFIG_PATCH: 'al_basheer_pending_config_patch_v1',
+  PENDING_CREATE_SUMMARIES: 'al_basheer_pending_create_summaries_v1',
+  PENDING_DELETE_SUMMARIES: 'al_basheer_pending_delete_summaries_v1',
 };
 
 export const DEFAULT_CONFIG: SchoolConfig = {
@@ -174,6 +176,65 @@ if (Object.keys(getStoredPendingConfigPatch()).length > 0) {
   hasPendingConfigSync = true;
 }
 
+function readStoredStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function writeStoredStringArray(key: string, values: Iterable<string>): void {
+  try {
+    const arr = Array.from(new Set(Array.from(values).filter(Boolean)));
+    if (arr.length === 0) {
+      localStorage.removeItem(key);
+    } else {
+      localStorage.setItem(key, JSON.stringify(arr));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Rehydrate pending create/delete queues from localStorage across reloads
+for (const pid of readStoredStringArray(STORAGE_KEYS.PENDING_CREATE_SUMMARIES)) {
+  pendingCreateSummaryIds.add(pid);
+}
+for (const did of readStoredStringArray(STORAGE_KEYS.PENDING_DELETE_SUMMARIES)) {
+  pendingDeleteSummaryIds.add(did);
+  pendingCreateSummaryIds.delete(did);
+}
+
+function markSummaryPendingCreate(id: string): void {
+  pendingDeleteSummaryIds.delete(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_DELETE_SUMMARIES, pendingDeleteSummaryIds);
+  pendingCreateSummaryIds.add(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_CREATE_SUMMARIES, pendingCreateSummaryIds);
+}
+
+function clearSummaryPendingCreate(id: string): void {
+  pendingCreateSummaryIds.delete(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_CREATE_SUMMARIES, pendingCreateSummaryIds);
+}
+
+function markSummaryPendingDelete(id: string): void {
+  pendingCreateSummaryIds.delete(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_CREATE_SUMMARIES, pendingCreateSummaryIds);
+  pendingDeleteSummaryIds.add(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_DELETE_SUMMARIES, pendingDeleteSummaryIds);
+}
+
+function clearSummaryPendingDelete(id: string): void {
+  pendingDeleteSummaryIds.delete(id);
+  writeStoredStringArray(STORAGE_KEYS.PENDING_DELETE_SUMMARIES, pendingDeleteSummaryIds);
+}
+
 function isJsonResponse(res: Response): boolean {
   if (!res.ok) return false;
   const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -325,7 +386,7 @@ export const storageService = {
 
     for (const item of list) {
       if (!item || !item.id) continue;
-      const key = `${(item.title || '').trim()}_${(item.subject || '').trim()}_${(item.grade || '').trim()}_${(item.category || '').trim()}`;
+      const key = `${(item.title || '').trim()}_${(item.subject || '').trim()}_${(item.grade || '').trim()}_${(item.category || '').trim()}_${(item.attachmentName || '').trim()}_${(item.attachmentUrl || '').trim()}_${(item.summaryText || '').trim().slice(0, 80)}`;
       if (!seenIds.has(item.id) && !seenKeys.has(key)) {
         seenIds.add(item.id);
         seenKeys.add(key);
@@ -463,13 +524,50 @@ export const storageService = {
       if (pendingDeleteSummaryIds.size > 0) {
         for (const pendingId of Array.from(pendingDeleteSummaryIds)) {
           try {
-            const delRes = await fetch(`/api/summaries/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
+            const delRes = await fetch(`/api/summaries/${encodeURIComponent(pendingId)}`, {
+              method: 'DELETE',
+              cache: 'no-store',
+            });
             if (isJsonResponse(delRes)) {
-              pendingDeleteSummaryIds.delete(pendingId);
+              clearSummaryPendingDelete(pendingId);
             }
           } catch (_) {}
         }
       }
+
+      // Flush any pending local summary additions/updates that haven't confirmed on the server yet
+      if (pendingCreateSummaryIds.size > 0) {
+        const localBeforeSync = this.getSummaries();
+        for (const pendingId of Array.from(pendingCreateSummaryIds)) {
+          if (pendingDeleteSummaryIds.has(pendingId)) {
+            clearSummaryPendingCreate(pendingId);
+            continue;
+          }
+          const pendingItem = localBeforeSync.find((s) => s.id === pendingId);
+          if (!pendingItem) {
+            clearSummaryPendingCreate(pendingId);
+            continue;
+          }
+          try {
+            const upRes = await fetch('/api/summaries', {
+              method: 'POST',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(pendingItem),
+            });
+            if (upRes.status === 410) {
+              clearSummaryPendingCreate(pendingId);
+              this.recordDeletedSummaryId(pendingId);
+            } else if (isJsonResponse(upRes)) {
+              const upData = await upRes.json().catch(() => null);
+              if (upData?.success === true) {
+                clearSummaryPendingCreate(pendingId);
+              }
+            }
+          } catch (_) {}
+        }
+      }
+
       if (pendingDeleteStudentIds.size > 0) {
         for (const pendingId of Array.from(pendingDeleteStudentIds)) {
           try {
@@ -618,21 +716,33 @@ export const storageService = {
 
         this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(finalStudents));
 
-        // Preserve any locally created summaries still syncing
+        // Preserve any locally created summaries still syncing, and never resurrect deleted summaries
         const serverSummaries: SummaryItem[] = Array.isArray(data.summaries)
-          ? data.summaries.filter(
-              (s: any) =>
-                s &&
-                s.id &&
-                !activeDeletedIds.includes(s.id) &&
-                !pendingDeleteSummaryIds.has(s.id)
-            )
+          ? data.summaries.filter((s: any) => {
+              if (!s || !s.id) return false;
+              if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) {
+                // Ensure any stale deleted item still sitting on server is purged across all devices
+                void fetch(`/api/summaries/${encodeURIComponent(s.id)}`, {
+                  method: 'DELETE',
+                  cache: 'no-store',
+                }).catch(() => {});
+                return false;
+              }
+              return true;
+            })
           : [];
 
         const serverSummaryIdSet = new Set(serverSummaries.map((s) => s.id));
-        const pendingLocalSummaries = localSummaries.filter(
-          (s) => s && s.id && pendingCreateSummaryIds.has(s.id) && !serverSummaryIdSet.has(s.id) && !activeDeletedIds.includes(s.id)
-        );
+        const pendingLocalSummaries: SummaryItem[] = [];
+        for (const s of localSummaries) {
+          if (!s || !s.id) continue;
+          if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) continue;
+          if (serverSummaryIdSet.has(s.id)) {
+            if (pendingCreateSummaryIds.has(s.id)) clearSummaryPendingCreate(s.id);
+          } else if (pendingCreateSummaryIds.has(s.id)) {
+            pendingLocalSummaries.push(s);
+          }
+        }
         const dedupedSummaries = this.deduplicateSummaries([...pendingLocalSummaries, ...serverSummaries]);
         this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(dedupedSummaries));
 
@@ -1024,13 +1134,15 @@ export const storageService = {
     const summaries = this.getSummaries();
     const config = this.getConfig();
 
-    // Check if an identical item (same title, subject, grade, and category) already exists -> update it
+    // Check if an exact-matching existing summary (double-tap of same title, subject, grade, category, and attachment/text) exists
     const existingIndex = summaries.findIndex(
       (s) =>
         (s.title || '').trim().toLowerCase() === (summary.title || '').trim().toLowerCase() &&
         s.subject === summary.subject &&
         s.grade === summary.grade &&
-        (s.category || '') === (summary.category || '')
+        (s.category || '') === (summary.category || '') &&
+        (s.attachmentName || '') === (summary.attachmentName || '') &&
+        (s.summaryText || '').trim().slice(0, 80) === (summary.summaryText || '').trim().slice(0, 80)
     );
 
     if (existingIndex !== -1) {
@@ -1041,7 +1153,7 @@ export const storageService = {
         dateAdded: existing.dateAdded || `${config.yearHijri} هـ / ${config.yearGregorian} م`,
       };
       summaries[existingIndex] = updatedItem;
-      pendingCreateSummaryIds.add(updatedItem.id);
+      markSummaryPendingCreate(updatedItem.id);
 
       // Remove from deleted list
       try {
@@ -1055,20 +1167,45 @@ export const storageService = {
       try {
         const putRes = await fetch(`/api/summaries/${encodeURIComponent(existing.id)}`, {
           method: 'PUT',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedItem),
         });
+        const putCt = (putRes.headers.get('content-type') || '').toLowerCase();
         if (isJsonResponse(putRes)) {
-          pendingCreateSummaryIds.delete(existing.id);
-        } else if (!isStaticMissingEndpoint(putRes)) {
-          // If server didn't have the ID (404 JSON) try POST instead
+          const putData = await putRes.json().catch(() => null);
+          if (putData?.success === true) {
+            clearSummaryPendingCreate(existing.id);
+            if (typeof putData.version === 'number') this.setLocalVersion(putData.version);
+          }
+        } else if (putRes.status === 410 || putRes.status === 404 || putCt.includes('application/json') || !isStaticMissingEndpoint(putRes)) {
+          // Server didn't have that ID (or it was previously deleted on server) -> create cleanly under a fresh/valid record via POST
+          const fallbackPayload: SummaryItem =
+            putRes.status === 410
+              ? { ...updatedItem, id: 'sum-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6) }
+              : updatedItem;
+          if (fallbackPayload.id !== updatedItem.id) {
+            clearSummaryPendingCreate(existing.id);
+            markSummaryPendingCreate(fallbackPayload.id);
+            const cur = this.getSummaries().map((s) => (s.id === existing.id ? fallbackPayload : s));
+            this.saveSummaries(cur, true);
+          }
           const postFallback = await fetch('/api/summaries', {
             method: 'POST',
+            cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updatedItem),
+            body: JSON.stringify(fallbackPayload),
           });
           if (isJsonResponse(postFallback)) {
-            pendingCreateSummaryIds.delete(existing.id);
+            const postData = await postFallback.json().catch(() => null);
+            if (postData?.success === true) {
+              clearSummaryPendingCreate(fallbackPayload.id);
+              if (typeof postData.version === 'number') this.setLocalVersion(postData.version);
+              if (postData.summary) {
+                const list = this.getSummaries().map((s) => (s.id === fallbackPayload.id ? postData.summary : s));
+                this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
+              }
+            }
           } else if (!isStaticMissingEndpoint(postFallback)) {
             throw new Error('تعذر تحديث المحتوى على الخادم الرئيسي.');
           }
@@ -1088,7 +1225,7 @@ export const storageService = {
       id: newId,
       dateAdded: `${config.yearHijri} هـ / ${config.yearGregorian} م`,
     };
-    pendingCreateSummaryIds.add(newSummary.id);
+    markSummaryPendingCreate(newSummary.id);
 
     // Ensure this summary ID is not in deleted summary IDs
     try {
@@ -1104,6 +1241,7 @@ export const storageService = {
     try {
       const res = await fetch('/api/summaries', {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newSummary),
       });
@@ -1112,15 +1250,17 @@ export const storageService = {
         if (data && typeof data.version === 'number') {
           this.setLocalVersion(data.version);
         }
-        if (data && data.summary) {
+        if (data?.success === true && data?.summary) {
           const list = this.getSummaries();
           const idx = list.findIndex((s) => s.id === newSummary.id);
           if (idx !== -1) {
             list[idx] = data.summary;
             this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
           }
+          clearSummaryPendingCreate(newSummary.id);
+        } else if (data?.deleted) {
+          throw new Error('تعذر حفظ الملخص لأن المعرف محذوف سابقاً.');
         }
-        pendingCreateSummaryIds.delete(newSummary.id);
       } else if (!isStaticMissingEndpoint(res)) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData?.error || 'تعذر حفظ ونشر المحتوى على الخادم لجميع الجوالات.');
@@ -1137,29 +1277,11 @@ export const storageService = {
   async deleteSummary(id: string): Promise<boolean> {
     lastLocalMutationAt = Date.now();
     inFlightMutations++;
-    pendingCreateSummaryIds.delete(id);
-    pendingDeleteSummaryIds.add(id);
+    markSummaryPendingDelete(id);
     this.recordDeletedSummaryId(id);
 
     const summaries = this.getSummaries();
-    const target = summaries.find((s) => s.id === id);
-    const targetKey = target
-      ? `${(target.title || '').trim()}_${(target.subject || '').trim()}_${(target.grade || '').trim()}_${(target.category || '').trim()}`
-      : null;
-
-    const filtered = summaries.filter((s) => {
-      if (s.id === id) return false;
-      if (targetKey) {
-        const sKey = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
-        if (sKey === targetKey) {
-          pendingCreateSummaryIds.delete(s.id);
-          pendingDeleteSummaryIds.add(s.id);
-          this.recordDeletedSummaryId(s.id);
-          return false;
-        }
-      }
-      return true;
-    });
+    const filtered = summaries.filter((s) => s.id !== id);
 
     // Update local storage and vault silently BEFORE server DELETE completes so an early sync cannot resurrect it
     this.saveSummaries(filtered, true);
@@ -1168,9 +1290,10 @@ export const storageService = {
     try {
       const res = await fetch(`/api/summaries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        cache: 'no-store',
       });
       if (isJsonResponse(res)) {
-        pendingDeleteSummaryIds.delete(id);
+        clearSummaryPendingDelete(id);
         const data = await res.json();
         if (Array.isArray(data?.deletedSummaryIds)) {
           try {
@@ -1199,20 +1322,34 @@ export const storageService = {
     if (idx !== -1) {
       lastLocalMutationAt = Date.now();
       inFlightMutations++;
-      summaries[idx] = { ...summaries[idx], ...updatedFields };
+      const updatedObj = { ...summaries[idx], ...updatedFields };
+      summaries[idx] = updatedObj;
+      markSummaryPendingCreate(id);
       this.saveSummaries(summaries, true);
 
       // Publish update to server
       try {
         const res = await fetch(`/api/summaries/${encodeURIComponent(id)}`, {
           method: 'PUT',
+          cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedFields),
         });
         if (isJsonResponse(res)) {
+          clearSummaryPendingCreate(id);
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
+          }
+        } else if (res.status === 404) {
+          const postRes = await fetch('/api/summaries', {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updatedObj),
+          });
+          if (isJsonResponse(postRes)) {
+            clearSummaryPendingCreate(id);
           }
         }
       } catch (err) {

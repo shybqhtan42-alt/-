@@ -1356,8 +1356,10 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     setAnswerFeedback(null);
     setStatusBanner(null);
     try {
+      await flushInspectorSave(targetBank.id);
       const res = await fetch('/api/exams/solve-answers', {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
           'x-manager-code': managerCode,
@@ -1394,10 +1396,14 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         .filter((q) => (selectedIdSet.size > 0 ? selectedIdSet.has(q.id) : true))
         .filter((q) => hasValidQuestionAnswer(q.correctAnswer)).length;
       const targetTotalCount = selectedIdSet.size > 0 ? selectedIdSet.size : updatedBank.questions.length;
+      const missingCount = Math.max(0, targetTotalCount - solvedSelectedCount);
 
       const msg = {
-        type: 'success' as const,
-        message: `تم توفير الإجابات الصحيحة لعدد ${solvedSelectedCount} من ${targetTotalCount} سؤالاً بنجاح!`,
+        type: missingCount === 0 ? ('success' as const) : ('info' as const),
+        message:
+          missingCount === 0
+            ? `تم توفير الإجابات الصحيحة لجميع الأسئلة (${solvedSelectedCount} من ${targetTotalCount}) بنجاح!`
+            : `تم حل ${solvedSelectedCount} من ${targetTotalCount} سؤالاً. اضغط على «حل بالذكاء الاصطناعي» مجدداً لاستكمال الـ ${missingCount} المتبقية.`,
       };
       setAnswerFeedback(msg);
       setStatusBanner(msg);
@@ -1433,6 +1439,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     setAnswerFeedback(null);
     setStatusBanner(null);
     try {
+      await flushInspectorSave(activeBank.id);
       let updatedBank: ExamQuestionBank | null = null;
       let matchedCount = 0;
 
@@ -1442,6 +1449,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
       try {
         const res = await fetch('/api/exams/solve-answers', {
           method: 'POST',
+          cache: 'no-store',
           headers: {
             'Content-Type': 'application/json',
             'x-manager-code': managerCode,

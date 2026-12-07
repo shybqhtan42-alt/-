@@ -957,7 +957,7 @@ export function applyManualAnswerKeyToQuestions(
   effectiveTargets.forEach((q, i) => targetIndexById.set(q.id, i + 1));
 
   const numberedMap = new Map<number, string>();
-  const stdRegex = /(?:^|\s)(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:\s+(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
+  const stdRegex = /(?:^|\s|(?<=[\u0600-\u06FFa-zA-Z✓✗✔✘]))(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:(?:\s+|(?<=[\u0600-\u06FFa-zA-Z✓✗✔✘]))(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
   let m: RegExpExecArray | null;
   while ((m = stdRegex.exec(norm)) !== null) {
     const qNum = parseInt(m[1], 10);

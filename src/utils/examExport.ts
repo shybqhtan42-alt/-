@@ -287,15 +287,17 @@ function classifyTrueFalseAnswer(raw?: string): 'true' | 'false' | null {
   if (!s) return null;
   const cleanedPrefix = s.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل)\s*[:\-]\s*/i, '').trim();
   const norm = normalizeArabicForMatch(cleanedPrefix).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+  const hasTrueWord = /(?:^|[\s\(\)\[\]\.\-\:\،,])(?:صح|صواب|صحيح|صحيحة|true|✓|✔|√)(?=$|[\s\(\)\[\]\.\-\:\،,])/i.test(cleanedPrefix);
+  const hasFalseWord = /(?:^|[\s\(\)\[\]\.\-\:\،,])(?:خطأ|خطا|خاطئ|خاطئة|غير\s*صحيح|false|✗|✘|×)(?=$|[\s\(\)\[\]\.\-\:\،,])/i.test(cleanedPrefix);
   if (
     /^(صح|صواب|صحيح|صحيحه|العبارهصحيحه|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(norm) ||
-    (/\b(?:صح|صواب|صحيحة|صحيح)\b/.test(cleanedPrefix) && !/\b(?:خطأ|خطا|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix))
+    (hasTrueWord && !hasFalseWord)
   ) {
     return 'true';
   }
   if (
     /^(خطأ|خطا|خاطئ|خاطئه|العبارهخاطئه|غيرصحيح|غيرصحيحه|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(norm) ||
-    /\b(?:خطأ|خطا|خاطئ|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix)
+    hasFalseWord
   ) {
     return 'false';
   }
@@ -537,9 +539,18 @@ function buildMatchingTableGroups(questions: ExamQuestion[]): MatchingGroupBlock
           'هـ': 4, ه: 4, e: 4,
           و: 5, f: 5,
         };
-        const matches = [...q.correctAnswer.normalize('NFKC').matchAll(/(\d+)\s*[\-\:\=\→>]\s*([^\n،,;]+)/g)];
+        const normAnsStr = q.correctAnswer
+          .normalize('NFKC')
+          .replace(/[٠-٩۰-۹]/g, (ch) => MATCH_DIGIT_MAP[ch] || ch);
+        const matches = [
+          ...normAnsStr.matchAll(
+            /[\(\[]?\s*(\d+|[أابجدهوa-fA-F])\s*[\)\]]?\s*[\-\:\=\→>]+\s*[\(\[]?([^\n،,;]+?)[\)\]]?(?=\s*(?:[،,;]|$|\n))/g
+          ),
+        ];
         for (const m of matches) {
-          const aNum = parseInt(m[1], 10);
+          const lhsRaw = m[1].trim().toLowerCase();
+          const aNum = /^\d+$/.test(lhsRaw) ? parseInt(lhsRaw, 10) : (lhsRaw in letterToIdx ? letterToIdx[lhsRaw] + 1 : NaN);
+          if (Number.isNaN(aNum) || aNum < 1 || aNum > rowCount) continue;
           const rhs = m[2].trim();
           const rhsLetter = rhs.replace(/[\(\)\.\s]/g, '').toLowerCase();
           const numRhs = parseInt(rhs.replace(/[^\d]/g, ''), 10);

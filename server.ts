@@ -188,12 +188,13 @@ function loadDatabase(): DatabaseSchema {
     const deletedBankSet = new Set<string>(deletedExamBankIds);
     const deletedQuestionSet = new Set<string>(deletedExamQuestionIds);
 
+    const deletedSumSet = new Set<string>(deletedSummaryIds);
     const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
     const seenSumIds = new Set<string>();
     const seenSumKeys = new Set<string>();
     const activeSummaries = loadedSummaries.filter((s: any) => {
-      if (!s || !s.id || deletedSummaryIds.includes(s.id)) return false;
-      const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
+      if (!s || !s.id || deletedSumSet.has(s.id)) return false;
+      const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}_${(s.attachmentName || '').trim()}_${(s.attachmentUrl || '').trim()}`;
       if (seenSumIds.has(s.id) || seenSumKeys.has(key)) return false;
       seenSumIds.add(s.id);
       seenSumKeys.add(key);
@@ -1066,13 +1067,15 @@ async function startServer() {
       }
     });
 
-    // Provide lean summaries over /api/sync so payload is tiny (< 5KB), fast (< 30ms),
-    // and never exceeds mobile phone localStorage quotas while preserving clean /uploads/ URLs
-    const leanSummaries = (db.summaries || []).map((s: any) => {
-      if (!s) return s;
-      const { attachmentData, ...rest } = s;
-      return rest;
-    });
+    // Provide lean summaries over /api/sync so payload is tiny fast (< 30ms),
+    // never includes deleted tombstones, and never exceeds mobile phone localStorage quotas
+    const deletedSummarySet = new Set<string>(db.deletedSummaryIds || []);
+    const leanSummaries = (db.summaries || [])
+      .filter((s: any) => s && s.id && !deletedSummarySet.has(s.id))
+      .map((s: any) => {
+        const { attachmentData, ...rest } = s;
+        return rest;
+      });
 
     const deletedStudentIds = db.deletedStudentIds || [];
     const activeStudents = (db.students || []).filter(
@@ -1451,6 +1454,7 @@ async function startServer() {
 
       db.isManagerConfigured = true;
       saveDatabase();
+      broadcastSyncUpdate('restore');
 
       res.json({
         success: true,
@@ -1468,60 +1472,79 @@ async function startServer() {
 
   // 5. Summaries endpoints
   app.get('/api/summaries', (req, res) => {
-    res.json(db.summaries);
+    const deletedSet = new Set<string>(db.deletedSummaryIds || []);
+    const active = (db.summaries || []).filter((s: any) => s && s.id && !deletedSet.has(s.id));
+    res.json(active);
   });
 
   app.post('/api/summaries', (req, res) => {
     const summaryData = req.body;
-    if (!summaryData) {
+    if (!summaryData || typeof summaryData !== 'object') {
       return res.status(400).json({ error: 'No data provided' });
-    }
-
-    // Auto-extract and persist any inline base64 attachments to ensure they are served as real files
-    const rawAttachmentData = summaryData.attachmentData || (summaryData.attachmentUrl && summaryData.attachmentUrl.startsWith('data:') ? summaryData.attachmentUrl : null);
-    if (rawAttachmentData && rawAttachmentData.startsWith('data:')) {
-      try {
-        const parts = rawAttachmentData.split(',');
-        const mime = parts[0].match(/:(.*?);/)?.[1] || (summaryData.attachmentType === 'image' ? 'image/png' : 'application/pdf');
-        const buffer = Buffer.from(parts[1], 'base64');
-        const fileName = summaryData.attachmentName || `${summaryData.title || 'file'}.${mime.includes('pdf') ? 'pdf' : mime.includes('png') ? 'png' : 'jpg'}`;
-        const savedUrl = persistUploadedFile(fileName, mime, buffer);
-        summaryData.attachmentUrl = savedUrl;
-        summaryData.attachmentData = rawAttachmentData; // Keep base64 in database.json so files survive container restarts!
-        console.log(`Auto-persisted base64 summary attachment for "${summaryData.title}" -> ${savedUrl}`);
-      } catch (err) {
-        console.warn('Could not auto-persist base64 summary attachment:', err);
-      }
     }
 
     const id = summaryData.id || 'sum-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6);
 
     // CRITICAL: Never allow a previously deleted summary ID to resurrect via stale POST!
     if (Array.isArray(db.deletedSummaryIds) && db.deletedSummaryIds.includes(id)) {
-      return res.json({ success: false, deleted: true, version: db.version });
+      return res.status(410).json({ success: false, deleted: true, version: db.version, error: 'Summary was permanently deleted' });
     }
 
-    // 1. Check if an item with this ID already exists
-    const existingIndex = db.summaries.findIndex((s) => s.id === id);
+    // Auto-extract and persist any inline base64 attachments to ensure they are served as real files
+    const rawAttachmentData =
+      summaryData.attachmentData ||
+      (summaryData.attachmentUrl && String(summaryData.attachmentUrl).startsWith('data:') ? summaryData.attachmentUrl : null);
+    if (rawAttachmentData && String(rawAttachmentData).startsWith('data:')) {
+      try {
+        const parts = String(rawAttachmentData).split(',');
+        const mime =
+          parts[0].match(/:(.*?);/)?.[1] ||
+          (summaryData.attachmentType === 'image' ? 'image/png' : 'application/pdf');
+        const buffer = Buffer.from(parts[1], 'base64');
+        if (summaryData.attachmentUrl && String(summaryData.attachmentUrl).startsWith('/uploads/')) {
+          registerFileInCacheAndDisk(summaryData.attachmentUrl, mime, buffer);
+        } else {
+          const fileName =
+            summaryData.attachmentName ||
+            `${summaryData.title || 'file'}.${mime.includes('pdf') ? 'pdf' : mime.includes('png') ? 'png' : 'jpg'}`;
+          const savedUrl = persistUploadedFile(fileName, mime, buffer);
+          summaryData.attachmentUrl = savedUrl;
+          console.log(`Auto-persisted base64 summary attachment for "${summaryData.title}" -> ${savedUrl}`);
+        }
+        summaryData.attachmentData = rawAttachmentData; // Keep base64 in database.json so files survive container restarts!
+      } catch (err) {
+        console.warn('Could not auto-persist base64 summary attachment:', err);
+      }
+    }
+
+    // 1. Check if an item with this exact ID already exists -> update cleanly
+    const existingIndex = db.summaries.findIndex((s) => s && s.id === id);
     if (existingIndex !== -1) {
-      db.summaries[existingIndex] = { ...db.summaries[existingIndex], ...summaryData };
+      db.summaries[existingIndex] = { ...db.summaries[existingIndex], ...summaryData, id };
       saveDatabase();
-      return res.json({ success: true, summary: db.summaries[existingIndex], version: db.version });
+      broadcastSyncUpdate('summaries');
+      const { attachmentData: _ad, ...lean } = db.summaries[existingIndex];
+      return res.json({ success: true, summary: lean, version: db.version });
     }
 
-    // 2. Check if a duplicate item with identical title, subject, grade, and category was already added (prevents double tap / rapid clicks)
+    // 2. Check if an exact duplicate submission (double-tap of same title, subject, grade, category, attachment, and text) already exists
     const duplicateIndex = db.summaries.findIndex(
       (s) =>
+        s &&
         (s.title || '').trim() === (summaryData.title || '').trim() &&
-        s.subject === summaryData.subject &&
-        s.grade === summaryData.grade &&
-        s.category === summaryData.category
+        (s.subject || '').trim() === (summaryData.subject || '').trim() &&
+        (s.grade || '').trim() === (summaryData.grade || '').trim() &&
+        (s.category || '').trim() === (summaryData.category || '').trim() &&
+        (s.attachmentName || '').trim() === (summaryData.attachmentName || '').trim() &&
+        (s.summaryText || '').trim().slice(0, 80) === (summaryData.summaryText || '').trim().slice(0, 80)
     );
     if (duplicateIndex !== -1) {
-      console.log(`Prevented duplicate summary in /api/summaries: "${summaryData.title}"`);
-      db.summaries[duplicateIndex] = { ...db.summaries[duplicateIndex], ...summaryData };
+      console.log(`Prevented duplicate double-tap summary in /api/summaries: "${summaryData.title}"`);
+      db.summaries[duplicateIndex] = { ...db.summaries[duplicateIndex], ...summaryData, id: db.summaries[duplicateIndex].id };
       saveDatabase();
-      return res.json({ success: true, summary: db.summaries[duplicateIndex], version: db.version });
+      broadcastSyncUpdate('summaries');
+      const { attachmentData: _ad, ...lean } = db.summaries[duplicateIndex];
+      return res.json({ success: true, summary: lean, version: db.version });
     }
 
     const newSummary = {
@@ -1531,16 +1554,23 @@ async function startServer() {
     };
     db.summaries.unshift(newSummary);
     saveDatabase();
-    res.json({ success: true, summary: newSummary, version: db.version });
+    broadcastSyncUpdate('summaries');
+    const { attachmentData: _ad, ...leanNew } = newSummary;
+    res.json({ success: true, summary: leanNew, version: db.version });
   });
 
   app.put('/api/summaries/:id', (req, res) => {
     const { id } = req.params;
-    const idx = db.summaries.findIndex((s) => s.id === id);
+    if (Array.isArray(db.deletedSummaryIds) && db.deletedSummaryIds.includes(id)) {
+      return res.status(410).json({ success: false, deleted: true, version: db.version, error: 'Summary was permanently deleted' });
+    }
+    const idx = db.summaries.findIndex((s) => s && s.id === id);
     if (idx !== -1) {
-      db.summaries[idx] = { ...db.summaries[idx], ...req.body };
+      db.summaries[idx] = { ...db.summaries[idx], ...req.body, id };
       saveDatabase();
-      res.json({ success: true, summary: db.summaries[idx], version: db.version });
+      broadcastSyncUpdate('summaries');
+      const { attachmentData: _ad, ...lean } = db.summaries[idx];
+      res.json({ success: true, summary: lean, version: db.version });
     } else {
       res.status(404).json({ error: 'Summary not found' });
     }
@@ -1554,29 +1584,18 @@ async function startServer() {
     const deletedSet = new Set<string>(db.deletedSummaryIds);
     deletedSet.add(id);
 
-    const target = db.summaries.find((s) => s && s.id === id);
-    const targetKey = target
-      ? `${(target.title || '').trim()}_${(target.subject || '').trim()}_${(target.grade || '').trim()}_${(target.category || '').trim()}`
-      : null;
-
     db.summaries = db.summaries.filter((s) => {
       if (!s) return false;
       if (s.id === id) {
         deletedSet.add(s.id);
         return false;
       }
-      if (targetKey) {
-        const sKey = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}`;
-        if (sKey === targetKey) {
-          deletedSet.add(s.id);
-          return false;
-        }
-      }
       return true;
     });
 
     db.deletedSummaryIds = Array.from(deletedSet);
     saveDatabase();
+    broadcastSyncUpdate('summaries');
     res.json({ success: true, version: db.version, deletedId: id, deletedSummaryIds: db.deletedSummaryIds });
   });
 
@@ -2402,15 +2421,17 @@ async function startServer() {
     if (q.questionType === 'true_false') {
       const cleanedPrefix = ans.replace(/^(?:الإجابة(?:\s*الصحيحة)?|الجواب|الحل)\s*[:\-]\s*/i, '').trim();
       const strippedTf = normalizeArabicCompareServer(cleanedPrefix).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+      const hasTrueWord = /(?:^|[\s\(\)\[\]\.\-\:\،,])(?:صح|صواب|صحيح|صحيحه|صحيحة|true|✓|✔|√)(?=$|[\s\(\)\[\]\.\-\:\،,])/i.test(cleanedPrefix);
+      const hasFalseWord = /(?:^|[\s\(\)\[\]\.\-\:\،,])(?:خطأ|خطا|خاطئ|خاطئه|خاطئة|غير\s*صحيح|false|✗|✘|×)(?=$|[\s\(\)\[\]\.\-\:\،,])/i.test(cleanedPrefix);
       if (
         /^(صح|صواب|صحيح|صحيحه|العبارهصحيحه|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(strippedTf) ||
-        (/\b(?:صح|صواب|صحيحة|صحيح)\b/.test(cleanedPrefix) && !/\b(?:خطأ|خطا|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix))
+        (hasTrueWord && !hasFalseWord)
       ) {
         return 'صح';
       }
       if (
         /^(خطأ|خطا|خاطئ|خاطئه|العبارهخاطئه|غيرصحيح|غيرصحيحه|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(strippedTf) ||
-        /\b(?:خطأ|خطا|خاطئ|خاطئة|غير\s*صحيح)\b/.test(cleanedPrefix)
+        hasFalseWord
       ) {
         return 'خطأ';
       }
@@ -2993,7 +3014,7 @@ async function startServer() {
     effectiveTargets.forEach((q, i) => targetIndexById.set(q.id, i + 1));
 
     const numberedMap = new Map<number, string>();
-    const stdRegex = /(?:^|\s)(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:\s+(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
+    const stdRegex = /(?:^|\s|(?<=[\u0600-\u06FFa-zA-Z✓✗✔✘]))(?:س\s*|Q\s*)?[\(\[]?(\d{1,4})[\)\]]?\s*[\-\.\:\)\/]\s*([^\n]+?)(?=(?:(?:\s+|(?<=[\u0600-\u06FFa-zA-Z✓✗✔✘]))(?:س\s*|Q\s*)?[\(\[]?\d{1,4}[\)\]]?\s*[\-\.\:\)\/])|\n|$)/gi;
     let m: RegExpExecArray | null;
     while ((m = stdRegex.exec(norm)) !== null) {
       const qNum = parseInt(m[1], 10);
@@ -4093,10 +4114,45 @@ async function startServer() {
         return res.json({ success: true, bank, updatedCount: 0 });
       }
 
+      const parseSolveAnswersJsonSafe = (rawText: string): any[] => {
+        const cleaned = (rawText || '')
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```$/i, '')
+          .trim();
+        if (!cleaned) return [];
+        try {
+          const parsed = JSON.parse(cleaned);
+          return Array.isArray(parsed?.answers) ? parsed.answers : [];
+        } catch {
+          let cursor = cleaned.length;
+          for (let attempt = 0; attempt < 12; attempt++) {
+            const lastBrace = cleaned.lastIndexOf('}', cursor - 1);
+            if (lastBrace <= 0) break;
+            const candidateSlice = cleaned.slice(0, lastBrace + 1).replace(/,\s*$/, '');
+            try {
+              const recovered = JSON.parse(`${candidateSlice}]}`);
+              if (Array.isArray(recovered?.answers) && recovered.answers.length > 0) {
+                return recovered.answers;
+              }
+            } catch {
+              // keep scanning earlier closing brace
+            }
+            cursor = lastBrace;
+          }
+          return [];
+        }
+      };
+
       const answerMap = new Map<string, string>();
       const letters = ['أ', 'ب', 'ج', 'د', 'هـ', 'و'];
+      let lastBatchErr: any = null;
 
       const solveBatchWithAi = async (batch: any[], isStrictRetry: boolean) => {
+        const singleRowMatchingCount = batch.filter(
+          (q: any) => q.questionType === 'matching' && (!Array.isArray(q.options) || q.options.length < 2)
+        ).length;
+
         const qSummaryText = batch
           .map((q: any, bIdx: number) => {
             const optsStr =
@@ -4104,11 +4160,14 @@ async function startServer() {
                 ? `\n  ${q.questionType === 'matching' ? 'العمود (أ)' : 'الخيارات'}: ` +
                   q.options.map((o: string, oi: number) => `(${letters[oi] || oi + 1}) ${o}`).join(' | ')
                 : '';
-            const matchRightStr =
-              Array.isArray(q.matchingRight) && q.matchingRight.length > 0
-                ? '\n  العمود (ب): ' +
-                  q.matchingRight.map((r: string, ri: number) => `(${ri + 1}) ${r}`).join(' | ')
-                : '';
+            const showMatchRight =
+              Array.isArray(q.matchingRight) &&
+              q.matchingRight.length > 0 &&
+              (Array.isArray(q.options) && q.options.length >= 2 || singleRowMatchingCount <= 1);
+            const matchRightStr = showMatchRight
+              ? '\n  العمود (ب): ' +
+                q.matchingRight.map((r: string, ri: number) => `(${ri + 1}) ${r}`).join(' | ')
+              : '';
             return `[سؤال رقم ${bIdx + 1}] (${q.questionType}): ${q.prompt}${optsStr}${matchRightStr}`;
           })
           .join('\n');
@@ -4137,21 +4196,17 @@ ${qSummaryText}
 قواعد الإجابة الصارمة:
 - لأسئلة اختيار من متعدد (mcq): اختر الإجابة الصحيحة واكتب نص الخيار بالضبط كما هو مذكور في الخيارات.
 - لأسئلة صح وخطأ (true_false): اكتب "صح" أو "خطأ" فقط.
-- لأسئلة المزاوجة (matching): إذا وُجد عمود (ب) بصف واحد فاكتب النص المطابق، وإذا تعددت الصفوف في العمود (أ) والعمود (ب) فاكتب أزواج التوصيل واضحة مثل (1-3، 2-1، ...).
-- لأسئلة أكمل الفراغ والمقالي والترتيب وبنك الكلمات: اكتب الإجابة النموذجية المختصرة والدقيقة.`;
+- لأسئلة المزاوجة (matching): إذا وُجد عمود (أ) وعمود (ب) متعددا الصفوف فاكتب أزواج التوصيل واضحة مثل (1-3، 2-1، ...)، وإذا كان سؤال مزاوجة بصف واحد فاكتب المعنى أو المقابل الصحيح الدقيق له دون تركه فارغاً.
+- لأسئلة أكمل الفراغ والمقالي والترتيب وبنك الكلمات: اكتب الإجابة النموذجية المختصرة والدقيقة دون ترك أي سؤال فارغاً.`;
 
         const aiRes = await generateExamAiContentWithFallback(ai, {
           contents: promptText,
           responseSchema: answerSchema,
         });
 
-        const rawJson = (aiRes.text || '{"answers":[]}')
-          .replace(/^```json\s*/i, '')
-          .replace(/```$/i, '')
-          .trim();
-        const parsed = JSON.parse(rawJson);
-        if (Array.isArray(parsed.answers)) {
-          parsed.answers.forEach((item: any, arrIdx: number) => {
+        const parsedAnswers = parseSolveAnswersJsonSafe(aiRes.text || '');
+        if (parsedAnswers.length > 0) {
+          parsedAnswers.forEach((item: any, arrIdx: number) => {
             if (!item || isBlankOrPlaceholderAnswerServer(item.correctAnswer)) return;
             const rawNum = Number(item.questionNumber);
             let targetQ: any = null;
@@ -4159,7 +4214,7 @@ ${qSummaryText}
               targetQ = batch[rawNum - 1];
             } else if (item.questionId) {
               targetQ = batch.find((q) => String(q.id) === String(item.questionId));
-            } else if (parsed.answers.length === batch.length) {
+            } else if (parsedAnswers.length === batch.length) {
               targetQ = batch[arrIdx];
             }
             if (!targetQ) return;
@@ -4171,26 +4226,39 @@ ${qSummaryText}
         }
       };
 
-      const runBatchesInPairs = async (questionsList: any[], batchSize: number, isStrictRetry: boolean) => {
-        const batches: any[][] = [];
+      const runBatchesSequentially = async (questionsList: any[], batchSize: number, isStrictRetry: boolean) => {
         for (let i = 0; i < questionsList.length; i += batchSize) {
-          batches.push(questionsList.slice(i, i + batchSize));
-        }
-        for (let i = 0; i < batches.length; i += 2) {
-          const pair = batches.slice(i, i + 2);
-          await Promise.all(pair.map((b) => solveBatchWithAi(b, isStrictRetry)));
+          const batch = questionsList.slice(i, i + batchSize);
+          try {
+            await solveBatchWithAi(batch, isStrictRetry);
+          } catch (batchErr: any) {
+            lastBatchErr = batchErr;
+            console.warn(`Solve batch (${batch.length} qs, retry=${isStrictRetry}) encountered error:`, batchErr?.message || batchErr);
+            const msg = String(batchErr?.message || '');
+            // Stop issuing further retry calls immediately on hard daily quota exhaustion
+            if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403') || msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+              break;
+            }
+          }
+          if (i + batchSize < questionsList.length) {
+            await new Promise((r) => setTimeout(r, 120));
+          }
         }
       };
 
-      // Pass 1: fast reliable batches of 18
-      await runBatchesInPairs(targetQuestions, 18, false);
+      // Pass 1: clean sequential batches of 10 (prevents 503 burst drops & truncation)
+      await runBatchesSequentially(targetQuestions, 10, false);
 
-      // Targeted retry passes if ANY question was skipped or unresolved
-      const retryBatchSizes = [8, 2, 1];
+      // Targeted sequential retry passes if ANY question was skipped or unresolved
+      const retryBatchSizes = [4, 1];
       for (const rSize of retryBatchSizes) {
         const stillMissing = targetQuestions.filter((q: any) => !answerMap.has(String(q.id)));
         if (stillMissing.length === 0) break;
-        await runBatchesInPairs(stillMissing, rSize, true);
+        const errMsg = String(lastBatchErr?.message || '');
+        if (errMsg.includes('API_KEY_INVALID') || errMsg.includes('429') || errMsg.includes('RESOURCE_EXHAUSTED')) {
+          break;
+        }
+        await runBatchesSequentially(stillMissing, rSize, true);
       }
 
       if (getDeletedExamBankSet().has(bank.id)) {
@@ -4216,10 +4284,16 @@ ${qSummaryText}
           updatedCount++;
           return { ...q, correctAnswer: cleanedAns };
         });
-      liveBank.updatedAt = new Date().toISOString();
-      saveDatabase();
 
-      return res.json({ success: true, bank: liveBank, updatedCount });
+      if (updatedCount > 0) {
+        liveBank.updatedAt = new Date().toISOString();
+        saveDatabase();
+      } else if (lastBatchErr) {
+        throw lastBatchErr;
+      }
+
+      const remainingUnansweredCount = targetQuestions.filter((q: any) => !answerMap.has(String(q.id))).length;
+      return res.json({ success: true, bank: liveBank, updatedCount, remainingUnansweredCount });
     } catch (err: any) {
       console.error('Error in /api/exams/solve-answers:', err);
       const rawMsg = String(err?.message || '');

@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796672175413,
+    "lastUpdatedTimestamp": 1796679220284,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -185,8 +185,8 @@
   "deletedExamQuestionIds": [
     "q_1796484509294_1_7g3i"
   ],
-  "version": 82,
-  "lastUpdated": "2026-12-07T19:36:15.413Z",
-  "lastUpdatedTimestamp": 1796672175413,
+  "version": 105,
+  "lastUpdated": "2026-12-07T21:33:40.284Z",
+  "lastUpdatedTimestamp": 1796679220284,
   "isManagerConfigured": true
 }

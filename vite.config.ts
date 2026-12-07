@@ -53,7 +53,11 @@ export default defineConfig(() => {
           navigateFallbackDenylist: [/^\/api/, /^\/uploads/],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*/i,
+              urlPattern: /\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: /\/uploads\/.*/i,
               handler: 'NetworkOnly',
             },
             {
