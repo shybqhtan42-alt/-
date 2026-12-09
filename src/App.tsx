@@ -193,12 +193,16 @@ export default function App() {
     const handleDataUpdated = () => {
       doSync();
     };
+    const handleSelfQuizUpdated = () => {
+      setSelfQuizzes(storageService.getSelfQuizzes());
+    };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', doSync);
     window.addEventListener('online', doSync);
     window.addEventListener('pageshow', doSync);
     window.addEventListener('storage', doSync);
     window.addEventListener('al_basheer_data_updated', handleDataUpdated);
+    window.addEventListener('al_basheer_self_quiz_updated', handleSelfQuizUpdated);
 
     return () => {
       if (eventSource) {
@@ -213,6 +217,7 @@ export default function App() {
       window.removeEventListener('pageshow', doSync);
       window.removeEventListener('storage', doSync);
       window.removeEventListener('al_basheer_data_updated', handleDataUpdated);
+      window.removeEventListener('al_basheer_self_quiz_updated', handleSelfQuizUpdated);
     };
   }, []);
 

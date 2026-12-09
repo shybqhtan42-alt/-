@@ -31,7 +31,8 @@ const DEFAULT_CONFIG = {
   managerSchoolCode: '67890',
   yearGregorian: '2026',
   yearHijri: '1448',
-  studentLoginMode: 'full_credentials' as const,
+  studentLoginMode: 'full_credentials' as 'code_only' | 'full_credentials',
+  configRevision: 0,
   isManagerConfigured: false,
   lastUpdatedTimestamp: 1000,
   customShareUrl: '',
@@ -202,7 +203,7 @@ function loadDatabase(): DatabaseSchema {
     const seenSumKeys = new Set<string>();
     const activeSummaries = loadedSummaries.filter((s: any) => {
       if (!s || !s.id || deletedSumSet.has(s.id)) return false;
-      const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}_${(s.attachmentName || '').trim()}_${(s.attachmentUrl || '').trim()}`;
+      const key = `${(s.title || '').trim()}_${(s.subject || '').trim()}_${(s.grade || '').trim()}_${(s.category || '').trim()}_${(s.attachmentName || '').trim()}_${(s.attachmentUrl || '').trim()}_${(s.summaryText || '').trim().slice(0, 80)}`;
       if (seenSumIds.has(s.id) || seenSumKeys.has(key)) return false;
       seenSumIds.add(s.id);
       seenSumKeys.add(key);
@@ -1073,6 +1074,9 @@ async function startServer() {
 
   // 1. Full state sync endpoint (used by all devices to sync on load and poll)
   app.get('/api/sync', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const now = Date.now();
     // Student is considered online only if heartbeat was received within the last 8 seconds
     const activeThreshold = 8000;
@@ -1133,9 +1137,18 @@ async function startServer() {
     });
   });
 
-  // 2. Rehydration endpoint: Safe merge that preserves existing server config, students, and files
+  // 2. Rehydration endpoint: Safe merge that preserves existing server config, students, summaries, and self-quizzes
   app.post('/api/rehydrate', (req, res) => {
-    const { config, students, summaries, deletedSummaryIds, deletedStudentIds, lastUpdatedTimestamp } = req.body || {};
+    const {
+      config,
+      students,
+      summaries,
+      selfQuizzes,
+      deletedSummaryIds,
+      deletedStudentIds,
+      deletedSelfQuizIds,
+      lastUpdatedTimestamp,
+    } = req.body || {};
     const clientTimestamp = typeof lastUpdatedTimestamp === 'number' ? lastUpdatedTimestamp : 0;
     let changed = false;
 
@@ -1254,6 +1267,40 @@ async function startServer() {
       }
     }
 
+    if (Array.isArray(deletedSelfQuizIds) && deletedSelfQuizIds.length > 0) {
+      const delQuizSet = new Set(db.deletedSelfQuizIds || []);
+      const prevSize = delQuizSet.size;
+      deletedSelfQuizIds.forEach((id: string) => delQuizSet.add(id));
+      if (delQuizSet.size !== prevSize) {
+        db.deletedSelfQuizIds = Array.from(delQuizSet);
+        changed = true;
+      }
+    }
+
+    if (Array.isArray(selfQuizzes) && selfQuizzes.length > 0) {
+      const delQuizSet = new Set(db.deletedSelfQuizIds || []);
+      if (!Array.isArray(db.selfQuizzes)) db.selfQuizzes = [];
+      const existingQuizMap = new Map<string, any>();
+      db.selfQuizzes.forEach((qz: any) => {
+        if (qz && qz.id && !delQuizSet.has(qz.id)) existingQuizMap.set(qz.id, qz);
+      });
+      let quizChanged = false;
+      for (const qz of selfQuizzes) {
+        if (qz && qz.id && !delQuizSet.has(qz.id) && !existingQuizMap.has(qz.id)) {
+          const qs = Array.isArray(qz.questions) ? qz.questions : [];
+          // Only rehydrate full quiz objects that retain valid questions
+          if (qs.length > 0) {
+            existingQuizMap.set(qz.id, qz);
+            quizChanged = true;
+          }
+        }
+      }
+      if (quizChanged) {
+        db.selfQuizzes = Array.from(existingQuizMap.values());
+        changed = true;
+      }
+    }
+
     if (changed) {
       db.isManagerConfigured = true;
       db.lastUpdatedTimestamp = Math.max(clientTimestamp, (db.lastUpdatedTimestamp || 0) + 1, Date.now());
@@ -1276,6 +1323,9 @@ async function startServer() {
   });
 
   app.post('/api/config', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const { serverVersion: _sv, ...incoming } = (req.body || {}) as Record<string, any>;
     const timestamp = Math.max(incoming.lastUpdatedTimestamp || 0, (db.lastUpdatedTimestamp || 0) + 1, Date.now());
     const nextStudentCode =
@@ -1290,6 +1340,7 @@ async function startServer() {
       incoming.studentLoginMode === 'code_only' || incoming.studentLoginMode === 'full_credentials'
         ? incoming.studentLoginMode
         : (db.config.studentLoginMode || 'full_credentials');
+    const nextConfigRevision = (typeof (db.config as any).configRevision === 'number' ? (db.config as any).configRevision : 0) + 1;
 
     db.config = {
       ...DEFAULT_CONFIG,
@@ -1298,6 +1349,7 @@ async function startServer() {
       studentSchoolCode: nextStudentCode,
       managerSchoolCode: nextManagerCode,
       studentLoginMode: nextLoginMode,
+      configRevision: nextConfigRevision,
       isGamesTabEnabled: incoming.isGamesTabEnabled !== undefined ? Boolean(incoming.isGamesTabEnabled) : Boolean(db.config.isGamesTabEnabled),
       isLatestSpotlightEnabled: incoming.isLatestSpotlightEnabled !== undefined ? Boolean(incoming.isLatestSpotlightEnabled) : Boolean(db.config.isLatestSpotlightEnabled),
       defaultGrade: incoming.defaultGrade || db.config.defaultGrade || 'ثاني متوسط',
@@ -1585,16 +1637,22 @@ async function startServer() {
     }
 
     // 2. Check if an exact duplicate submission (double-tap of same title, subject, grade, category, attachment, and text) already exists
-    const duplicateIndex = db.summaries.findIndex(
-      (s) =>
-        s &&
+    const incomingUrl = String(summaryData.attachmentUrl || '').trim();
+    const duplicateIndex = db.summaries.findIndex((s) => {
+      if (!s) return false;
+      const existingUrl = String(s.attachmentUrl || '').trim();
+      if (incomingUrl && existingUrl && incomingUrl !== existingUrl) {
+        return false;
+      }
+      return (
         (s.title || '').trim() === (summaryData.title || '').trim() &&
         (s.subject || '').trim() === (summaryData.subject || '').trim() &&
         (s.grade || '').trim() === (summaryData.grade || '').trim() &&
         (s.category || '').trim() === (summaryData.category || '').trim() &&
         (s.attachmentName || '').trim() === (summaryData.attachmentName || '').trim() &&
         (s.summaryText || '').trim().slice(0, 80) === (summaryData.summaryText || '').trim().slice(0, 80)
-    );
+      );
+    });
     if (duplicateIndex !== -1) {
       console.log(`Prevented duplicate double-tap summary in /api/summaries: "${summaryData.title}"`);
       db.summaries[duplicateIndex] = { ...db.summaries[duplicateIndex], ...summaryData, id: db.summaries[duplicateIndex].id };
@@ -3338,8 +3396,13 @@ async function startServer() {
   };
 
   const requireManagerExamAuth = (req: express.Request, res: express.Response): boolean => {
-    const providedCode = String(req.headers['x-manager-code'] || '').trim();
-    const expectedCode = String(db.config?.managerSchoolCode || '67890').trim();
+    const rawHdr = String(req.headers['x-manager-code'] || '').trim();
+    let decodedHdr = rawHdr;
+    try {
+      decodedHdr = decodeURIComponent(rawHdr);
+    } catch {}
+    const providedCode = normalizeDigitsServer(decodedHdr);
+    const expectedCode = normalizeDigitsServer(String(db.config?.managerSchoolCode || '67890').trim());
     if (!providedCode || providedCode !== expectedCode) {
       res.status(401).json({ error: 'هذه الخدمة حصرية لمدير المنصة فقط.' });
       return false;
@@ -4425,8 +4488,12 @@ ${qSummaryText}
     managerHeaderCode?: string
   ): { allowed: boolean; resolvedName: string; student?: any; reason?: string } => {
     const cleanFullName = String(payload.studentFullName || '').trim();
-    const expectedMgr = String(db.config?.managerSchoolCode || '67890').trim();
-    if (managerHeaderCode && managerHeaderCode.trim() === expectedMgr) {
+    const expectedMgr = normalizeDigitsServer(String(db.config?.managerSchoolCode || '67890').trim());
+    let decodedMgrHeader = String(managerHeaderCode || '').trim();
+    try {
+      decodedMgrHeader = decodeURIComponent(decodedMgrHeader);
+    } catch {}
+    if (decodedMgrHeader && normalizeDigitsServer(decodedMgrHeader) === expectedMgr) {
       return {
         allowed: true,
         resolvedName: cleanFullName || 'مدير المنصة (معاينة)',
@@ -4588,6 +4655,9 @@ ${qSummaryText}
 
   // Student-facing: list active quizzes without answers
   app.get('/api/quizzes', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     const delSet = new Set<string>(db.deletedSelfQuizIds || []);
     const active = (db.selfQuizzes || [])
       .filter((qz: any) => qz && qz.id && !delSet.has(qz.id) && qz.isPublished !== false)
@@ -4701,6 +4771,9 @@ ${qSummaryText}
 
   // Manager-only: list all self-quizzes (with answers) & all student attempts
   app.get('/api/manager/quizzes', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     if (!requireManagerExamAuth(req, res)) return;
     const delQuizSet = new Set<string>(db.deletedSelfQuizIds || []);
     const delAttemptSet = new Set<string>(db.deletedSelfQuizAttemptIds || []);
@@ -4711,6 +4784,9 @@ ${qSummaryText}
 
   // Manager-only: create or update a self-quiz
   app.post('/api/manager/quizzes', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     if (!requireManagerExamAuth(req, res)) return;
     try {
       const payload = req.body?.quiz || req.body;

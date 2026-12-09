@@ -253,7 +253,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
       if (!isExplanationsEnabled && normalizeCategory(item.category, item.attachmentType) === 'الشروحات') {
         return false;
       }
-      const key = `${(item.title || '').trim()}_${(item.subject || '').trim()}_${(item.grade || '').trim()}_${(item.category || '').trim()}`;
+      const key = `${(item.title || '').trim()}_${(item.subject || '').trim()}_${(item.grade || '').trim()}_${(item.category || '').trim()}_${(item.attachmentName || '').trim()}_${(item.attachmentUrl || '').trim()}_${(item.summaryText || '').trim().slice(0, 60)}`;
       if (seenIds.has(item.id) || seenKeys.has(key)) return false;
       seenIds.add(item.id);
       seenKeys.add(key);
@@ -409,32 +409,6 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         />
       ) : !selectedSubject ? (
         <div className="space-y-4">
-          {/* اختبر نفسك — متاح حصرياً داخل خانة المواد فقط */}
-          <div className="bg-white p-4 sm:p-5 rounded-2xl border border-emerald-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-start sm:items-center gap-3">
-              <div className="w-11 h-11 rounded-xl bg-emerald-700 text-white flex items-center justify-center shrink-0">
-                <ClipboardCheck className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-base sm:text-lg font-black text-slate-900">
-                  اختبر نفسك
-                </h2>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  اختر المادة وأجب عن الأسئلة مباشرة داخل الموقع لتظهر نتيجتك فوراً.
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setIsSelfTestOpen(true)}
-              className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-black rounded-xl transition-colors flex items-center justify-center gap-2 shrink-0 cursor-pointer min-h-[44px]"
-            >
-              <span>ابدأ اختبارك الآن</span>
-              <ArrowLeft className="w-4 h-4" />
-            </button>
-          </div>
-
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <div className="flex items-center gap-2 text-emerald-800 font-bold text-xs mb-1">
@@ -499,6 +473,42 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
                 </div>
               );
             })}
+
+            {/* اختبر نفسك — بجانب مادة التوجيه والإرشاد داخل خانة المواد فقط */}
+            <div
+              role="button"
+              tabIndex={0}
+              onClick={() => setIsSelfTestOpen(true)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setIsSelfTestOpen(true);
+                }
+              }}
+              className="bg-white p-3.5 sm:p-5 rounded-2xl border-2 border-emerald-300 hover:border-emerald-600 transition-all cursor-pointer group shadow-2xs hover:shadow-md flex flex-col justify-between"
+            >
+              <div className="space-y-2 sm:space-y-3">
+                <div className="flex items-center justify-between gap-1">
+                  <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center group-hover:scale-105 transition-transform shrink-0">
+                    <ClipboardCheck className="w-4 h-4 sm:w-6 sm:h-6" />
+                  </div>
+                  <span className="text-[10px] sm:text-[11px] font-black text-slate-800 bg-slate-100/90 px-2 py-0.5 rounded-full shrink-0 border border-slate-200/60 tabular-nums">
+                    {(selfQuizzes || []).filter((qz) => qz && qz.isPublished !== false && matchesSelectedGrade(qz.grade)).length} متاح
+                  </span>
+                </div>
+
+                <div>
+                  <h3 className="text-xs sm:text-base font-black text-slate-950 group-hover:text-emerald-800 transition-colors leading-snug">
+                    اختبر نفسك
+                  </h3>
+                </div>
+              </div>
+
+              <div className="pt-2 sm:pt-3 mt-2 sm:mt-3 border-t border-slate-200/80 flex items-center justify-between text-[11px] sm:text-xs font-black text-emerald-800 group-hover:text-emerald-950">
+                <span>دخول الاختبار</span>
+                <ArrowLeft className="w-3.5 h-3.5 group-hover:-translate-x-1 transition-transform" />
+              </div>
+            </div>
           </div>
 
           {/* Latest Published Summaries & Worksheets Section */}

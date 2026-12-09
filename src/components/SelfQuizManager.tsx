@@ -9,6 +9,7 @@ import {
   SelfQuizAttempt,
   SelfQuizQuestion,
 } from '../types';
+import { storageService } from '../services/storageService';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -46,10 +47,15 @@ function readFileAsBase64(file: File): Promise<string> {
 }
 
 export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShowToast }) => {
-  const managerCode = String(config.managerSchoolCode || '67890').trim();
+  const managerCode = encodeURIComponent(
+    String(config.managerSchoolCode || '67890')
+      .trim()
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+  );
 
   const [subTab, setSubTab] = useState<'quizzes' | 'results'>('quizzes');
-  const [quizzes, setQuizzes] = useState<SelfQuiz[]>([]);
+  const [quizzes, setQuizzes] = useState<SelfQuiz[]>(() => storageService.getManagerSelfQuizzesBackup());
   const [attempts, setAttempts] = useState<SelfQuizAttempt[]>([]);
   const [isLoading, setIsLoading] = useState(false);
 
@@ -58,12 +64,14 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
   const [editingQuizId, setEditingQuizId] = useState<string | null>(null);
   const [quizTitle, setQuizTitle] = useState('');
   const [quizSubject, setQuizSubject] = useState<string>('العلوم');
-  const [quizGrade, setQuizGrade] = useState<string>(config.defaultGrade || 'ثاني متوسط');
+  const [quizGrade, setQuizGrade] = useState<string>('عام لجميع الصفوف');
   const [quizAccessMode, setQuizAccessMode] = useState<SelfQuizAccessMode>('public');
   const [quizPublished, setQuizPublished] = useState<boolean>(true);
   const [quizQuestions, setQuizQuestions] = useState<SelfQuizQuestion[]>([]);
   const [isSavingQuiz, setIsSavingQuiz] = useState(false);
   const [editorError, setEditorError] = useState<string | null>(null);
+  const [pendingDeleteQuiz, setPendingDeleteQuiz] = useState<SelfQuiz | null>(null);
+  const [isDeletingQuiz, setIsDeletingQuiz] = useState(false);
 
   // Manual single question entry state
   const [qType, setQType] = useState<ExamQuestionType>('mcq');
@@ -89,16 +97,55 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setIsLoading(true);
     try {
       const res = await fetch(`/api/manager/quizzes?_t=${Date.now()}`, {
-        headers: { 'x-manager-code': managerCode },
+        headers: {
+          'x-manager-code': managerCode,
+          'Cache-Control': 'no-cache, no-store, must-revalidate',
+        },
         cache: 'no-store',
       });
       if (res.ok) {
         const data = await res.json();
-        if (Array.isArray(data.quizzes)) setQuizzes(data.quizzes);
+        if (Array.isArray(data.quizzes)) {
+          const deletedLocal = new Set(storageService.getDeletedSelfQuizIds());
+          const serverIds = new Set(data.quizzes.map((q: any) => String(q?.id || '')));
+          const localBackup = storageService.getManagerSelfQuizzesBackup().filter(
+            (lq) => lq && lq.id && !deletedLocal.has(String(lq.id)) && !serverIds.has(String(lq.id)) && Array.isArray(lq.questions) && lq.questions.length > 0
+          );
+
+          // If local manager backup has non-deleted quizzes missing from a freshly restarted server, restore them automatically
+          if (localBackup.length > 0 && data.quizzes.length === 0) {
+            await fetch('/api/rehydrate', {
+              method: 'POST',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                selfQuizzes: localBackup,
+                deletedSelfQuizIds: Array.from(deletedLocal),
+                lastUpdatedTimestamp: Date.now(),
+              }),
+            }).catch(() => {});
+            const refreshed = await fetch(`/api/manager/quizzes?_t=${Date.now()}`, {
+              headers: { 'x-manager-code': managerCode },
+              cache: 'no-store',
+            }).catch(() => null);
+            if (refreshed && refreshed.ok) {
+              const refData = await refreshed.json().catch(() => null);
+              if (refData && Array.isArray(refData.quizzes)) {
+                setQuizzes(refData.quizzes);
+                storageService.saveManagerSelfQuizzesBackup(refData.quizzes);
+                if (Array.isArray(refData.attempts)) setAttempts(refData.attempts);
+                return;
+              }
+            }
+          }
+
+          setQuizzes(data.quizzes);
+          storageService.saveManagerSelfQuizzesBackup(data.quizzes);
+        }
         if (Array.isArray(data.attempts)) setAttempts(data.attempts);
       }
     } catch {
-      // ignore transient network errors
+      // ignore transient network errors and retain cached state
     } finally {
       setIsLoading(false);
     }
@@ -129,10 +176,15 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setEditingQuizId(null);
     setQuizTitle('');
     setQuizSubject('العلوم');
-    setQuizGrade(config.defaultGrade || 'ثاني متوسط');
+    setQuizGrade('عام لجميع الصفوف');
     setQuizAccessMode('public');
     setQuizPublished(true);
     setQuizQuestions([]);
+    setQPrompt('');
+    setQOptions(['', '', '', '']);
+    setQCorrectAnswer('');
+    setQMatchingLeft('');
+    setQMatchingRight('');
     setEditorError(null);
     setExtractRawText('');
     setExtractFiles([]);
@@ -157,28 +209,23 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setIsEditing(true);
   };
 
-  const handleAddManualQuestion = () => {
+  const buildDraftManualQuestion = (): { question?: SelfQuizQuestion; error?: string } => {
     const cleanPrompt = qPrompt.trim();
     if (!cleanPrompt) {
-      setEditorError('يرجى كتابة نص السؤال أولاً.');
-      return;
+      return { error: 'يرجى كتابة نص السؤال أولاً.' };
     }
-    setEditorError(null);
 
     if (qType === 'mcq') {
       const validOpts = qOptions.map((o) => o.trim()).filter(Boolean);
       if (validOpts.length < 2) {
-        setEditorError('يرجى إدخال خيارين على الأقل لسؤال الاختيار من متعدد.');
-        return;
+        return { error: 'يرجى إدخال خيارين على الأقل لسؤال الاختيار من متعدد.' };
       }
       const chosenCorrect = qCorrectAnswer.trim() || validOpts[0];
       if (!validOpts.includes(chosenCorrect)) {
-        setEditorError('يرجى تحديد الإجابة الصحيحة من ضمن الخيارات.');
-        return;
+        return { error: 'يرجى تحديد الإجابة الصحيحة من ضمن الخيارات.' };
       }
-      setQuizQuestions((prev) => [
-        ...prev,
-        {
+      return {
+        question: {
           id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           questionType: 'mcq',
           prompt: cleanPrompt,
@@ -186,18 +233,13 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
           correctAnswer: chosenCorrect,
           points: 1,
         },
-      ]);
-      setQPrompt('');
-      setQOptions(['', '', '', '']);
-      setQCorrectAnswer('');
-      return;
+      };
     }
 
     if (qType === 'true_false') {
       const tfAns = qCorrectAnswer === 'خطأ' ? 'خطأ' : 'صح';
-      setQuizQuestions((prev) => [
-        ...prev,
-        {
+      return {
+        question: {
           id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           questionType: 'true_false',
           prompt: cleanPrompt,
@@ -205,22 +247,17 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
           correctAnswer: tfAns,
           points: 1,
         },
-      ]);
-      setQPrompt('');
-      setQCorrectAnswer('');
-      return;
+      };
     }
 
     if (qType === 'matching') {
       const leftLines = qMatchingLeft.split('\n').map((l) => l.trim()).filter(Boolean);
       const rightLines = qMatchingRight.split('\n').map((l) => l.trim()).filter(Boolean);
       if (leftLines.length < 1 || rightLines.length < 1) {
-        setEditorError('يرجى كتابة عناصر العمود (أ) وعناصر العمود (ب) للمزاوجة.');
-        return;
+        return { error: 'يرجى كتابة عناصر العمود (أ) وعناصر العمود (ب) للمزاوجة.' };
       }
-      setQuizQuestions((prev) => [
-        ...prev,
-        {
+      return {
+        question: {
           id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           questionType: 'matching',
           prompt: cleanPrompt,
@@ -229,22 +266,14 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
           correctAnswer: qCorrectAnswer.trim() || leftLines.map((_, i) => `${i + 1}-${i + 1}`).join('، '),
           points: 1,
         },
-      ]);
-      setQPrompt('');
-      setQMatchingLeft('');
-      setQMatchingRight('');
-      setQCorrectAnswer('');
-      return;
+      };
     }
 
-    // fill_blank / essay
     if (!qCorrectAnswer.trim()) {
-      setEditorError('يرجى كتابة الإجابة النموذجية الصحيحة ليتم التصحيح التلقائي للطالب.');
-      return;
+      return { error: 'يرجى كتابة الإجابة النموذجية الصحيحة ليتم التصحيح التلقائي للطالب.' };
     }
-    setQuizQuestions((prev) => [
-      ...prev,
-      {
+    return {
+      question: {
         id: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         questionType: qType,
         prompt: cleanPrompt,
@@ -252,9 +281,22 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
         correctAnswer: qCorrectAnswer.trim(),
         points: 1,
       },
-    ]);
+    };
+  };
+
+  const handleAddManualQuestion = () => {
+    const built = buildDraftManualQuestion();
+    if (built.error || !built.question) {
+      setEditorError(built.error || 'يرجى استكمال بيانات السؤال.');
+      return;
+    }
+    setEditorError(null);
+    setQuizQuestions((prev) => [...prev, built.question!]);
     setQPrompt('');
+    setQOptions(['', '', '', '']);
     setQCorrectAnswer('');
+    setQMatchingLeft('');
+    setQMatchingRight('');
   };
 
   const handleExtractFromFileOrText = async () => {
@@ -278,6 +320,7 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
 
       const res = await fetch('/api/manager/quizzes/extract', {
         method: 'POST',
+        cache: 'no-store',
         headers: {
           'Content-Type': 'application/json',
           'x-manager-code': managerCode,
@@ -320,7 +363,19 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
       setEditorError('يرجى كتابة عنوان الاختبار.');
       return;
     }
-    if (quizQuestions.length === 0) {
+
+    // Auto-include any question currently typed in the manual draft fields so it is never lost
+    let questionsToSave = [...quizQuestions];
+    if (qPrompt.trim()) {
+      const draftBuilt = buildDraftManualQuestion();
+      if (draftBuilt.error || !draftBuilt.question) {
+        setEditorError(draftBuilt.error || 'يرجى استكمال بيانات السؤال المكتوب قبل الحفظ.');
+        return;
+      }
+      questionsToSave.push(draftBuilt.question);
+    }
+
+    if (questionsToSave.length === 0) {
       setEditorError('أضف سؤالاً واحداً على الأقل يدوياً أو عبر استخراج الملف قبل الحفظ.');
       return;
     }
@@ -328,35 +383,54 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setEditorError(null);
     setIsSavingQuiz(true);
     try {
-      const res = await fetch('/api/manager/quizzes', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-manager-code': managerCode,
-        },
-        body: JSON.stringify({
-          quiz: {
-            id: editingQuizId || undefined,
-            title: quizTitle.trim(),
-            subject: quizSubject,
-            grade: quizGrade,
-            accessMode: quizAccessMode,
-            isPublished: quizPublished,
-            questions: quizQuestions,
+      const saveReq = () =>
+        fetch('/api/manager/quizzes', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-manager-code': managerCode,
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
           },
-        }),
-      });
+          body: JSON.stringify({
+            quiz: {
+              id: editingQuizId || undefined,
+              title: quizTitle.trim(),
+              subject: quizSubject,
+              grade: quizGrade,
+              accessMode: quizAccessMode,
+              isPublished: quizPublished,
+              questions: questionsToSave,
+            },
+          }),
+        });
+
+      let res: Response;
+      try {
+        res = await saveReq();
+      } catch {
+        await new Promise((r) => setTimeout(r, 350));
+        res = await saveReq();
+      }
+
       const data = await res.json().catch(() => null);
       if (!res.ok || !data?.quiz) {
         setEditorError(data?.error || 'تعذر حفظ الاختبار.');
         return;
       }
 
-      await loadQuizzesAndResults();
+      const savedQuiz: SelfQuiz = data.quiz;
+      setQuizzes((prev) => {
+        const exists = prev.some((q) => q.id === savedQuiz.id);
+        const next = exists ? prev.map((q) => (q.id === savedQuiz.id ? savedQuiz : q)) : [savedQuiz, ...prev];
+        storageService.saveManagerSelfQuizzesBackup(next);
+        return next;
+      });
+      storageService.upsertSelfQuizLocally(savedQuiz);
       window.dispatchEvent(new CustomEvent('al_basheer_data_updated'));
       setIsEditing(false);
       resetEditor();
-      onShowToast?.('تم حفظ الاختبار ونشره بنجاح لجميع الأجهزة!');
+      onShowToast?.('تم حفظ الاختبار والأسئلة وتثبيته لجميع الطلاب بنجاح!');
     } catch {
       setEditorError('تعذر الاتصال بالخادم أثناء الحفظ.');
     } finally {
@@ -364,18 +438,32 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     }
   };
 
-  const handleDeleteQuiz = async (id: string) => {
+  const confirmDeleteQuiz = async () => {
+    if (!pendingDeleteQuiz || isDeletingQuiz) return;
+    const id = pendingDeleteQuiz.id;
+    setIsDeletingQuiz(true);
     try {
+      storageService.removeSelfQuizLocally(id);
       const res = await fetch(`/api/manager/quizzes/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        cache: 'no-store',
         headers: { 'x-manager-code': managerCode },
       });
       if (res.ok) {
-        setQuizzes((prev) => prev.filter((q) => q.id !== id));
+        setQuizzes((prev) => {
+          const next = prev.filter((q) => q.id !== id);
+          storageService.saveManagerSelfQuizzesBackup(next);
+          return next;
+        });
         window.dispatchEvent(new CustomEvent('al_basheer_data_updated'));
         onShowToast?.('تم حذف الاختبار نهائياً');
+        setPendingDeleteQuiz(null);
       }
-    } catch {}
+    } catch {
+      // ignore
+    } finally {
+      setIsDeletingQuiz(false);
+    }
   };
 
   const handleDeleteAttempt = async (id: string) => {
@@ -518,7 +606,7 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDeleteQuiz(qz.id)}
+                          onClick={() => setPendingDeleteQuiz(qz)}
                           className="p-2 text-rose-600 hover:bg-rose-50 rounded-xl border border-rose-200 cursor-pointer min-h-[38px]"
                           title="حذف الاختبار نهائياً"
                         >
@@ -591,12 +679,12 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
                       onChange={(e) => setQuizGrade(e.target.value)}
                       className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold min-h-[42px]"
                     >
+                      <option value="عام لجميع الصفوف">عام لجميع الصفوف</option>
                       {AVAILABLE_GRADES.map((g) => (
                         <option key={g} value={g}>
                           {g}
                         </option>
                       ))}
-                      <option value="عام لجميع الصفوف">عام لجميع الصفوف</option>
                     </select>
                   </div>
                 </div>
@@ -1141,6 +1229,49 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Quiz Delete Confirmation Modal (prevents accidental deletion on tap) */}
+      {pendingDeleteQuiz && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !isDeletingQuiz && setPendingDeleteQuiz(null)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-md w-full p-5 sm:p-6 space-y-4 border border-slate-200 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-base font-black text-slate-900">تأكيد حذف الاختبار</h4>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  هل أنت متأكد من حذف اختبار <span className="font-black text-slate-900">«{pendingDeleteQuiz.title}»</span> نهائياً مع أسئلته من جميع الأجهزة؟
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                disabled={isDeletingQuiz}
+                onClick={() => setPendingDeleteQuiz(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer min-h-[38px]"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingQuiz}
+                onClick={confirmDeleteQuiz}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-xl text-xs font-black cursor-pointer min-h-[38px]"
+              >
+                {isDeletingQuiz ? 'جاري الحذف...' : 'نعم، حذف الاختبار نهائياً'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

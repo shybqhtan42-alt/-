@@ -462,7 +462,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         } catch {
           uploadBlob = file;
         }
-      } else if (file.size <= 1_500_000) {
+      } else if (file.size <= 4_500_000) {
         optionalBase64 = await new Promise<string>((resolve) => {
           const reader = new FileReader();
           reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
@@ -471,7 +471,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         });
       }
 
-      setAttachmentBase64(!isVid && optionalBase64 && optionalBase64.length <= 2_000_000 ? optionalBase64 : '');
+      setAttachmentBase64(!isVid && optionalBase64 && optionalBase64.length <= 6_500_000 ? optionalBase64 : '');
 
       if (isVid) {
         setSummaryCategory('الشروحات');
@@ -479,25 +479,40 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         setSummaryIsImportant(false);
       }
 
-      // 1. Try streaming raw binary directly to server (/api/upload-raw) — no base64 overhead, supports large files cleanly
-      let uploadRes: Response | null = null;
-      let isStaticHostWithoutApi = false;
-      try {
-        uploadRes = await fetch(`/api/upload-raw?fileName=${encodeURIComponent(file.name)}`, {
+      // 1. Try streaming raw binary directly to server (/api/upload-raw) with automatic retry — ensures every file reaches all phones
+      const tryRawUpload = () =>
+        fetch(`/api/upload-raw?fileName=${encodeURIComponent(file.name)}`, {
           method: 'POST',
+          cache: 'no-store',
           headers: {
             'Content-Type': mimeType || 'application/octet-stream',
             'x-file-name': encodeURIComponent(file.name),
           },
           body: uploadBlob,
         });
+
+      let uploadRes: Response | null = null;
+      let isStaticHostWithoutApi = false;
+      try {
+        uploadRes = await tryRawUpload();
         const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
         isStaticHostWithoutApi =
           uploadRes.status === 404 ||
           uploadRes.status === 405 ||
           (uploadRes.ok && ct.includes('text/html'));
       } catch {
-        isStaticHostWithoutApi = true;
+        // Retry once on transient cellular/Wi-Fi drop before assuming offline
+        try {
+          await new Promise((r) => setTimeout(r, 400));
+          uploadRes = await tryRawUpload();
+          const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
+          isStaticHostWithoutApi =
+            uploadRes.status === 404 ||
+            uploadRes.status === 405 ||
+            (uploadRes.ok && ct.includes('text/html'));
+        } catch {
+          uploadRes = null;
+        }
       }
 
       if (!isStaticHostWithoutApi && uploadRes && uploadRes.ok) {
@@ -508,8 +523,30 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         } else {
           throw new Error('لم يرجع الخادم رابط الملف.');
         }
+      } else if (!isStaticHostWithoutApi && optionalBase64) {
+        // Fallback: try JSON base64 upload endpoint on server so the file is shared on all phones
+        const jsonRes = await fetch('/api/upload', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileType: mimeType,
+            fileData: optionalBase64,
+          }),
+        });
+        const jsonCt = (jsonRes.headers.get('content-type') || '').toLowerCase();
+        if (jsonRes.ok && jsonCt.includes('application/json')) {
+          const jsonData = await jsonRes.json().catch(() => null);
+          if (jsonData?.url) {
+            setAttachmentUrl(jsonData.url);
+            showToast(`تم رفع وحفظ ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} بنجاح: ${file.name}`);
+            return;
+          }
+        }
+        throw new Error('تعذر رفع الملف على الخادم، يرجى التأكد من الاتصال والمحاولة مرة أخرى.');
       } else if (isStaticHostWithoutApi) {
-        // Static/offline host (e.g. Netlify without backend): store arbitrarily large files directly in browser IndexedDB without 3MB cap
+        // Static/offline host (without Express backend): store directly in browser IndexedDB
         const idbUrl = await saveBlobToLocalStore(uploadBlob, file.name, mimeType);
         setAttachmentBase64('');
         setAttachmentUrl(idbUrl);
@@ -730,8 +767,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       patch.managerSchoolCode = formSnap.managerSchoolCode.trim();
       dirtyFieldsRef.current.delete('managerSchoolCode');
     }
-    dirtyFieldsRef.current.delete('studentLoginMode');
-    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
+    dirtyFieldsRef.current.add('studentLoginMode');
 
     const optimistic: SchoolConfig = {
       ...config,
@@ -746,15 +782,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     });
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
+    dirtyFieldsRef.current.delete('studentLoginMode');
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
     setSettingsForm((prev) => {
-      const next: SchoolConfig = { ...saved };
-      dirtyFieldsRef.current.forEach((f) => {
-        (next as any)[f] = (prev as any)[f];
-      });
+      const next: SchoolConfig = { ...saved, studentLoginMode: mode };
       settingsFormRef.current = next;
       return next;
     });
-    onUpdateConfig(saved);
+    onUpdateConfig({ ...saved, studentLoginMode: mode });
     showToast(
       mode === 'code_only'
         ? 'تم تثبيت الدخول برمز المدرسة فقط وتعميمه على جميع الجوالات والمتصفحات!'
@@ -991,7 +1026,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               </div>
 
               <div className="text-xs font-bold px-3 py-1 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-full w-fit">
-                النظام النشط: {config.studentLoginMode === 'code_only' ? 'رمز المدرسة فقط' : 'اسم المستخدم + كلمة المرور + رمز المدرسة'}
+                النظام النشط: {(settingsForm.studentLoginMode || config.studentLoginMode) === 'code_only' ? 'رمز المدرسة فقط' : 'اسم المستخدم + كلمة المرور + رمز المدرسة'}
               </div>
             </div>
 
@@ -999,7 +1034,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               {/* Option 1: School Code Only */}
               <label
                 className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-3 ${
-                  config.studentLoginMode === 'code_only'
+                  (settingsForm.studentLoginMode || config.studentLoginMode) === 'code_only'
                     ? 'bg-emerald-50/90 border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
                     : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
                 }`}
@@ -1007,14 +1042,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 <input
                   type="radio"
                   name="tab1StudentLoginMode"
-                  checked={config.studentLoginMode === 'code_only'}
+                  checked={(settingsForm.studentLoginMode || config.studentLoginMode) === 'code_only'}
                   onChange={() => handleUpdateLoginMode('code_only')}
                   className="w-4 h-4 mt-0.5 accent-emerald-700 cursor-pointer shrink-0"
                 />
                 <div className="space-y-1">
                   <div className="font-extrabold text-xs text-slate-900 flex items-center gap-2">
                     <span>دخول برمز المدرسة فقط</span>
-                    {config.studentLoginMode === 'code_only' && (
+                    {(settingsForm.studentLoginMode || config.studentLoginMode) === 'code_only' && (
                       <span className="text-[10px] bg-emerald-700 text-white font-bold px-2 py-0.5 rounded-full">
                         مفعل حالياً
                       </span>
@@ -1029,7 +1064,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
               {/* Option 2: Full Credentials */}
               <label
                 className={`p-4 rounded-xl border-2 cursor-pointer transition-all flex items-start gap-3 ${
-                  config.studentLoginMode !== 'code_only'
+                  (settingsForm.studentLoginMode || config.studentLoginMode) !== 'code_only'
                     ? 'bg-emerald-50/90 border-emerald-600 shadow-xs ring-1 ring-emerald-600/20'
                     : 'bg-slate-50/70 border-slate-200 hover:border-slate-300'
                 }`}
@@ -1037,14 +1072,14 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                 <input
                   type="radio"
                   name="tab1StudentLoginMode"
-                  checked={config.studentLoginMode !== 'code_only'}
+                  checked={(settingsForm.studentLoginMode || config.studentLoginMode) !== 'code_only'}
                   onChange={() => handleUpdateLoginMode('full_credentials')}
                   className="w-4 h-4 mt-0.5 accent-emerald-700 cursor-pointer shrink-0"
                 />
                 <div className="space-y-1">
                   <div className="font-extrabold text-xs text-slate-900 flex items-center gap-2">
                     <span>اسم المستخدم + كلمة المرور + رمز المدرسة</span>
-                    {config.studentLoginMode !== 'code_only' && (
+                    {(settingsForm.studentLoginMode || config.studentLoginMode) !== 'code_only' && (
                       <span className="text-[10px] bg-emerald-700 text-white font-bold px-2 py-0.5 rounded-full">
                         مفعل حالياً
                       </span>

@@ -16,6 +16,8 @@ const STORAGE_KEYS = {
   PENDING_CREATE_SUMMARIES: 'al_basheer_pending_create_summaries_v1',
   PENDING_DELETE_SUMMARIES: 'al_basheer_pending_delete_summaries_v1',
   SELF_QUIZZES: 'al_basheer_self_quizzes_v1',
+  MANAGER_SELF_QUIZZES_FULL: 'al_basheer_manager_self_quizzes_full_v1',
+  DELETED_SELF_QUIZZES: 'al_basheer_deleted_self_quizzes_v1',
 };
 
 export const DEFAULT_CONFIG: SchoolConfig = {
@@ -141,6 +143,8 @@ const pendingDeleteSummaryIds = new Set<string>();
 const pendingDeleteStudentIds = new Set<string>();
 const pendingCreateSummaryIds = new Set<string>();
 const pendingCreateStudentIds = new Set<string>();
+const pendingCreateSelfQuizIds = new Set<string>();
+const pendingDeleteSelfQuizIds = new Set<string>();
 let inFlightMutations = 0;
 let lastLocalMutationAt = 0;
 let configSaveQueue: Promise<any> = Promise.resolve();
@@ -259,16 +263,132 @@ export const storageService = {
   },
 
   getSelfQuizzes(): SelfQuiz[] {
+    const deletedIds = new Set(this.getDeletedSelfQuizIds());
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.SELF_QUIZZES);
       if (raw) {
         const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed)) {
+          return parsed.filter((qz: any) => qz && qz.id && !deletedIds.has(String(qz.id)));
+        }
       }
     } catch {
       // ignore
     }
     return [];
+  },
+
+  getDeletedSelfQuizIds(): string[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.DELETED_SELF_QUIZZES);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.map(String).filter(Boolean);
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  },
+
+  recordDeletedSelfQuizId(id: string): void {
+    if (!id) return;
+    pendingCreateSelfQuizIds.delete(id);
+    pendingDeleteSelfQuizIds.add(id);
+    try {
+      const list = this.getDeletedSelfQuizIds();
+      if (!list.includes(id)) {
+        list.push(id);
+        localStorage.setItem(STORAGE_KEYS.DELETED_SELF_QUIZZES, JSON.stringify(list));
+      }
+    } catch {
+      // ignore
+    }
+  },
+
+  getManagerSelfQuizzesBackup(): SelfQuiz[] {
+    const deletedIds = new Set(this.getDeletedSelfQuizIds());
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.MANAGER_SELF_QUIZZES_FULL);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return parsed.filter((qz: any) => qz && qz.id && !deletedIds.has(String(qz.id)));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  },
+
+  saveManagerSelfQuizzesBackup(quizzes: SelfQuiz[]): void {
+    try {
+      const deletedIds = new Set(this.getDeletedSelfQuizIds());
+      const clean = (Array.isArray(quizzes) ? quizzes : []).filter(
+        (qz) => qz && qz.id && !deletedIds.has(String(qz.id))
+      );
+      localStorage.setItem(STORAGE_KEYS.MANAGER_SELF_QUIZZES_FULL, JSON.stringify(clean));
+      if (clean.length > 0) {
+        this.setManagerCustomized(true);
+      }
+    } catch {
+      // ignore
+    }
+  },
+
+  upsertSelfQuizLocally(quiz: SelfQuiz): SelfQuiz[] {
+    lastLocalMutationAt = Date.now();
+    pendingDeleteSelfQuizIds.delete(quiz.id);
+    pendingCreateSelfQuizIds.add(quiz.id);
+    try {
+      const nextDeleted = this.getDeletedSelfQuizIds().filter((id) => id !== quiz.id);
+      localStorage.setItem(STORAGE_KEYS.DELETED_SELF_QUIZZES, JSON.stringify(nextDeleted));
+    } catch {}
+
+    // Update full manager backup
+    const fullList = this.getManagerSelfQuizzesBackup();
+    const fullIdx = fullList.findIndex((q) => q.id === quiz.id);
+    if (fullIdx >= 0) fullList[fullIdx] = quiz;
+    else fullList.unshift(quiz);
+    this.saveManagerSelfQuizzesBackup(fullList);
+
+    // Update public selfQuizzes list (strip correctAnswer on student cache)
+    const { ...publicCopy } = quiz;
+    const publicList = this.getSelfQuizzes();
+    if (quiz.isPublished === false) {
+      const filtered = publicList.filter((q) => q.id !== quiz.id);
+      this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(filtered));
+      this.notifySelfQuizUpdate();
+      return filtered;
+    }
+    const pubIdx = publicList.findIndex((q) => q.id === quiz.id);
+    if (pubIdx >= 0) publicList[pubIdx] = publicCopy;
+    else publicList.unshift(publicCopy);
+    this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(publicList));
+    this.notifySelfQuizUpdate();
+    return publicList;
+  },
+
+  removeSelfQuizLocally(id: string): SelfQuiz[] {
+    lastLocalMutationAt = Date.now();
+    this.recordDeletedSelfQuizId(id);
+
+    const nextFull = this.getManagerSelfQuizzesBackup().filter((q) => q.id !== id);
+    this.saveManagerSelfQuizzesBackup(nextFull);
+
+    const nextPub = this.getSelfQuizzes().filter((q) => q.id !== id);
+    this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(nextPub));
+    this.notifySelfQuizUpdate();
+    return nextPub;
+  },
+
+  notifySelfQuizUpdate(): void {
+    try {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('al_basheer_self_quiz_updated'));
+      }
+    } catch (_) {}
   },
 
   setLocalVersion(v: number): void {
@@ -529,7 +649,9 @@ export const storageService = {
     version: number;
   } | null> {
     // Never fetch or apply server snapshot while a local write is in flight or just completed
-    if (inFlightMutations > 0 || Date.now() - lastLocalMutationAt < 2500) {
+    const nowCheck = Date.now();
+    if (lastLocalMutationAt > nowCheck) lastLocalMutationAt = nowCheck;
+    if (inFlightMutations > 0 || nowCheck - lastLocalMutationAt < 4000) {
       return null;
     }
 
@@ -605,7 +727,9 @@ export const storageService = {
         const data = await res.json();
 
         // If a local mutation occurred while this sync request was in-flight, do not overwrite with stale snapshot
-        if (inFlightMutations > 0 || lastLocalMutationAt > syncStartedAt || Date.now() - lastLocalMutationAt < 2500) {
+        const afterSyncMs = Date.now();
+        if (lastLocalMutationAt > afterSyncMs) lastLocalMutationAt = afterSyncMs;
+        if (inFlightMutations > 0 || lastLocalMutationAt > syncStartedAt || afterSyncMs - lastLocalMutationAt < 4000) {
           return null;
         }
 
@@ -633,11 +757,14 @@ export const storageService = {
         const localSummaries = this.getSummaries();
         const localConfig = this.getConfig();
 
+        const localSelfQuizzes = this.getManagerSelfQuizzesBackup();
+        const localDeletedQuizIds = this.getDeletedSelfQuizIds();
+
         // One-time emergency seed ONLY if the server is completely fresh/unconfigured and local has custom manager data
         if (
           this.isManagerCustomized() &&
           !data.isManagerConfigured &&
-          (localStudents.length > 0 || localSummaries.length > INITIAL_SUMMARIES.length)
+          (localStudents.length > 0 || localSummaries.length > INITIAL_SUMMARIES.length || localSelfQuizzes.length > 0)
         ) {
           const canSendConfig = this.getLocalTimestamp() > (data.lastUpdatedTimestamp || 0);
           fetch('/api/rehydrate', {
@@ -647,19 +774,21 @@ export const storageService = {
               ...(canSendConfig ? { config: localConfig } : {}),
               students: localStudents.filter((s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)),
               summaries: localSummaries.filter((s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)),
+              selfQuizzes: localSelfQuizzes,
               deletedSummaryIds: activeDeletedIds,
               deletedStudentIds: activeDeletedStudentIds,
+              deletedSelfQuizIds: localDeletedQuizIds,
               lastUpdatedTimestamp: Date.now(),
             }),
           }).catch(() => {});
         }
 
-        // If an offline config patch hasn't synced to server yet, push ONLY the pending patch first
-        const pendingPatch = getStoredPendingConfigPatch();
-        if (hasPendingConfigSync || Object.keys(pendingPatch).length > 0) {
+        // If an offline/unconfirmed config patch hasn't been confirmed by server yet, push ONLY the pending patch first
+        let activePendingPatch = getStoredPendingConfigPatch();
+        if (hasPendingConfigSync || Object.keys(activePendingPatch).length > 0) {
           try {
-            const payloadPatch = Object.keys(pendingPatch).length > 0
-              ? pendingPatch
+            const payloadPatch = Object.keys(activePendingPatch).length > 0
+              ? activePendingPatch
               : {
                   studentLoginMode: localConfig.studentLoginMode,
                   studentSchoolCode: localConfig.studentSchoolCode,
@@ -667,6 +796,7 @@ export const storageService = {
                 };
             const retryRes = await fetch('/api/config', {
               method: 'POST',
+              cache: 'no-store',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 ...payloadPatch,
@@ -676,9 +806,18 @@ export const storageService = {
             });
             if (isJsonResponse(retryRes)) {
               const retryData = await retryRes.json();
-              setStoredPendingConfigPatch(null);
               if (retryData?.config) {
-                const syncedCfg: SchoolConfig = { ...DEFAULT_CONFIG, ...retryData.config };
+                // Only clear pending patch keys that server explicitly confirmed
+                const remainingPatch: Partial<SchoolConfig> = {};
+                (Object.keys(payloadPatch) as (keyof SchoolConfig)[]).forEach((k) => {
+                  if ((retryData.config as any)[k] !== (payloadPatch as any)[k]) {
+                    (remainingPatch as any)[k] = (payloadPatch as any)[k];
+                  }
+                });
+                setStoredPendingConfigPatch(Object.keys(remainingPatch).length > 0 ? remainingPatch : null);
+                activePendingPatch = remainingPatch;
+
+                const syncedCfg: SchoolConfig = { ...DEFAULT_CONFIG, ...retryData.config, ...remainingPatch };
                 this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(syncedCfg));
                 data.config = syncedCfg;
                 data.isManagerConfigured = true;
@@ -690,18 +829,18 @@ export const storageService = {
           } catch (_) {}
         }
 
-        // Adopt authoritative server config cleanly across all phones & browsers (independent of client wall-clock skew)
+        // Adopt authoritative server config cleanly, ALWAYS preserving any unconfirmed manager patch fields
         const serverVersion = typeof data.version === 'number' ? data.version : 0;
         const localVersion = this.getLocalVersion();
-        const shouldAdoptServerConfig = Boolean(data.config) && !hasPendingConfigSync && (
+        const shouldAdoptServerConfig = Boolean(data.config) && !hasPendingConfigSync && Object.keys(activePendingPatch).length === 0 && (
           Boolean(data.isManagerConfigured) ||
           !this.isManagerCustomized() ||
           serverVersion >= localVersion
         );
 
         const resolvedConfig: SchoolConfig = shouldAdoptServerConfig
-          ? { ...DEFAULT_CONFIG, ...data.config }
-          : localConfig;
+          ? { ...DEFAULT_CONFIG, ...data.config, ...activePendingPatch }
+          : { ...localConfig, ...activePendingPatch };
 
         if (shouldAdoptServerConfig && data.config) {
           this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(resolvedConfig));
@@ -768,19 +907,40 @@ export const storageService = {
           this.setLocalTimestamp(data.lastUpdatedTimestamp);
         }
 
-        const deletedQuizSet = new Set<string>(
-          Array.isArray(data.deletedSelfQuizIds) ? data.deletedSelfQuizIds.map(String) : []
-        );
-        const serverQuizzes: SelfQuiz[] = Array.isArray(data.selfQuizzes)
-          ? data.selfQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(String(qz.id)))
+        const serverDeletedQuizzes = Array.isArray(data.deletedSelfQuizIds)
+          ? data.deletedSelfQuizIds.map(String)
           : [];
-        this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(serverQuizzes));
+        if (serverDeletedQuizzes.length > 0) {
+          try {
+            const mergedDelQ = Array.from(new Set([...this.getDeletedSelfQuizIds(), ...serverDeletedQuizzes]));
+            localStorage.setItem(STORAGE_KEYS.DELETED_SELF_QUIZZES, JSON.stringify(mergedDelQ));
+          } catch (_) {}
+        }
+        const deletedQuizSet = new Set<string>(this.getDeletedSelfQuizIds());
+        const serverQuizzes: SelfQuiz[] = Array.isArray(data.selfQuizzes)
+          ? data.selfQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(String(qz.id)) && !pendingDeleteSelfQuizIds.has(String(qz.id)))
+          : [];
+        const serverQuizIdSet = new Set(serverQuizzes.map((qz) => String(qz.id)));
+        const localCachedQuizzes = this.getSelfQuizzes();
+        const pendingLocalQuizzes: SelfQuiz[] = [];
+        for (const qz of localCachedQuizzes) {
+          if (!qz || !qz.id) continue;
+          const qid = String(qz.id);
+          if (deletedQuizSet.has(qid) || pendingDeleteSelfQuizIds.has(qid)) continue;
+          if (serverQuizIdSet.has(qid)) {
+            pendingCreateSelfQuizIds.delete(qid);
+          } else if (pendingCreateSelfQuizIds.has(qid)) {
+            pendingLocalQuizzes.push(qz);
+          }
+        }
+        const mergedQuizzes = [...pendingLocalQuizzes, ...serverQuizzes];
+        this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(mergedQuizzes));
 
         return {
           config: resolvedConfig,
           students: finalStudents,
           summaries: dedupedSummaries,
-          selfQuizzes: serverQuizzes,
+          selfQuizzes: mergedQuizzes,
           onlineStudentIds: Array.isArray(data.onlineStudentIds) ? data.onlineStudentIds : [],
           onlineSessions: Array.isArray(data.onlineSessions) ? data.onlineSessions : [],
           suspensions: Array.isArray(data.suspensions) ? data.suspensions : [],
@@ -795,7 +955,10 @@ export const storageService = {
 
   // Fetch latest config directly from server with no-store (used immediately when opening LoginModal or validating credentials)
   async fetchLiveConfig(timeoutMs: number = 3000): Promise<SchoolConfig | null> {
-    if (hasPendingConfigSync || inFlightMutations > 0 || Date.now() - lastLocalMutationAt < 2500) {
+    const nowLive = Date.now();
+    if (lastLocalMutationAt > nowLive) lastLocalMutationAt = nowLive;
+    const pendingPatch = getStoredPendingConfigPatch();
+    if (hasPendingConfigSync || Object.keys(pendingPatch).length > 0 || inFlightMutations > 0 || nowLive - lastLocalMutationAt < 4000) {
       return this.getConfig();
     }
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -811,6 +974,10 @@ export const storageService = {
       });
       if (isJsonResponse(res)) {
         const data = await res.json();
+        const latestPending = getStoredPendingConfigPatch();
+        if (inFlightMutations > 0 || hasPendingConfigSync || Object.keys(latestPending).length > 0 || Date.now() - lastLocalMutationAt < 4000) {
+          return this.getConfig();
+        }
         if (data && typeof data === 'object' && (data.studentSchoolCode || data.managerSchoolCode)) {
           const { serverVersion: _sv, ...cleanData } = data;
           const merged: SchoolConfig = { ...DEFAULT_CONFIG, ...cleanData };
@@ -862,31 +1029,32 @@ export const storageService = {
   },
 
   async updateConfigFields(patch: Partial<SchoolConfig>): Promise<SchoolConfig> {
+    // Synchronously guard against any concurrent/in-flight sync poll overwriting this update
+    lastLocalMutationAt = Date.now();
+    inFlightMutations++;
+
+    const immediatePatch: Partial<SchoolConfig> = { ...patch };
+    if (typeof immediatePatch.studentSchoolCode === 'string') {
+      const trimmed = immediatePatch.studentSchoolCode.trim();
+      if (trimmed) immediatePatch.studentSchoolCode = trimmed;
+      else delete immediatePatch.studentSchoolCode;
+    }
+    if (typeof immediatePatch.managerSchoolCode === 'string') {
+      const trimmed = immediatePatch.managerSchoolCode.trim();
+      if (trimmed) immediatePatch.managerSchoolCode = trimmed;
+      else delete immediatePatch.managerSchoolCode;
+    }
+
+    const prevPendingSync = getStoredPendingConfigPatch();
+    setStoredPendingConfigPatch({ ...prevPendingSync, ...immediatePatch });
+
     const run = configSaveQueue.then(async () => {
       const base = this.getConfig();
       const currentLocalTs = this.getLocalTimestamp();
       const timestamp = Math.max(Date.now(), (base.lastUpdatedTimestamp || 0) + 1, currentLocalTs + 1);
-      lastLocalMutationAt = timestamp;
-      inFlightMutations++;
+      lastLocalMutationAt = Date.now();
 
-      const cleanPatch: Partial<SchoolConfig> = { ...patch };
-      if (typeof cleanPatch.studentSchoolCode === 'string') {
-        const trimmed = cleanPatch.studentSchoolCode.trim();
-        if (trimmed) {
-          cleanPatch.studentSchoolCode = trimmed;
-        } else {
-          delete cleanPatch.studentSchoolCode;
-        }
-      }
-      if (typeof cleanPatch.managerSchoolCode === 'string') {
-        const trimmed = cleanPatch.managerSchoolCode.trim();
-        if (trimmed) {
-          cleanPatch.managerSchoolCode = trimmed;
-        } else {
-          delete cleanPatch.managerSchoolCode;
-        }
-      }
-
+      const cleanPatch = immediatePatch;
       const finalConfig: SchoolConfig = {
         ...base,
         ...cleanPatch,
@@ -908,19 +1076,33 @@ export const storageService = {
       try {
         const res = await fetch('/api/config', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+          },
           body: JSON.stringify(serverPayload),
         });
         if (isJsonResponse(res)) {
-          setStoredPendingConfigPatch(null);
           const data = await res.json();
           if (data && typeof data.version === 'number') {
             this.setLocalVersion(data.version);
           }
           if (data && data.config) {
+            // Verify every field in latest pending patch was confirmed by server; keep any newer queued edits
+            const latestPending = getStoredPendingConfigPatch();
+            const remaining: Partial<SchoolConfig> = {};
+            (Object.keys(latestPending) as (keyof SchoolConfig)[]).forEach((k) => {
+              if ((data.config as any)[k] !== (latestPending as any)[k]) {
+                (remaining as any)[k] = (latestPending as any)[k];
+              }
+            });
+            setStoredPendingConfigPatch(Object.keys(remaining).length > 0 ? remaining : null);
+
             const mergedServerConfig: SchoolConfig = {
               ...DEFAULT_CONFIG,
               ...data.config,
+              ...remaining,
               lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
             };
             this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
@@ -928,10 +1110,10 @@ export const storageService = {
             this.backupToVault(mergedServerConfig, this.getStudents(), this.getSummaries(), mergedServerConfig.lastUpdatedTimestamp || timestamp);
             return mergedServerConfig;
           }
-        } else if (!isStaticMissingEndpoint(res)) {
-          const prevPending = getStoredPendingConfigPatch();
-          setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
         }
+        // Keep pending patch sticky so background sync keeps pushing it until server confirms
+        const prevPending = getStoredPendingConfigPatch();
+        setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
       } catch (err) {
         const prevPending = getStoredPendingConfigPatch();
         setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
@@ -1158,16 +1340,22 @@ export const storageService = {
     const summaries = this.getSummaries();
     const config = this.getConfig();
 
-    // Check if an exact-matching existing summary (double-tap of same title, subject, grade, category, and attachment/text) exists
-    const existingIndex = summaries.findIndex(
-      (s) =>
+    // Check if an exact-matching existing summary (double-tap of same title, subject, grade, category, attachment, and text) exists
+    const incomingUrl = String(summary.attachmentUrl || '').trim();
+    const existingIndex = summaries.findIndex((s) => {
+      const existingUrl = String(s.attachmentUrl || '').trim();
+      if (incomingUrl && existingUrl && incomingUrl !== existingUrl) {
+        return false;
+      }
+      return (
         (s.title || '').trim().toLowerCase() === (summary.title || '').trim().toLowerCase() &&
         s.subject === summary.subject &&
         s.grade === summary.grade &&
         (s.category || '') === (summary.category || '') &&
         (s.attachmentName || '') === (summary.attachmentName || '') &&
         (s.summaryText || '').trim().slice(0, 80) === (summary.summaryText || '').trim().slice(0, 80)
-    );
+      );
+    });
 
     if (existingIndex !== -1) {
       const existing = summaries[existingIndex];
@@ -1261,14 +1449,27 @@ export const storageService = {
     // Save silently BEFORE server POST so notifyLocalUpdate does not race doSync!
     this.saveSummaries(summaries, true);
 
-    // Publish to server for cross-device visibility immediately
+    // Publish to server for cross-device visibility immediately (with automatic single retry)
     try {
-      const res = await fetch('/api/summaries', {
-        method: 'POST',
-        cache: 'no-store',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(newSummary),
-      });
+      const postOnce = () =>
+        fetch('/api/summaries', {
+          method: 'POST',
+          cache: 'no-store',
+          headers: {
+            'Content-Type': 'application/json',
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+          },
+          body: JSON.stringify(newSummary),
+        });
+
+      let res: Response;
+      try {
+        res = await postOnce();
+      } catch (netErr) {
+        await new Promise((r) => setTimeout(r, 350));
+        res = await postOnce();
+      }
+
       if (isJsonResponse(res)) {
         const data = await res.json();
         if (data && typeof data.version === 'number') {

@@ -225,7 +225,12 @@ function readFileAsText(file: File): Promise<string> {
 }
 
 export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) => {
-  const managerCode = String(config.managerSchoolCode || '67890').trim();
+  const managerCode = encodeURIComponent(
+    String(config.managerSchoolCode || '67890')
+      .trim()
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+  );
 
   const [subView, setSubView] = useState<'builder' | 'import' | 'banks'>('builder');
   const [banks, setBanks] = useState<ExamQuestionBank[]>(() => {

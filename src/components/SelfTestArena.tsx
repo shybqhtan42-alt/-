@@ -71,9 +71,31 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
 
   // Result
   const [attemptResult, setAttemptResult] = useState<SelfQuizAttempt | null>(null);
+  const [liveServerQuizzes, setLiveServerQuizzes] = useState<SelfQuiz[] | null>(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/quizzes?_t=${Date.now()}`, {
+      cache: 'no-store',
+      headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && Array.isArray(data.quizzes)) {
+          setLiveServerQuizzes(data.quizzes);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const visibleQuizzes = useMemo(() => {
-    return (quizzes || []).filter(
+    const source = Array.isArray(liveServerQuizzes) && liveServerQuizzes.length >= (quizzes?.length || 0)
+      ? liveServerQuizzes
+      : (quizzes || []);
+    return source.filter(
       (qz) =>
         qz &&
         qz.isPublished !== false &&
@@ -81,7 +103,7 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
         qz.questions.length > 0 &&
         (qz.grade === selectedGrade || qz.grade === 'عام لجميع الصفوف')
     );
-  }, [quizzes, selectedGrade]);
+  }, [quizzes, liveServerQuizzes, selectedGrade]);
 
   const subjectCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -120,7 +142,9 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (currentUser.role === 'manager' && config.managerSchoolCode) {
-        headers['x-manager-code'] = config.managerSchoolCode;
+        headers['x-manager-code'] = encodeURIComponent(
+          String(config.managerSchoolCode).trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        );
       }
 
       const res = await fetch(`/api/quizzes/${encodeURIComponent(selectedQuiz.id)}/verify-access`, {
@@ -175,7 +199,9 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
     try {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (currentUser.role === 'manager' && config.managerSchoolCode) {
-        headers['x-manager-code'] = config.managerSchoolCode;
+        headers['x-manager-code'] = encodeURIComponent(
+          String(config.managerSchoolCode).trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        );
       }
 
       const res = await fetch(`/api/quizzes/${encodeURIComponent(selectedQuiz.id)}/submit`, {

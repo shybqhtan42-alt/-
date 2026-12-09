@@ -8,8 +8,9 @@
     "yearGregorian": "2026",
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
+    "configRevision": 0,
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796769332553,
+    "lastUpdatedTimestamp": 1796832191954,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -189,8 +190,8 @@
   ],
   "deletedSelfQuizIds": [],
   "deletedSelfQuizAttemptIds": [],
-  "version": 113,
-  "lastUpdated": "2026-12-08T22:35:32.553Z",
-  "lastUpdatedTimestamp": 1796769332553,
+  "version": 125,
+  "lastUpdated": "2026-12-09T16:03:11.954Z",
+  "lastUpdatedTimestamp": 1796832191954,
   "isManagerConfigured": true
 }
