@@ -48,10 +48,16 @@ export default defineConfig(() => {
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg,jpeg}'],
+          globPatterns: ['**/*.{ico,png,svg,woff,woff2}'],
           globIgnores: ['**/assets/aistudio/**'],
+          navigateFallback: null,
           navigateFallbackDenylist: [/^\/api/, /^\/uploads/],
           runtimeCaching: [
+            {
+              urlPattern: ({ request }) =>
+                request.mode === 'navigate' || /\/index\.html$/i.test(request.url),
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /\/api\/.*/i,
               handler: 'NetworkOnly',

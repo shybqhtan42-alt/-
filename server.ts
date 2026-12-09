@@ -4377,7 +4377,8 @@ ${qSummaryText}
 
   const sanitizeQuizQuestionServer = (q: any, fallbackIdx = 0) => {
     const allowedTypes = new Set(['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank']);
-    const qType = allowedTypes.has(String(q?.questionType || '')) ? String(q.questionType) : 'mcq';
+    const rawType = String(q?.questionType || q?.type || '').trim();
+    const qType = allowedTypes.has(rawType) ? rawType : 'mcq';
     const prompt = String(q?.prompt || '').trim();
     if (!prompt) return null;
     const rawOpts = Array.isArray(q?.options)

@@ -910,7 +910,7 @@ export default function App() {
                     خانة الملخصات
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-700 font-semibold mt-1.5 leading-relaxed line-clamp-2">
-                    العلوم، الرياضيات، لغتي، الاجتماعيات، والدراسات الإسلامية.
+                    العلوم، الرياضيات، لغتي، الاجتماعيات، الدراسات الإسلامية، والمهارات الحياتية.
                   </p>
                   <div className="mt-3 text-xs sm:text-sm font-black text-teal-800 flex items-center gap-1">
                     <span>قراءة الملخصات ({summaries.length})</span>
