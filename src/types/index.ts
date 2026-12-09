@@ -189,3 +189,71 @@ export interface ExamQuestionBank {
   extractionComplete: boolean;
 }
 
+export const SCHOOL_SUBJECTS = [
+  'العلوم',
+  'الرياضيات',
+  'لغتي الخالدة',
+  'الاجتماعيات',
+  'الدراسات الإسلامية',
+  'اللغة الإنجليزية',
+  'المهارات الرقمية',
+  'المهارات الحياتية',
+  'توجيه وإرشاد',
+] as const;
+
+export type SelfQuizAccessMode = 'public' | 'registered_only';
+
+export interface SelfQuizQuestion {
+  id: string;
+  questionType: ExamQuestionType;
+  prompt: string;
+  options?: string[];
+  matchingRight?: string[];
+  correctAnswer?: string;
+  points?: number;
+}
+
+export interface SelfQuiz {
+  id: string;
+  title: string;
+  subject: string;
+  grade: string;
+  accessMode: SelfQuizAccessMode;
+  isPublished: boolean;
+  questions: SelfQuizQuestion[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SelfQuizAttemptAnswerDetail {
+  questionId: string;
+  prompt: string;
+  questionType: ExamQuestionType;
+  userAnswer: string;
+  correctAnswer: string;
+  isCorrect: boolean;
+  pointsEarned: number;
+  pointsPossible: number;
+}
+
+export interface SelfQuizAttempt {
+  id: string;
+  quizId: string;
+  quizTitle: string;
+  subject: string;
+  grade: string;
+  studentFullName: string;
+  studentId?: string;
+  studentUsername?: string;
+  accessMode: SelfQuizAccessMode;
+  score: number;
+  totalPoints: number;
+  correctCount: number;
+  totalQuestions: number;
+  percentage: number;
+  answers: SelfQuizAttemptAnswerDetail[];
+  submittedAt: string;
+  submittedAtFormatted: string;
+}
+
+

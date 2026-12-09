@@ -1,4 +1,4 @@
-import { Student, SummaryItem, SchoolConfig, StudentLiveSession, StudentSuspension, StudentActivityLog } from '../types';
+import { Student, SummaryItem, SchoolConfig, StudentLiveSession, StudentSuspension, StudentActivityLog, SelfQuiz } from '../types';
 
 const STORAGE_KEYS = {
   STUDENTS: 'al_basheer_students_v1',
@@ -15,6 +15,7 @@ const STORAGE_KEYS = {
   PENDING_CONFIG_PATCH: 'al_basheer_pending_config_patch_v1',
   PENDING_CREATE_SUMMARIES: 'al_basheer_pending_create_summaries_v1',
   PENDING_DELETE_SUMMARIES: 'al_basheer_pending_delete_summaries_v1',
+  SELF_QUIZZES: 'al_basheer_self_quizzes_v1',
 };
 
 export const DEFAULT_CONFIG: SchoolConfig = {
@@ -255,6 +256,19 @@ export const storageService = {
     } catch {
       return 0;
     }
+  },
+
+  getSelfQuizzes(): SelfQuiz[] {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.SELF_QUIZZES);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return [];
   },
 
   setLocalVersion(v: number): void {
@@ -508,6 +522,7 @@ export const storageService = {
     config: SchoolConfig;
     students: Student[];
     summaries: SummaryItem[];
+    selfQuizzes?: SelfQuiz[];
     onlineStudentIds: string[];
     onlineSessions?: StudentLiveSession[];
     suspensions?: StudentSuspension[];
@@ -753,10 +768,19 @@ export const storageService = {
           this.setLocalTimestamp(data.lastUpdatedTimestamp);
         }
 
+        const deletedQuizSet = new Set<string>(
+          Array.isArray(data.deletedSelfQuizIds) ? data.deletedSelfQuizIds.map(String) : []
+        );
+        const serverQuizzes: SelfQuiz[] = Array.isArray(data.selfQuizzes)
+          ? data.selfQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(String(qz.id)))
+          : [];
+        this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(serverQuizzes));
+
         return {
           config: resolvedConfig,
           students: finalStudents,
           summaries: dedupedSummaries,
+          selfQuizzes: serverQuizzes,
           onlineStudentIds: Array.isArray(data.onlineStudentIds) ? data.onlineStudentIds : [],
           onlineSessions: Array.isArray(data.onlineSessions) ? data.onlineSessions : [],
           suspensions: Array.isArray(data.suspensions) ? data.suspensions : [],

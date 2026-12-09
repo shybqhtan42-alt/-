@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { SchoolConfig, Student, SummaryItem, CurrentUser, StudentLiveSession, StudentSuspension } from './types';
+import { SchoolConfig, Student, SummaryItem, CurrentUser, StudentLiveSession, StudentSuspension, SelfQuiz } from './types';
 import { storageService, DEFAULT_CONFIG } from './services/storageService';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
@@ -35,6 +35,7 @@ export default function App() {
   const [config, setConfig] = useState<SchoolConfig>(() => storageService.getConfig());
   const [students, setStudents] = useState<Student[]>(() => storageService.getStudents());
   const [summaries, setSummaries] = useState<SummaryItem[]>(() => storageService.getSummaries());
+  const [selfQuizzes, setSelfQuizzes] = useState<SelfQuiz[]>(() => storageService.getSelfQuizzes());
   const [favorites, setFavorites] = useState<string[]>(() => storageService.getFavorites());
   const [currentUser, setCurrentUser] = useState<CurrentUser>(() => {
     try {
@@ -147,6 +148,11 @@ export default function App() {
           }
           return clean;
         });
+
+        if (Array.isArray(serverState.selfQuizzes)) {
+          const nextQuizzes = serverState.selfQuizzes;
+          setSelfQuizzes((prev) => (JSON.stringify(prev) === JSON.stringify(nextQuizzes) ? prev : nextQuizzes));
+        }
 
         if (Array.isArray(serverState.onlineStudentIds)) {
           setOnlineStudentIds(serverState.onlineStudentIds);
@@ -353,6 +359,7 @@ export default function App() {
     if (live) {
       setStudents(live.students);
       setSummaries(storageService.deduplicateSummaries(live.summaries));
+      if (Array.isArray(live.selfQuizzes)) setSelfQuizzes(live.selfQuizzes);
       if (live.config) setConfig(live.config);
     }
   };
@@ -363,6 +370,7 @@ export default function App() {
     if (live) {
       setStudents(live.students);
       setSummaries(storageService.deduplicateSummaries(live.summaries));
+      if (Array.isArray(live.selfQuizzes)) setSelfQuizzes(live.selfQuizzes);
       if (live.config) setConfig(live.config);
     }
   };
@@ -1087,6 +1095,7 @@ export default function App() {
         {(activeTab === 'second-intermediate' || activeTab === 'summaries') && (
           <StudentPortal
             summaries={summaries}
+            selfQuizzes={selfQuizzes}
             currentUser={currentUser}
             config={config}
             onSelectSummary={(sum) => setSelectedSummary(sum)}

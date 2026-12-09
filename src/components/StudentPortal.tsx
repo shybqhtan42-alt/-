@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { SummaryItem, CurrentUser, SchoolConfig, AVAILABLE_GRADES } from '../types';
+import { SummaryItem, CurrentUser, SchoolConfig, AVAILABLE_GRADES, SelfQuiz } from '../types';
+import { SelfTestArena } from './SelfTestArena';
 import { 
   BookOpen, 
   Search, 
@@ -23,7 +24,9 @@ import {
   CheckCircle2,
   Download,
   BookMarked,
-  PlayCircle
+  PlayCircle,
+  HeartHandshake,
+  ClipboardCheck
 } from 'lucide-react';
 import { APP_IMAGES } from '../assets/images';
 import { downloadSummaryDocument } from '../utils/fileExport';
@@ -31,6 +34,7 @@ import { isIdbFileUrl, resolveLocalStoreObjectUrl } from '../utils/localFileStor
 
 interface StudentPortalProps {
   summaries: SummaryItem[];
+  selfQuizzes?: SelfQuiz[];
   currentUser: CurrentUser;
   config: SchoolConfig;
   onSelectSummary: (summary: SummaryItem) => void;
@@ -106,6 +110,14 @@ const SECOND_INTERMEDIATE_SUBJECTS: SubjectCardDef[] = [
     description: 'أساسيات الحاسب، البرمجة، والتعامل مع الملفات الرقمية',
   },
   {
+    name: 'المهارات الحياتية',
+    icon: HeartHandshake,
+    color: 'text-emerald-700',
+    bgColor: 'bg-emerald-50',
+    borderColor: 'border-emerald-200 hover:border-emerald-500',
+    description: 'المهارات الشخصية والاجتماعية، السلامة، وإدارة الحياة اليومية',
+  },
+  {
     name: 'توجيه وإرشاد',
     icon: Sparkles,
     color: 'text-rose-700',
@@ -117,6 +129,7 @@ const SECOND_INTERMEDIATE_SUBJECTS: SubjectCardDef[] = [
 
 export const StudentPortal: React.FC<StudentPortalProps> = ({
   summaries,
+  selfQuizzes = [],
   currentUser,
   config,
   onSelectSummary,
@@ -144,6 +157,7 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
 
   // selectedSubject: if null, shows all subject cards as requested: "تطلع الخيارات المواد الذي يريدها"
   const [selectedSubject, setSelectedSubject] = useState<string | null>(null);
+  const [isSelfTestOpen, setIsSelfTestOpen] = useState<boolean>(false);
   const isExplanationsEnabled = config.isExplanationsEnabled !== false;
 
   // Content categories: 'الكل' | 'الشروحات' | 'أوراق عمل' | 'ملخصات' | 'الكتب الدراسية'
@@ -384,9 +398,43 @@ export const StudentPortal: React.FC<StudentPortalProps> = ({
         </div>
       )}
 
-      {/* STEP 1: SUBJECT SELECTION (تطلع له خيارات المواد الذي يريدها) */}
-      {!selectedSubject ? (
+      {/* SELF-TEST MODE OR STEP 1: SUBJECT SELECTION */}
+      {isSelfTestOpen ? (
+        <SelfTestArena
+          quizzes={selfQuizzes}
+          selectedGrade={selectedGrade}
+          currentUser={currentUser}
+          config={config}
+          onExit={() => setIsSelfTestOpen(false)}
+        />
+      ) : !selectedSubject ? (
         <div className="space-y-4">
+          {/* اختبر نفسك — متاح حصرياً داخل خانة المواد فقط */}
+          <div className="bg-white p-4 sm:p-5 rounded-2xl border border-emerald-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-emerald-700 text-white flex items-center justify-center shrink-0">
+                <ClipboardCheck className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base sm:text-lg font-black text-slate-900">
+                  اختبر نفسك
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  اختر المادة وأجب عن الأسئلة مباشرة داخل الموقع لتظهر نتيجتك فوراً.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setIsSelfTestOpen(true)}
+              className="px-5 py-2.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-black rounded-xl transition-colors flex items-center justify-center gap-2 shrink-0 cursor-pointer min-h-[44px]"
+            >
+              <span>ابدأ اختبارك الآن</span>
+              <ArrowLeft className="w-4 h-4" />
+            </button>
+          </div>
+
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <div className="flex items-center gap-2 text-emerald-800 font-bold text-xs mb-1">

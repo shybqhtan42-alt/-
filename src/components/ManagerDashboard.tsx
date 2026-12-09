@@ -4,6 +4,8 @@ import { storageService } from '../services/storageService';
 import { CCTVMonitorRoom } from './CCTVMonitorRoom';
 import { AIVideoStudio } from './AIVideoStudio';
 import { ExamBuilderStudio } from './ExamBuilderStudio';
+import { SelfQuizManager } from './SelfQuizManager';
+import { SpinningWheelManager } from './SpinningWheelManager';
 import { 
   Users, 
   FilePlus, 
@@ -42,7 +44,9 @@ import {
   Database,
   Video,
   Film,
-  ClipboardList
+  ClipboardList,
+  ClipboardCheck,
+  RotateCw
 } from 'lucide-react';
 import { APP_IMAGES } from '../assets/images';
 import { saveBlobToLocalStore } from '../utils/localFileStore';
@@ -70,7 +74,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   onlineSessions = [],
   suspensions = [],
 }) => {
-  const [activeTab, setActiveTab] = useState<'students' | 'summaries' | 'images' | 'settings' | 'backup' | 'cctv' | 'ai-video' | 'exams'>('students');
+  const [activeTab, setActiveTab] = useState<'students' | 'summaries' | 'images' | 'settings' | 'backup' | 'cctv' | 'ai-video' | 'exams' | 'self-quiz' | 'wheel'>('students');
 
   // Student Form State
   const [isAddingStudent, setIsAddingStudent] = useState(false);
@@ -829,8 +833,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           </p>
         </div>
 
-        {/* Tab switcher: 2x2 grid on mobile so no tabs are cut off, flex on desktop */}
-        <div className="w-full lg:w-auto grid grid-cols-2 sm:grid-cols-4 lg:flex items-center gap-1.5 p-1.5 bg-slate-100/90 rounded-2xl border border-slate-200/80">
+        {/* Tab switcher: 2x2 grid on mobile so no tabs are cut off, wrapped flex on desktop */}
+        <div className="w-full lg:w-auto grid grid-cols-2 sm:grid-cols-4 lg:flex lg:flex-wrap items-center gap-1.5 p-1.5 bg-slate-100/90 rounded-2xl border border-slate-200/80">
           <button
             type="button"
             onClick={() => setActiveTab('students')}
@@ -936,6 +940,32 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           >
             <ClipboardList className={`w-4 h-4 shrink-0 ${activeTab === 'exams' ? 'text-sky-200' : 'text-sky-700'}`} />
             <span className="truncate">اختبارات</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('self-quiz')}
+            className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-black transition-all text-center cursor-pointer ${
+              activeTab === 'self-quiz'
+                ? 'bg-gradient-to-l from-emerald-800 to-green-700 text-white shadow-md border border-emerald-500 ring-2 ring-emerald-500/25'
+                : 'text-emerald-950 bg-emerald-50/90 hover:bg-emerald-100 border border-emerald-200/80'
+            }`}
+          >
+            <ClipboardCheck className={`w-4 h-4 shrink-0 ${activeTab === 'self-quiz' ? 'text-emerald-200' : 'text-emerald-700'}`} />
+            <span className="truncate">اختبر نفسك</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('wheel')}
+            className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-black transition-all text-center cursor-pointer ${
+              activeTab === 'wheel'
+                ? 'bg-gradient-to-l from-amber-700 to-orange-600 text-white shadow-md border border-amber-500 ring-2 ring-amber-500/25'
+                : 'text-amber-950 bg-amber-50/90 hover:bg-amber-100 border border-amber-200/80'
+            }`}
+          >
+            <RotateCw className={`w-4 h-4 shrink-0 ${activeTab === 'wheel' ? 'text-amber-200' : 'text-amber-700'}`} />
+            <span className="truncate">الدائرة الدوارة</span>
           </button>
         </div>
       </div>
@@ -1436,6 +1466,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
                       <option value="الدراسات الإسلامية">الدراسات الإسلامية</option>
                       <option value="اللغة الإنجليزية">اللغة الإنجليزية</option>
                       <option value="المهارات الرقمية">المهارات الرقمية</option>
+                      <option value="المهارات الحياتية">المهارات الحياتية</option>
                       <option value="توجيه وإرشاد">توجيه وإرشاد</option>
                     </select>
                   </div>
@@ -3440,6 +3471,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       {/* TAB 8: MANAGER-ONLY AI EXAMS & QUESTION BANK BUILDER */}
       {activeTab === 'exams' && (
         <ExamBuilderStudio config={config} />
+      )}
+
+      {/* TAB 9: MANAGER-ONLY STUDENT SELF-TEST AUTHORING & RESULTS */}
+      {activeTab === 'self-quiz' && (
+        <SelfQuizManager config={config} onShowToast={showToast} />
+      )}
+
+      {/* TAB 10: MANAGER-ONLY SPINNING WHEEL */}
+      {activeTab === 'wheel' && (
+        <SpinningWheelManager students={students} />
       )}
 
       {/* Reliable In-App Delete Confirmation Modal */}

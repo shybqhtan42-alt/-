@@ -1570,6 +1570,7 @@ export const AIVideoStudio: React.FC<AIVideoStudioProps> = ({
                 <option value="الدراسات الإسلامية">الدراسات الإسلامية</option>
                 <option value="اللغة الإنجليزية">اللغة الإنجليزية</option>
                 <option value="المهارات الرقمية">المهارات الرقمية</option>
+                <option value="المهارات الحياتية">المهارات الحياتية</option>
                 <option value="توجيه وإرشاد">توجيه وإرشاد</option>
               </select>
             </div>

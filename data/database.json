@@ -9,7 +9,7 @@
     "yearHijri": "1448",
     "studentLoginMode": "full_credentials",
     "isManagerConfigured": true,
-    "lastUpdatedTimestamp": 1796679220284,
+    "lastUpdatedTimestamp": 1796769332553,
     "customShareUrl": "",
     "customLogoUrl": "",
     "customBannerUrl": "",
@@ -170,6 +170,8 @@
       "extractionComplete": true
     }
   ],
+  "selfQuizzes": [],
+  "selfQuizAttempts": [],
   "deletedSummaryIds": [],
   "deletedStudentIds": [
     "std-1793564992227-1ics",
@@ -185,8 +187,10 @@
   "deletedExamQuestionIds": [
     "q_1796484509294_1_7g3i"
   ],
-  "version": 105,
-  "lastUpdated": "2026-12-07T21:33:40.284Z",
-  "lastUpdatedTimestamp": 1796679220284,
+  "deletedSelfQuizIds": [],
+  "deletedSelfQuizAttemptIds": [],
+  "version": 113,
+  "lastUpdated": "2026-12-08T22:35:32.553Z",
+  "lastUpdatedTimestamp": 1796769332553,
   "isManagerConfigured": true
 }

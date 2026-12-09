@@ -135,10 +135,14 @@ interface DatabaseSchema {
   students: any[];
   summaries: any[];
   examBanks?: any[];
+  selfQuizzes?: any[];
+  selfQuizAttempts?: any[];
   deletedSummaryIds?: string[];
   deletedStudentIds?: string[];
   deletedExamBankIds?: string[];
   deletedExamQuestionIds?: string[];
+  deletedSelfQuizIds?: string[];
+  deletedSelfQuizAttemptIds?: string[];
   version: number;
   lastUpdated: string;
   lastUpdatedTimestamp: number;
@@ -185,8 +189,12 @@ function loadDatabase(): DatabaseSchema {
     const deletedStudentIds = Array.isArray(data.deletedStudentIds) ? data.deletedStudentIds : [];
     const deletedExamBankIds = Array.isArray(data.deletedExamBankIds) ? data.deletedExamBankIds : [];
     const deletedExamQuestionIds = Array.isArray(data.deletedExamQuestionIds) ? data.deletedExamQuestionIds : [];
+    const deletedSelfQuizIds = Array.isArray(data.deletedSelfQuizIds) ? data.deletedSelfQuizIds : [];
+    const deletedSelfQuizAttemptIds = Array.isArray(data.deletedSelfQuizAttemptIds) ? data.deletedSelfQuizAttemptIds : [];
     const deletedBankSet = new Set<string>(deletedExamBankIds);
     const deletedQuestionSet = new Set<string>(deletedExamQuestionIds);
+    const deletedQuizSet = new Set<string>(deletedSelfQuizIds);
+    const deletedQuizAttemptSet = new Set<string>(deletedSelfQuizAttemptIds);
 
     const deletedSumSet = new Set<string>(deletedSummaryIds);
     const loadedSummaries = Array.isArray(data.summaries) ? data.summaries : INITIAL_SUMMARIES;
@@ -206,7 +214,7 @@ function loadDatabase(): DatabaseSchema {
     const loadedExamBanks = Array.isArray(data.examBanks) ? data.examBanks : [];
     const activeExamBanks = loadedExamBanks
       .filter((b: any) => {
-        if (!b || !b.id || deletedBankSet.has(b.id)) return false;
+        if (!b || !b.id || deletedBankSet.has(b.id) || b.isTransientQuiz) return false;
         const qs = Array.isArray(b.questions) ? b.questions : [];
         if (b.extractionComplete === false && qs.length === 0) return false;
         return true;
@@ -224,6 +232,12 @@ function loadDatabase(): DatabaseSchema {
         };
       });
 
+    const loadedQuizzes = Array.isArray(data.selfQuizzes) ? data.selfQuizzes : [];
+    const activeQuizzes = loadedQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(qz.id));
+
+    const loadedQuizAttempts = Array.isArray(data.selfQuizAttempts) ? data.selfQuizAttempts : [];
+    const activeQuizAttempts = loadedQuizAttempts.filter((at: any) => at && at.id && !deletedQuizAttemptSet.has(at.id));
+
     const { serverVersion: _sv, ...cleanStoredConfig } = (data.config && typeof data.config === 'object') ? data.config : {};
 
     return {
@@ -232,10 +246,14 @@ function loadDatabase(): DatabaseSchema {
       // CRITICAL FIX: If data.summaries is an array, respect it even if empty! (Never re-inject INITIAL_SUMMARIES if manager deleted them)
       summaries: activeSummaries,
       examBanks: activeExamBanks,
+      selfQuizzes: activeQuizzes,
+      selfQuizAttempts: activeQuizAttempts,
       deletedSummaryIds,
       deletedStudentIds,
       deletedExamBankIds,
       deletedExamQuestionIds,
+      deletedSelfQuizIds,
+      deletedSelfQuizAttemptIds,
       version: typeof data.version === 'number' ? data.version : 1,
       lastUpdated: data.lastUpdated || new Date().toISOString(),
       lastUpdatedTimestamp: bestCandidate.ts,
@@ -248,10 +266,14 @@ function loadDatabase(): DatabaseSchema {
     students: [],
     summaries: INITIAL_SUMMARIES,
     examBanks: [],
+    selfQuizzes: [],
+    selfQuizAttempts: [],
     deletedSummaryIds: [],
     deletedStudentIds: [],
     deletedExamBankIds: [],
     deletedExamQuestionIds: [],
+    deletedSelfQuizIds: [],
+    deletedSelfQuizAttemptIds: [],
     version: 1,
     lastUpdated: new Date().toISOString(),
     lastUpdatedTimestamp: 1000,
@@ -1082,12 +1104,25 @@ async function startServer() {
       (s: any) => s && s.id && !deletedStudentIds.includes(s.id)
     );
 
+    const deletedQuizIds = new Set<string>(db.deletedSelfQuizIds || []);
+    const publicQuizzes = (db.selfQuizzes || [])
+      .filter((qz: any) => qz && qz.id && !deletedQuizIds.has(qz.id) && qz.isPublished !== false)
+      .map((qz: any) => ({
+        ...qz,
+        questions: (Array.isArray(qz.questions) ? qz.questions : []).map((q: any) => {
+          const { correctAnswer: _hidden, ...restQ } = q;
+          return restQ;
+        }),
+      }));
+
     res.json({
       config: db.config,
       students: activeStudents,
       summaries: leanSummaries,
+      selfQuizzes: publicQuizzes,
       deletedSummaryIds: db.deletedSummaryIds || [],
       deletedStudentIds: db.deletedStudentIds || [],
+      deletedSelfQuizIds: db.deletedSelfQuizIds || [],
       onlineStudentIds,
       onlineSessions,
       suspensions: Array.from(studentSuspensionsMap.values()),
@@ -1390,10 +1425,14 @@ async function startServer() {
       summariesCount: db.summaries.length,
       summaries: db.summaries,
       examBanks: Array.isArray(db.examBanks) ? db.examBanks : [],
+      selfQuizzes: Array.isArray(db.selfQuizzes) ? db.selfQuizzes : [],
+      selfQuizAttempts: Array.isArray(db.selfQuizAttempts) ? db.selfQuizAttempts : [],
       deletedSummaryIds: db.deletedSummaryIds || [],
       deletedStudentIds: db.deletedStudentIds || [],
       deletedExamBankIds: db.deletedExamBankIds || [],
       deletedExamQuestionIds: db.deletedExamQuestionIds || [],
+      deletedSelfQuizIds: db.deletedSelfQuizIds || [],
+      deletedSelfQuizAttemptIds: db.deletedSelfQuizAttemptIds || [],
     };
 
     res.setHeader('Content-Type', 'application/json');
@@ -1437,6 +1476,24 @@ async function startServer() {
 
       if (Array.isArray(backup.deletedExamQuestionIds)) {
         db.deletedExamQuestionIds = backup.deletedExamQuestionIds;
+      }
+
+      if (Array.isArray(backup.deletedSelfQuizIds)) {
+        db.deletedSelfQuizIds = backup.deletedSelfQuizIds;
+      }
+
+      if (Array.isArray(backup.deletedSelfQuizAttemptIds)) {
+        db.deletedSelfQuizAttemptIds = backup.deletedSelfQuizAttemptIds;
+      }
+
+      if (Array.isArray(backup.selfQuizzes)) {
+        const delQ = new Set<string>(db.deletedSelfQuizIds || []);
+        db.selfQuizzes = backup.selfQuizzes.filter((qz: any) => qz && qz.id && !delQ.has(qz.id));
+      }
+
+      if (Array.isArray(backup.selfQuizAttempts)) {
+        const delAt = new Set<string>(db.deletedSelfQuizAttemptIds || []);
+        db.selfQuizAttempts = backup.selfQuizAttempts.filter((at: any) => at && at.id && !delAt.has(at.id));
       }
 
       if (Array.isArray(backup.examBanks)) {
@@ -4311,6 +4368,603 @@ ${qSummaryText}
           ? 'خادم الذكاء الاصطناعي مزدحم مؤقتاً. يمكنك استخدام «إعطاء / لصق الإجابات» يدوياً أو إعادة المحاولة بعد ثوانٍ.'
           : 'تعذر إكمال حل الإجابات حالياً، يرجى المحاولة مرة أخرى.',
       });
+    }
+  });
+
+  // =========================================================================
+  // SELF-QUIZ SYSTEM ("اختبر نفسك") — STUDENT TAKING, ACCESS CONTROL & MANAGER RESULTS
+  // =========================================================================
+
+  const sanitizeQuizQuestionServer = (q: any, fallbackIdx = 0) => {
+    const allowedTypes = new Set(['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank']);
+    const qType = allowedTypes.has(String(q?.questionType || '')) ? String(q.questionType) : 'mcq';
+    const prompt = String(q?.prompt || '').trim();
+    if (!prompt) return null;
+    const rawOpts = Array.isArray(q?.options)
+      ? q.options.map((o: any) => String(o || '').trim()).filter(Boolean)
+      : [];
+    const rawMatchRight = Array.isArray(q?.matchingRight)
+      ? q.matchingRight.map((o: any) => String(o || '').trim()).filter(Boolean)
+      : [];
+    const points = typeof q?.points === 'number' && q.points > 0 ? Math.min(100, q.points) : 1;
+    const id = String(q?.id || `sq_${Date.now()}_${fallbackIdx}_${Math.random().toString(36).slice(2, 6)}`);
+    const rawAns = String(q?.correctAnswer || '').trim();
+    const resolvedAns = rawAns
+      ? resolveAnswerForQuestionObject({ questionType: qType, options: rawOpts, matchingRight: rawMatchRight }, rawAns) || rawAns
+      : '';
+    return {
+      id,
+      questionType: qType,
+      prompt,
+      options: qType === 'true_false' ? ['صح', 'خطأ'] : rawOpts,
+      matchingRight: rawMatchRight,
+      correctAnswer: resolvedAns,
+      points,
+    };
+  };
+
+  const toPublicQuizDto = (qz: any) => ({
+    id: qz.id,
+    title: qz.title,
+    subject: qz.subject,
+    grade: qz.grade,
+    accessMode: qz.accessMode === 'registered_only' ? 'registered_only' : 'public',
+    isPublished: qz.isPublished !== false,
+    createdAt: qz.createdAt,
+    updatedAt: qz.updatedAt,
+    questions: (Array.isArray(qz.questions) ? qz.questions : []).map((q: any) => {
+      const { correctAnswer: _secret, ...rest } = q;
+      return rest;
+    }),
+  });
+
+  const verifyQuizAccessServer = (
+    quiz: any,
+    payload: { studentId?: string; username?: string; password?: string; studentFullName?: string },
+    managerHeaderCode?: string
+  ): { allowed: boolean; resolvedName: string; student?: any; reason?: string } => {
+    const cleanFullName = String(payload.studentFullName || '').trim();
+    const expectedMgr = String(db.config?.managerSchoolCode || '67890').trim();
+    if (managerHeaderCode && managerHeaderCode.trim() === expectedMgr) {
+      return {
+        allowed: true,
+        resolvedName: cleanFullName || 'مدير المنصة (معاينة)',
+      };
+    }
+
+    if (!cleanFullName || cleanFullName.length < 2) {
+      return { allowed: false, resolvedName: '', reason: 'يرجى كتابة اسمك الكامل قبل بدء الاختبار.' };
+    }
+
+    if (quiz.accessMode !== 'registered_only') {
+      return { allowed: true, resolvedName: cleanFullName };
+    }
+
+    const deletedStdSet = new Set<string>(db.deletedStudentIds || []);
+    const activeStudents = (db.students || []).filter((s: any) => s && s.id && !deletedStdSet.has(s.id));
+    if (activeStudents.length === 0) {
+      return {
+        allowed: false,
+        resolvedName: cleanFullName,
+        reason: 'هذا الاختبار مخصص للطلاب المسجلين لدى الإدارة، ولا يوجد طلاب مسجلون حالياً.',
+      };
+    }
+
+    const providedId = String(payload.studentId || '').trim();
+    const providedUser = String(payload.username || '').trim();
+    const providedPass = normalizeDigitsServer(String(payload.password || '').trim());
+
+    let matchedStudent: any = null;
+    if (providedId && providedId !== 'std-school-code') {
+      matchedStudent = activeStudents.find((s: any) => String(s.id) === providedId) || null;
+    }
+
+    if (!matchedStudent && providedUser && providedPass) {
+      const normUser = normalizeArabicCompareServer(providedUser);
+      matchedStudent =
+        activeStudents.find((s: any) => {
+          const unameMatch = String(s.username || '').trim().toLowerCase() === providedUser.toLowerCase();
+          const nameMatch = normalizeArabicCompareServer(String(s.fullName || '')) === normUser;
+          const passMatch = normalizeDigitsServer(String(s.password || '').trim()) === providedPass;
+          return (unameMatch || nameMatch) && passMatch;
+        }) || null;
+    }
+
+    if (!matchedStudent) {
+      return {
+        allowed: false,
+        resolvedName: cleanFullName,
+        reason: 'هذا الاختبار خاص بالطلاب المسجلين لدى المدير فقط. يرجى إدخال اسم المستخدم وكلمة المرور المسجلة لك.',
+      };
+    }
+
+    return {
+      allowed: true,
+      resolvedName: cleanFullName || String(matchedStudent.fullName || '').trim(),
+      student: matchedStudent,
+    };
+  };
+
+  const gradeSelfQuizQuestion = (q: any, rawUserAns: string): { isCorrect: boolean; normalizedUser: string; displayCorrect: string } => {
+    const userRaw = String(rawUserAns || '').trim();
+    const corrRaw = String(q?.correctAnswer || '').trim();
+    if (!corrRaw) {
+      return { isCorrect: false, normalizedUser: userRaw, displayCorrect: 'لم تُضبط إجابة نموذجية' };
+    }
+
+    if (q.questionType === 'true_false') {
+      const uNorm = resolveAnswerForQuestionObject(q, userRaw) || userRaw;
+      const cNorm = resolveAnswerForQuestionObject(q, corrRaw) || corrRaw;
+      return {
+        isCorrect: Boolean(uNorm) && uNorm === cNorm,
+        normalizedUser: uNorm || userRaw,
+        displayCorrect: cNorm || corrRaw,
+      };
+    }
+
+    if (q.questionType === 'mcq') {
+      const uRes = resolveAnswerForQuestionObject(q, userRaw) || userRaw;
+      const cRes = resolveAnswerForQuestionObject(q, corrRaw) || corrRaw;
+      const isMatch =
+        Boolean(uRes) &&
+        (normalizeArabicCompareServer(uRes) === normalizeArabicCompareServer(cRes) ||
+          normalizeArabicCompareServer(userRaw) === normalizeArabicCompareServer(corrRaw));
+      return {
+        isCorrect: isMatch,
+        normalizedUser: uRes || userRaw,
+        displayCorrect: cRes || corrRaw,
+      };
+    }
+
+    if (q.questionType === 'matching') {
+      // Compare either JSON map/array or pair string
+      const normPairs = (val: string) =>
+        normalizeArabicCompareServer(val).replace(/[\(\)\[\]\s،,;]+/g, ' ').trim();
+      const uNorm = normPairs(userRaw);
+      const cNorm = normPairs(corrRaw);
+      let isMatch = Boolean(uNorm && cNorm && uNorm === cNorm);
+      if (!isMatch && Array.isArray(q.options) && Array.isArray(q.matchingRight) && q.options.length > 0) {
+        try {
+          const parsedUser = JSON.parse(userRaw);
+          if (parsedUser && typeof parsedUser === 'object') {
+            // Check against parsed pairs from corrRaw e.g. "أ-2، ب-1" or "1-2، 2-1"
+            const letterToIdx: Record<string, number> = { أ: 1, ا: 1, ب: 2, ج: 3, د: 4, 'هـ': 5, ه: 5, و: 6, a: 1, b: 2, c: 3, d: 4 };
+            const normCorrStr = normalizeDigitsServer(corrRaw);
+            const expectedMap = new Map<number, string>();
+            for (const m of normCorrStr.matchAll(/[\(\[]?\s*(\d+|[أابجدهوa-fA-F])\s*[\)\]]?\s*[\-\:\=\→>]+\s*[\(\[]?([^\n،,;]+?)[\)\]]?(?=\s*(?:[،,;]|$|\n))/g)) {
+              const lhs = m[1].trim().toLowerCase();
+              const rowIdx = /^\d+$/.test(lhs) ? parseInt(lhs, 10) - 1 : (letterToIdx[lhs] ? letterToIdx[lhs] - 1 : -1);
+              if (rowIdx >= 0 && rowIdx < q.options.length) {
+                const rhs = m[2].trim();
+                const rhsNum = parseInt(rhs.replace(/[^\d]/g, ''), 10);
+                if (!Number.isNaN(rhsNum) && rhsNum >= 1 && rhsNum <= q.matchingRight.length) {
+                  expectedMap.set(rowIdx, q.matchingRight[rhsNum - 1]);
+                } else {
+                  expectedMap.set(rowIdx, rhs);
+                }
+              }
+            }
+            if (expectedMap.size > 0) {
+              let allOk = true;
+              for (const [rIdx, expText] of expectedMap.entries()) {
+                const chosenText = String(parsedUser[String(rIdx)] || '').trim();
+                if (normalizeArabicCompareServer(chosenText) !== normalizeArabicCompareServer(expText)) {
+                  allOk = false;
+                  break;
+                }
+              }
+              isMatch = allOk;
+            }
+          }
+        } catch {}
+      }
+      return {
+        isCorrect: isMatch,
+        normalizedUser: userRaw,
+        displayCorrect: corrRaw,
+      };
+    }
+
+    // fill_blank, word_bank, ordering, essay
+    const uClean = normalizeArabicCompareServer(userRaw).replace(/[\.\،,;:\-_!\؟\?\s]+/g, ' ').trim();
+    const cVariants = corrRaw
+      .split(/\s*(?:\/|\||أو)\s*/i)
+      .map((v) => normalizeArabicCompareServer(v).replace(/[\.\،,;:\-_!\؟\?\s]+/g, ' ').trim())
+      .filter(Boolean);
+    const isMatch =
+      Boolean(uClean) &&
+      cVariants.some(
+        (cv) =>
+          uClean === cv ||
+          (cv.length >= 4 && uClean.length >= 4 && (uClean.includes(cv) || cv.includes(uClean)))
+      );
+    return {
+      isCorrect: isMatch,
+      normalizedUser: userRaw,
+      displayCorrect: corrRaw,
+    };
+  };
+
+  // Student-facing: list active quizzes without answers
+  app.get('/api/quizzes', (_req, res) => {
+    const delSet = new Set<string>(db.deletedSelfQuizIds || []);
+    const active = (db.selfQuizzes || [])
+      .filter((qz: any) => qz && qz.id && !delSet.has(qz.id) && qz.isPublished !== false)
+      .map((qz: any) => toPublicQuizDto(qz));
+    res.json({ quizzes: active });
+  });
+
+  // Student-facing: verify name and access rights (public vs registered_only) before starting quiz
+  app.post('/api/quizzes/:id/verify-access', (req, res) => {
+    const quizId = String(req.params.id || '');
+    const delSet = new Set<string>(db.deletedSelfQuizIds || []);
+    if (delSet.has(quizId)) {
+      return res.status(404).json({ allowed: false, error: 'لم يتم العثور على هذا الاختبار.' });
+    }
+    const quiz = (db.selfQuizzes || []).find((qz: any) => qz && qz.id === quizId && qz.isPublished !== false);
+    if (!quiz) {
+      return res.status(404).json({ allowed: false, error: 'الاختبار غير متاح حالياً.' });
+    }
+    const mgrHeader = String(req.headers['x-manager-code'] || '');
+    const check = verifyQuizAccessServer(quiz, req.body || {}, mgrHeader);
+    if (!check.allowed) {
+      return res.status(403).json({ allowed: false, error: check.reason || 'غير مصرح لك بدخول هذا الاختبار.' });
+    }
+    return res.json({
+      allowed: true,
+      resolvedFullName: check.resolvedName,
+      studentId: check.student?.id,
+      studentUsername: check.student?.username,
+      quiz: toPublicQuizDto(quiz),
+    });
+  });
+
+  // Student-facing: submit quiz answers, grade server-side, persist result, and notify manager
+  app.post('/api/quizzes/:id/submit', (req, res) => {
+    const quizId = String(req.params.id || '');
+    const delSet = new Set<string>(db.deletedSelfQuizIds || []);
+    if (delSet.has(quizId)) {
+      return res.status(404).json({ error: 'لم يتم العثور على هذا الاختبار.' });
+    }
+    const quiz = (db.selfQuizzes || []).find((qz: any) => qz && qz.id === quizId && qz.isPublished !== false);
+    if (!quiz) {
+      return res.status(404).json({ error: 'الاختبار غير متاح حالياً.' });
+    }
+    const body = req.body || {};
+    const mgrHeader = String(req.headers['x-manager-code'] || '');
+    const check = verifyQuizAccessServer(quiz, body, mgrHeader);
+    if (!check.allowed) {
+      return res.status(403).json({ error: check.reason || 'غير مصرح لك بتسليم هذا الاختبار.' });
+    }
+
+    const answersPayload: Record<string, string> =
+      body.answers && typeof body.answers === 'object' ? body.answers : {};
+
+    const questions: any[] = Array.isArray(quiz.questions) ? quiz.questions : [];
+    let score = 0;
+    let totalPoints = 0;
+    let correctCount = 0;
+    const details: any[] = [];
+
+    for (const q of questions) {
+      const pts = typeof q.points === 'number' && q.points > 0 ? q.points : 1;
+      totalPoints += pts;
+      const userAns = String(answersPayload[q.id] || '').trim();
+      const graded = gradeSelfQuizQuestion(q, userAns);
+      if (graded.isCorrect) {
+        score += pts;
+        correctCount += 1;
+      }
+      details.push({
+        questionId: q.id,
+        prompt: q.prompt,
+        questionType: q.questionType,
+        userAnswer: graded.normalizedUser || 'لم يتم الإجابة',
+        correctAnswer: graded.displayCorrect,
+        isCorrect: graded.isCorrect,
+        pointsEarned: graded.isCorrect ? pts : 0,
+        pointsPossible: pts,
+      });
+    }
+
+    const totalQuestions = questions.length;
+    const percentage = totalPoints > 0 ? Math.round((score / totalPoints) * 100) : 0;
+    const now = new Date();
+    const attempt = {
+      id: `qat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      quizId: quiz.id,
+      quizTitle: quiz.title,
+      subject: quiz.subject,
+      grade: quiz.grade,
+      studentFullName: check.resolvedName,
+      studentId: check.student?.id || (body.studentId ? String(body.studentId) : undefined),
+      studentUsername: check.student?.username,
+      accessMode: quiz.accessMode === 'registered_only' ? 'registered_only' : 'public',
+      score,
+      totalPoints,
+      correctCount,
+      totalQuestions,
+      percentage,
+      answers: details,
+      submittedAt: now.toISOString(),
+      submittedAtFormatted: now.toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }),
+    };
+
+    if (!Array.isArray(db.selfQuizAttempts)) db.selfQuizAttempts = [];
+    db.selfQuizAttempts.unshift(attempt);
+    saveDatabase();
+    broadcastSyncUpdate('quizzes');
+
+    return res.json({ success: true, attempt });
+  });
+
+  // Manager-only: list all self-quizzes (with answers) & all student attempts
+  app.get('/api/manager/quizzes', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    const delQuizSet = new Set<string>(db.deletedSelfQuizIds || []);
+    const delAttemptSet = new Set<string>(db.deletedSelfQuizAttemptIds || []);
+    const quizzes = (db.selfQuizzes || []).filter((qz: any) => qz && qz.id && !delQuizSet.has(qz.id));
+    const attempts = (db.selfQuizAttempts || []).filter((at: any) => at && at.id && !delAttemptSet.has(at.id));
+    return res.json({ quizzes, attempts });
+  });
+
+  // Manager-only: create or update a self-quiz
+  app.post('/api/manager/quizzes', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const payload = req.body?.quiz || req.body;
+      if (!payload || !String(payload.title || '').trim()) {
+        return res.status(400).json({ error: 'يرجى كتابة عنوان الاختبار.' });
+      }
+      if (!Array.isArray(db.selfQuizzes)) db.selfQuizzes = [];
+      if (!Array.isArray(db.deletedSelfQuizIds)) db.deletedSelfQuizIds = [];
+
+      const id = String(payload.id || `quiz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      if (db.deletedSelfQuizIds.includes(id)) {
+        return res.status(410).json({ deleted: true, error: 'تم حذف هذا الاختبار نهائياً.' });
+      }
+
+      const rawQuestions = Array.isArray(payload.questions) ? payload.questions : [];
+      const cleanQuestions = rawQuestions
+        .map((q: any, i: number) => sanitizeQuizQuestionServer(q, i))
+        .filter(Boolean);
+
+      if (cleanQuestions.length === 0) {
+        return res.status(400).json({ error: 'يرجى إضافة سؤال واحد على الأقل قبل حفظ الاختبار.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      const idx = db.selfQuizzes.findIndex((qz: any) => qz && qz.id === id);
+      const existing = idx >= 0 ? db.selfQuizzes[idx] : null;
+      const savedQuiz = {
+        id,
+        title: String(payload.title).trim(),
+        subject: String(payload.subject || 'العلوم').trim(),
+        grade: String(payload.grade || 'ثاني متوسط').trim(),
+        accessMode: payload.accessMode === 'registered_only' ? 'registered_only' : 'public',
+        isPublished: payload.isPublished !== false,
+        questions: cleanQuestions,
+        createdAt: existing?.createdAt || payload.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      if (idx >= 0) {
+        db.selfQuizzes[idx] = savedQuiz;
+      } else {
+        db.selfQuizzes.unshift(savedQuiz);
+      }
+      saveDatabase();
+      broadcastSyncUpdate('quizzes');
+      return res.json({ success: true, quiz: savedQuiz });
+    } catch (err: any) {
+      console.error('Error saving self quiz:', err);
+      return res.status(500).json({ error: 'تعذر حفظ الاختبار.' });
+    }
+  });
+
+  // Manager-only: delete a self-quiz permanently
+  app.delete('/api/manager/quizzes/:id', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    const id = String(req.params.id || '');
+    if (!Array.isArray(db.deletedSelfQuizIds)) db.deletedSelfQuizIds = [];
+    if (id && !db.deletedSelfQuizIds.includes(id)) db.deletedSelfQuizIds.push(id);
+    if (!Array.isArray(db.selfQuizzes)) db.selfQuizzes = [];
+    db.selfQuizzes = db.selfQuizzes.filter((qz: any) => qz && qz.id !== id);
+    saveDatabase();
+    broadcastSyncUpdate('quizzes');
+    return res.json({ success: true, deletedId: id });
+  });
+
+  // Manager-only: delete a student attempt result permanently
+  app.delete('/api/manager/quiz-attempts/:id', (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    const id = String(req.params.id || '');
+    if (!Array.isArray(db.deletedSelfQuizAttemptIds)) db.deletedSelfQuizAttemptIds = [];
+    if (id && !db.deletedSelfQuizAttemptIds.includes(id)) db.deletedSelfQuizAttemptIds.push(id);
+    if (!Array.isArray(db.selfQuizAttempts)) db.selfQuizAttempts = [];
+    db.selfQuizAttempts = db.selfQuizAttempts.filter((at: any) => at && at.id !== id);
+    saveDatabase();
+    broadcastSyncUpdate('quizzes');
+    return res.json({ success: true, deletedId: id });
+  });
+
+  // Manager-only: extract questions directly for a Self-Quiz without adding to Exam Banks
+  app.post('/api/manager/quizzes/extract', async (req, res) => {
+    if (!requireManagerExamAuth(req, res)) return;
+    try {
+      const { subject = 'العلوم', grade = 'ثاني متوسط', rawText = '', files = [], parseMode = 'ai' } = req.body || {};
+      const uploadedFiles: Array<{ fileName: string; mimeType: string; base64Data: string }> = Array.isArray(files) ? files : [];
+      let combinedText = String(rawText || '').trim();
+      const binaryFiles: Array<{ mimeType: string; base64Data: string; fileName: string }> = [];
+
+      for (const f of uploadedFiles) {
+        if (!f || !f.base64Data) continue;
+        const fName = String(f.fileName || 'file');
+        const mime = String(f.mimeType || '').toLowerCase();
+        const b64Clean = String(f.base64Data).includes(',') ? String(f.base64Data).split(',')[1] : String(f.base64Data);
+        const buf = Buffer.from(b64Clean, 'base64');
+
+        if (fName.toLowerCase().endsWith('.docx') || mime.includes('wordprocessingml')) {
+          const docxText = extractTextFromDocxBuffer(buf);
+          if (docxText) combinedText = combinedText ? `${combinedText}\n\n${docxText}` : docxText;
+          else {
+            return res.status(400).json({ error: `تعذر قراءة ملف الوورد (${fName}). تأكد أنه بصيغة .docx صالحة.` });
+          }
+        } else if (mime.startsWith('text/') || /\.(txt|csv|md|json)$/i.test(fName)) {
+          const decoded = buf.toString('utf-8').trim();
+          if (decoded) combinedText = combinedText ? `${combinedText}\n\n${decoded}` : decoded;
+        } else if (mime === 'application/pdf' || fName.toLowerCase().endsWith('.pdf')) {
+          const pageCount = countPdfPagesInBuffer(buf);
+          const pdfText = extractTextFromPdfBuffer(buf);
+          const verbatimCount = pdfText ? parseExamQuestionsVerbatimServer(pdfText).length : 0;
+          const hasEmbeddedImages = /\/Subtype\s*\/Image\b/.test(buf.toString('latin1'));
+          const lowTextForMultiPage = pageCount >= 2 && pdfText.length / pageCount < 220;
+          if (parseMode === 'verbatim' && pdfText && verbatimCount > 0 && !(hasEmbeddedImages && lowTextForMultiPage)) {
+            combinedText = combinedText ? `${combinedText}\n\n${pdfText}` : pdfText;
+          } else {
+            binaryFiles.push({ mimeType: 'application/pdf', base64Data: b64Clean, fileName: fName });
+          }
+        } else if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(fName)) {
+          binaryFiles.push({ mimeType: mime.startsWith('image/') ? mime : 'image/png', base64Data: b64Clean, fileName: fName });
+        }
+      }
+
+      if (!combinedText && binaryFiles.length === 0) {
+        return res.status(400).json({ error: 'يرجى رفع ملف (PDF أو Word .docx أو TXT أو صور) أو لصق نص الأسئلة.' });
+      }
+
+      const collectedQuestions: any[] = [];
+      const seenKeys = new Set<string>();
+      const pushUniqueQuestion = (q: any) => {
+        const cleaned = normalizeAndClassifyQuestion(q);
+        if (!cleaned) return;
+        const k = normalizeExamPromptKey(cleaned.prompt, cleaned.options, cleaned.matchingRight);
+        if (seenKeys.has(k)) return;
+        seenKeys.add(k);
+        collectedQuestions.push(cleaned);
+      };
+
+      if (parseMode === 'verbatim' && combinedText && binaryFiles.length === 0) {
+        const parsedQs = parseExamQuestionsVerbatimServer(combinedText);
+        for (const q of parsedQs) pushUniqueQuestion(q);
+      }
+
+      if (collectedQuestions.length === 0) {
+        const apiKey = process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+          if (combinedText) {
+            for (const q of parseExamQuestionsVerbatimServer(combinedText)) pushUniqueQuestion(q);
+          }
+          if (collectedQuestions.length === 0) {
+            return res.status(500).json({ error: 'مفتاح الذكاء الاصطناعي غير مضبوط على الخادم.' });
+          }
+        } else {
+          const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { 'User-Agent': 'aistudio-build' } } });
+          const quizExtractSchema = {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    questionType: {
+                      type: Type.STRING,
+                      enum: ['mcq', 'true_false', 'matching', 'fill_blank', 'essay', 'ordering', 'word_bank'],
+                    },
+                    prompt: { type: Type.STRING },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    matchingRight: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    correctAnswer: { type: Type.STRING },
+                  },
+                  required: ['questionType', 'prompt', 'correctAnswer'],
+                },
+              },
+            },
+            required: ['questions'],
+          };
+          const sysInst = `أنت مستخرج اختبارات مدرسية دقيق لمادة (${subject} - ${grade}).
+استخرج جميع الأسئلة الموجودة في الملف أو النص حرفياً بكلمات عربية سليمة متصلة (دون تقطيع أو قلب للحروف) مع تصنيف نوع السؤال بدقة وتحديد الإجابة الصحيحة لكل سؤال:
+- mcq: اكتب الخيارات كاملة في options، واكتب النص الكامل للخيار الصحيح في correctAnswer.
+- true_false: اجعل options = ["صح", "خطأ"]، واكتب "صح" أو "خطأ" فقط في correctAnswer.
+- matching: العمود (أ) في options والعمود (ب) في matchingRight وأزواج التوصيل مثل (1-2، 2-1) في correctAnswer.
+- fill_blank / essay / ordering / word_bank: استخرج السؤال واكتب الإجابة الصحيحة المختصرة والدقيقة في correctAnswer.`;
+
+          if (combinedText) {
+            const chunks = splitExamTextIntoChunks(combinedText, 2600);
+            for (const chunk of chunks) {
+              const aiRes = await generateExamAiContentWithFallback(ai, {
+                contents: `استخرج جميع الأسئلة من النص التالي مع تحديد إجاباتها الصحيحة:\n\n${chunk}`,
+                systemInstruction: sysInst,
+                responseSchema: quizExtractSchema,
+              });
+              const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[]}');
+              for (const q of parsed.questions || []) pushUniqueQuestion(q);
+            }
+          }
+          if (binaryFiles.length > 0) {
+            // For PDFs/Images, inspect page-by-page or batch cleanly
+            for (const f of binaryFiles) {
+              if (f.mimeType === 'application/pdf') {
+                const buf = Buffer.from(f.base64Data, 'base64');
+                const pagesCount = Math.min(20, Math.max(1, countPdfPagesInBuffer(buf)));
+                if (pagesCount <= 2) {
+                  const aiRes = await generateExamAiContentWithFallback(ai, {
+                    contents: {
+                      parts: [
+                        { inlineData: { mimeType: 'application/pdf', data: f.base64Data } },
+                        { text: 'اقرأ الملف بالكامل واستخرج جميع الأسئلة الموجودة فيه حرفياً مع الإجابة الصحيحة لكل سؤال.' },
+                      ],
+                    },
+                    systemInstruction: sysInst,
+                    responseSchema: quizExtractSchema,
+                  });
+                  const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[]}');
+                  for (const q of parsed.questions || []) pushUniqueQuestion(q);
+                } else {
+                  for (let p = 1; p <= pagesCount; p++) {
+                    const aiRes = await generateExamAiContentWithFallback(ai, {
+                      contents: {
+                        parts: [
+                          { inlineData: { mimeType: 'application/pdf', data: f.base64Data } },
+                          { text: `اقرأ الصفحة رقم ${p} فقط من أصل ${pagesCount} صفحات واستخرج جميع الأسئلة الموجودة فيها حرفياً مع الإجابة الصحيحة لكل سؤال.` },
+                        ],
+                      },
+                      systemInstruction: sysInst,
+                      responseSchema: quizExtractSchema,
+                    });
+                    const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[]}');
+                    for (const q of parsed.questions || []) pushUniqueQuestion(q);
+                  }
+                }
+              } else {
+                const aiRes = await generateExamAiContentWithFallback(ai, {
+                  contents: {
+                    parts: [
+                      { inlineData: { mimeType: f.mimeType, data: f.base64Data } },
+                      { text: 'اقرأ الصورة بالكامل واستخرج جميع الأسئلة الموجودة فيها حرفياً مع الإجابة الصحيحة لكل سؤال.' },
+                    ],
+                  },
+                  systemInstruction: sysInst,
+                  responseSchema: quizExtractSchema,
+                });
+                const parsed = parseExamAiJsonSafe(aiRes.text || '{"questions":[]}');
+                for (const q of parsed.questions || []) pushUniqueQuestion(q);
+              }
+            }
+          }
+        }
+      }
+
+      if (collectedQuestions.length === 0) {
+        return res.status(400).json({ error: 'لم يتم العثور على أسئلة واضحة في الملف أو النص المرفق.' });
+      }
+
+      const finalQuestions = collectedQuestions.map((q, idx) => sanitizeQuizQuestionServer(q, idx)).filter(Boolean);
+      return res.json({ success: true, questions: finalQuestions });
+    } catch (err: any) {
+      console.error('Error in /api/manager/quizzes/extract:', err);
+      return res.status(500).json({ error: err?.message || 'حدث خطأ أثناء استخراج الأسئلة من الملف.' });
     }
   });
 
