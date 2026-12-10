@@ -6,6 +6,7 @@ import {
   ExamQuestionType,
   SchoolConfig,
 } from '../types';
+import { firestoreSync } from '../services/firestoreSync';
 import {
   QUESTION_TYPE_META,
   ExamSectionSelection,
@@ -403,6 +404,11 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
           return;
         }
         try {
+          await firestoreSync.saveExamBank({
+            ...cleanPayloadBank,
+            deletedQuestionIds: Array.from(deletedQuestionSet),
+          });
+
           const res = await fetch('/api/exams/banks', {
             method: 'POST',
             headers: {
@@ -413,50 +419,48 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
               bank: cleanPayloadBank,
               deletedQuestionIds: Array.from(deletedQuestionSet),
             }),
-          });
-          const parsed = await safeReadJsonResponse(res);
-          if (res.status === 410 || parsed.data?.deleted) {
-            addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, [bankId]);
-            setBanks((prev) => {
-              const filtered = prev.filter((b) => b.id !== bankId);
-              syncLocalCache(filtered);
-              return filtered;
-            });
-            succeeded = false;
-            return;
-          }
-          if (parsed.isStaticHost) {
-            succeeded = true;
-            return;
-          }
-          if (!res.ok) {
-            succeeded = false;
-            return;
-          }
-          if (Array.isArray(parsed.data?.deletedBankIds)) {
-            addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
-          }
-          if (Array.isArray(parsed.data?.deletedQuestionIds)) {
-            addLocalDeletedIds(LOCAL_DELETED_QUESTION_IDS_KEY, parsed.data.deletedQuestionIds);
-          }
-          if (parsed.data?.bank && bankEditRevRef.current[bankId] === rev) {
-            const curDeletedBanks = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
-            const curDeletedQs = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
-            const serverBankClean = sanitizeClientBanks([parsed.data.bank], curDeletedBanks, curDeletedQs)[0];
-            if (serverBankClean) {
+          }).catch(() => null);
+
+          if (res) {
+            const parsed = await safeReadJsonResponse(res);
+            if (res.status === 410 || parsed.data?.deleted) {
+              addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, [bankId]);
+              void firestoreSync.deleteExamBank(bankId).catch(() => {});
               setBanks((prev) => {
-                const exists = prev.some((b) => b.id === serverBankClean.id);
-                const next = exists
-                  ? prev.map((b) => (b.id === serverBankClean.id ? serverBankClean : b))
-                  : [serverBankClean, ...prev];
-                syncLocalCache(next);
-                return next;
+                const filtered = prev.filter((b) => b.id !== bankId);
+                syncLocalCache(filtered);
+                return filtered;
               });
+              succeeded = false;
+              return;
+            }
+            if (!parsed.isStaticHost && res.ok) {
+              if (Array.isArray(parsed.data?.deletedBankIds)) {
+                addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
+              }
+              if (Array.isArray(parsed.data?.deletedQuestionIds)) {
+                addLocalDeletedIds(LOCAL_DELETED_QUESTION_IDS_KEY, parsed.data.deletedQuestionIds);
+              }
+              if (parsed.data?.bank && bankEditRevRef.current[bankId] === rev) {
+                const curDeletedBanks = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+                const curDeletedQs = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+                const serverBankClean = sanitizeClientBanks([parsed.data.bank], curDeletedBanks, curDeletedQs)[0];
+                if (serverBankClean) {
+                  setBanks((prev) => {
+                    const exists = prev.some((b) => b.id === serverBankClean.id);
+                    const next = exists
+                      ? prev.map((b) => (b.id === serverBankClean.id ? serverBankClean : b))
+                      : [serverBankClean, ...prev];
+                    syncLocalCache(next);
+                    return next;
+                  });
+                }
+              }
             }
           }
           succeeded = true;
         } catch {
-          succeeded = true; // Saved in localStorage cache cleanly
+          succeeded = true;
         }
       });
 
@@ -467,70 +471,79 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
   const fetchBanksFromServer = async () => {
     setIsLoadingBanks(true);
     try {
-      const res = await fetch('/api/exams/banks', {
-        headers: { 'x-manager-code': managerCode },
-        cache: 'no-store',
-      });
-      const parsed = await safeReadJsonResponse(res);
-      if (res.ok && !parsed.isStaticHost && parsed.data && Array.isArray(parsed.data.banks)) {
-        const localDeletedBanksBefore = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
-        const localDeletedQsBefore = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+      const [cloudBanks, res] = await Promise.all([
+        firestoreSync.fetchExamBanks().catch(() => null),
+        fetch('/api/exams/banks', {
+          headers: { 'x-manager-code': managerCode },
+          cache: 'no-store',
+        }).catch(() => null),
+      ]);
 
-        const serverRawBanks: ExamQuestionBank[] = parsed.data.banks;
+      const localDeletedBanksBefore = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+      const localDeletedQsBefore = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+      const parsed = res ? await safeReadJsonResponse(res) : { isStaticHost: true, data: null };
+      const serverRawBanks: ExamQuestionBank[] =
+        res && res.ok && !parsed.isStaticHost && parsed.data && Array.isArray(parsed.data.banks)
+          ? parsed.data.banks
+          : [];
 
-        // If any bank was deleted locally while offline, push deletion to server and never resurrect it
-        const serverBanksNeedingDelete = serverRawBanks.filter((b) => localDeletedBanksBefore.has(b.id));
-        for (const b of serverBanksNeedingDelete) {
-          void fetch(`/api/exams/banks/${encodeURIComponent(b.id)}`, {
+      const mergedDeletedBanks = addLocalDeletedIds(
+        LOCAL_DELETED_BANK_IDS_KEY,
+        Array.isArray(parsed.data?.deletedBankIds) ? parsed.data.deletedBankIds : []
+      );
+      const mergedDeletedQuestions = addLocalDeletedIds(
+        LOCAL_DELETED_QUESTION_IDS_KEY,
+        Array.isArray(parsed.data?.deletedQuestionIds) ? parsed.data.deletedQuestionIds : []
+      );
+
+      for (const sb of serverRawBanks) {
+        if (localDeletedBanksBefore.has(sb.id)) {
+          void fetch(`/api/exams/banks/${encodeURIComponent(sb.id)}`, {
             method: 'DELETE',
             headers: { 'x-manager-code': managerCode },
           }).catch(() => {});
+          void firestoreSync.deleteExamBank(sb.id).catch(() => {});
         }
+      }
 
-        // If any question was deleted locally while offline, push atomic question delete to server
-        for (const sb of serverRawBanks) {
-          if (localDeletedBanksBefore.has(sb.id)) continue;
-          for (const sq of sb.questions || []) {
-            if (sq && sq.id && localDeletedQsBefore.has(sq.id)) {
-              void fetch(
-                `/api/exams/banks/${encodeURIComponent(sb.id)}/questions/${encodeURIComponent(sq.id)}`,
-                {
-                  method: 'DELETE',
-                  headers: { 'x-manager-code': managerCode },
-                }
-              ).catch(() => {});
-            }
+      const cleanCloudBanks = sanitizeClientBanks(
+        Array.isArray(cloudBanks) ? cloudBanks : [],
+        mergedDeletedBanks,
+        mergedDeletedQuestions
+      );
+      const cleanServerBanks = sanitizeClientBanks(
+        serverRawBanks,
+        mergedDeletedBanks,
+        mergedDeletedQuestions
+      );
+
+      const combinedMap = new Map<string, ExamQuestionBank>();
+      for (const cb of cleanCloudBanks) {
+        combinedMap.set(cb.id, cb);
+      }
+      for (const sb of cleanServerBanks) {
+        if (!combinedMap.has(sb.id)) {
+          combinedMap.set(sb.id, sb);
+          if ((sb.questions?.length || 0) > 0) {
+            void firestoreSync.saveExamBank(sb).catch(() => {});
           }
         }
+      }
 
-        const mergedDeletedBanks = addLocalDeletedIds(
-          LOCAL_DELETED_BANK_IDS_KEY,
-          Array.isArray(parsed.data.deletedBankIds) ? parsed.data.deletedBankIds : []
-        );
-        const mergedDeletedQuestions = addLocalDeletedIds(
-          LOCAL_DELETED_QUESTION_IDS_KEY,
-          Array.isArray(parsed.data.deletedQuestionIds) ? parsed.data.deletedQuestionIds : []
-        );
+      const knownIds = new Set(combinedMap.keys());
+      const unsyncedLocalBanks = sanitizeClientBanks(
+        banksRef.current,
+        mergedDeletedBanks,
+        mergedDeletedQuestions
+      ).filter((lb) => !knownIds.has(lb.id) && (lb.questions?.length || 0) > 0);
 
-        const cleanServerBanks = sanitizeClientBanks(
-          serverRawBanks,
-          mergedDeletedBanks,
-          mergedDeletedQuestions
-        );
-        const serverIdSet = new Set(cleanServerBanks.map((b) => b.id));
+      for (const lb of unsyncedLocalBanks) {
+        combinedMap.set(lb.id, lb);
+        void enqueueBankSave(lb);
+      }
 
-        // Preserve any unsynced valid local bank (created offline / fallback) and push it to server
-        const unsyncedLocalBanks = sanitizeClientBanks(
-          banksRef.current,
-          mergedDeletedBanks,
-          mergedDeletedQuestions
-        ).filter((lb) => !serverIdSet.has(lb.id) && (lb.questions?.length || 0) > 0);
-
-        for (const lb of unsyncedLocalBanks) {
-          void enqueueBankSave(lb);
-        }
-
-        const merged = [...unsyncedLocalBanks, ...cleanServerBanks];
+      const merged = Array.from(combinedMap.values());
+      if (merged.length > 0 || Array.isArray(cloudBanks) || (res && res.ok && !parsed.isStaticHost)) {
         setBanks(merged);
         syncLocalCache(merged);
         if ((!selectedBankId || mergedDeletedBanks.has(selectedBankId)) && merged.length > 0) {
@@ -548,6 +561,21 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
 
   useEffect(() => {
     void fetchBanksFromServer();
+    const unsubBanks = firestoreSync.subscribeExamBanks((cloudList) => {
+      const deletedBanks = readLocalDeletedSet(LOCAL_DELETED_BANK_IDS_KEY);
+      const deletedQs = readLocalDeletedSet(LOCAL_DELETED_QUESTION_IDS_KEY);
+      const clean = sanitizeClientBanks(cloudList, deletedBanks, deletedQs);
+      setBanks((prev) => {
+        const cleanIds = new Set(clean.map((b) => b.id));
+        const localOnly = prev.filter((b) => !cleanIds.has(b.id) && !deletedBanks.has(b.id) && (b.questions?.length || 0) > 0);
+        const merged = [...localOnly, ...clean];
+        syncLocalCache(merged);
+        return merged;
+      });
+    });
+    return () => {
+      unsubBanks();
+    };
   }, [managerCode]);
 
   const filteredBuilderBanks = useMemo(() => {
@@ -1181,22 +1209,18 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
     setConfirmDeleteBankId(null);
 
     try {
+      await firestoreSync.deleteExamBank(bankId).catch(() => {});
       const res = await fetch(`/api/exams/banks/${encodeURIComponent(bankId)}`, {
         method: 'DELETE',
         headers: { 'x-manager-code': managerCode },
-      });
-      const parsed = await safeReadJsonResponse(res);
-      if (!parsed.isStaticHost && !res.ok) {
-        setStatusBanner({
-          type: 'error',
-          message: parsed.data?.error || 'تعذر حذف بنك الأسئلة من الخادم.',
-        });
-        return;
+      }).catch(() => null);
+      if (res) {
+        const parsed = await safeReadJsonResponse(res);
+        if (Array.isArray(parsed.data?.deletedBankIds)) {
+          addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
+        }
       }
-      if (Array.isArray(parsed.data?.deletedBankIds)) {
-        addLocalDeletedIds(LOCAL_DELETED_BANK_IDS_KEY, parsed.data.deletedBankIds);
-      }
-      setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً ولن يعود.' });
+      setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً وتعميم الحذف على جميع الأجهزة.' });
     } catch {
       setStatusBanner({ type: 'success', message: 'تم حذف بنك الأسئلة نهائياً.' });
     }
@@ -1392,6 +1416,7 @@ export const ExamBuilderStudio: React.FC<ExamBuilderStudioProps> = ({ config }) 
         syncLocalCache(next);
         return next;
       });
+      void firestoreSync.saveExamBank(updatedBank).catch(() => {});
       setAnswerModalOpen(false);
       setPreviewShowAnswers(true);
       if (openPreviewAfter && totalSelectedQuestions > 0) {

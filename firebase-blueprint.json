@@ -1,0 +1,269 @@
+{
+  "entities": {
+    "SchoolConfigEntity": {
+      "title": "SchoolConfigEntity",
+      "description": "Authoritative platform configuration, manager/student school codes, login mode, and visual branding",
+      "type": "object",
+      "properties": {
+        "platformTitle": { "type": "string", "maxLength": 150 },
+        "schoolName": { "type": "string", "maxLength": 200 },
+        "authorName": { "type": "string", "maxLength": 150 },
+        "studentSchoolCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "managerSchoolCode": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "yearGregorian": { "type": "string", "maxLength": 20 },
+        "yearHijri": { "type": "string", "maxLength": 20 },
+        "studentLoginMode": { "type": "string", "enum": ["code_only", "full_credentials"] },
+        "isManagerConfigured": { "type": "boolean" },
+        "lastUpdatedTimestamp": { "type": "number" },
+        "configRevision": { "type": "number" },
+        "customShareUrl": { "type": "string", "maxLength": 1000 },
+        "customLogoUrl": { "type": "string", "maxLength": 500000 },
+        "customBannerUrl": { "type": "string", "maxLength": 500000 },
+        "customBannerTitle": { "type": "string", "maxLength": 300 },
+        "customBannerSubtitle": { "type": "string", "maxLength": 300 },
+        "isGamesTabEnabled": { "type": "boolean" },
+        "gameDefaultWeather": { "type": "string", "enum": ["clear", "night", "rain", "dust"] },
+        "gameDefaultTime": { "type": "string", "enum": ["day", "night"] },
+        "isAppBackgroundEnabled": { "type": "boolean" },
+        "appBackgroundUrl": { "type": "string", "maxLength": 500000 },
+        "appBackgroundOpacity": { "type": "number" },
+        "appBackgroundBlur": { "type": "number" },
+        "appBackgroundTheme": { "type": "string", "maxLength": 64 },
+        "madrasatiUrl": { "type": "string", "maxLength": 1000 },
+        "isFilePreviewEnabled": { "type": "boolean" },
+        "isLatestSpotlightEnabled": { "type": "boolean" },
+        "isHomeNavButtonsEnabled": { "type": "boolean" },
+        "defaultGrade": { "type": "string", "maxLength": 64 },
+        "requireStudentInfoOnDownload": { "type": "boolean" },
+        "downloadStampPlacement": { "type": "string", "enum": ["header", "footer", "watermark", "both"] },
+        "defaultTeacherName": { "type": "string", "maxLength": 150 },
+        "isLiveMonitoringEnabled": { "type": "boolean" },
+        "isExplanationsEnabled": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": [
+        "platformTitle",
+        "schoolName",
+        "studentSchoolCode",
+        "managerSchoolCode",
+        "studentLoginMode",
+        "isManagerConfigured",
+        "lastUpdatedTimestamp",
+        "isDeleted",
+        "updatedAtMs"
+      ]
+    },
+    "SeedMetaEntity": {
+      "title": "SeedMetaEntity",
+      "description": "Tracks one-time initial platform seeding so deleted seed items are never re-created",
+      "type": "object",
+      "properties": {
+        "summariesSeeded": { "type": "boolean" },
+        "seededAtMs": { "type": "number" },
+        "isDeleted": { "type": "boolean" }
+      },
+      "required": ["summariesSeeded", "seededAtMs", "isDeleted"]
+    },
+    "SummaryEntity": {
+      "title": "SummaryEntity",
+      "description": "Educational summary, worksheet, textbook, or video lesson shared across all devices",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 500 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "category": { "type": "string", "maxLength": 100 },
+        "summaryText": { "type": "string", "maxLength": 150000 },
+        "attachmentUrl": { "type": "string", "maxLength": 400000 },
+        "attachmentData": { "type": "string", "maxLength": 400000 },
+        "cloudFileId": { "type": "string", "maxLength": 128 },
+        "attachmentType": { "type": "string", "maxLength": 32 },
+        "attachmentName": { "type": "string", "maxLength": 300 },
+        "dateAdded": { "type": "string", "maxLength": 100 },
+        "isImportant": { "type": "boolean" },
+        "isExclusive": { "type": "boolean" },
+        "requiresStudentInfo": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "title", "grade", "subject", "category", "summaryText", "dateAdded", "isDeleted", "updatedAtMs"]
+    },
+    "StudentEntity": {
+      "title": "StudentEntity",
+      "description": "Registered student account managed by school administration",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "maxLength": 200 },
+        "username": { "type": "string", "maxLength": 120 },
+        "password": { "type": "string", "maxLength": 120 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "registeredAt": { "type": "string", "maxLength": 100 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "lastSeenTimestamp": { "type": "number" },
+        "lastSeenFormatted": { "type": "string", "maxLength": 100 },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "fullName", "username", "password", "grade", "registeredAt", "isDeleted", "updatedAtMs"]
+    },
+    "SelfQuizEntity": {
+      "title": "SelfQuizEntity",
+      "description": "Interactive self-test quiz with questions created manually or extracted from files",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 400 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "accessMode": { "type": "string", "enum": ["public", "registered_only"] },
+        "isPublished": { "type": "boolean" },
+        "questions": { "type": "array", "description": "Bounded up to 500 quiz questions" },
+        "createdAt": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "maxLength": 100 },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "title", "subject", "grade", "accessMode", "isPublished", "questions", "createdAt", "updatedAt", "isDeleted", "updatedAtMs"]
+    },
+    "SelfQuizAttemptEntity": {
+      "title": "SelfQuizAttemptEntity",
+      "description": "Student self-test submission and graded result",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quizId": { "type": "string", "maxLength": 128 },
+        "quizTitle": { "type": "string", "maxLength": 400 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "studentFullName": { "type": "string", "maxLength": 200 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentUsername": { "type": "string", "maxLength": 120 },
+        "accessMode": { "type": "string", "enum": ["public", "registered_only"] },
+        "score": { "type": "number" },
+        "totalPoints": { "type": "number" },
+        "correctCount": { "type": "number" },
+        "totalQuestions": { "type": "number" },
+        "percentage": { "type": "number" },
+        "answers": { "type": "array", "description": "Bounded up to 300 graded answer items" },
+        "submittedAt": { "type": "string", "maxLength": 100 },
+        "submittedAtFormatted": { "type": "string", "maxLength": 120 },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": [
+        "id",
+        "quizId",
+        "quizTitle",
+        "subject",
+        "grade",
+        "studentFullName",
+        "accessMode",
+        "score",
+        "totalPoints",
+        "correctCount",
+        "totalQuestions",
+        "percentage",
+        "answers",
+        "submittedAt",
+        "submittedAtFormatted",
+        "isDeleted",
+        "updatedAtMs"
+      ]
+    },
+    "ExamBankEntity": {
+      "title": "ExamBankEntity",
+      "description": "Manager exam builder question bank",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "maxLength": 400 },
+        "grade": { "type": "string", "maxLength": 64 },
+        "subject": { "type": "string", "maxLength": 100 },
+        "sourceFileName": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "maxLength": 100 },
+        "questions": { "type": "array", "description": "Bounded up to 500 exam questions" },
+        "extractionComplete": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "title", "grade", "subject", "sourceFileName", "createdAt", "updatedAt", "questions", "extractionComplete", "isDeleted", "updatedAtMs"]
+    },
+    "UploadedFileMetaEntity": {
+      "title": "UploadedFileMetaEntity",
+      "description": "Metadata for cross-device chunked file attachments stored in Firestore",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "maxLength": 300 },
+        "mimeType": { "type": "string", "maxLength": 120 },
+        "totalChunks": { "type": "number" },
+        "totalBytes": { "type": "number" },
+        "isDeleted": { "type": "boolean" },
+        "updatedAtMs": { "type": "number" }
+      },
+      "required": ["id", "fileName", "mimeType", "totalChunks", "totalBytes", "isDeleted", "updatedAtMs"]
+    },
+    "UploadedFileChunkEntity": {
+      "title": "UploadedFileChunkEntity",
+      "description": "Chunked base64 segment belonging to an uploaded file",
+      "type": "object",
+      "properties": {
+        "fileId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "number" },
+        "data": { "type": "string", "maxLength": 550000 }
+      },
+      "required": ["fileId", "index", "data"]
+    },
+    "TestConnectionEntity": {
+      "title": "TestConnectionEntity",
+      "description": "Health check document for Firestore startup connection verification",
+      "type": "object",
+      "properties": {
+        "ok": { "type": "boolean" }
+      },
+      "required": ["ok"]
+    }
+  },
+  "firestore": {
+    "/platformState/{docId}": {
+      "schema": { "$ref": "#/entities/SchoolConfigEntity" },
+      "description": "Authoritative platform configuration (config) and one-time seed sentinel (seedMeta)"
+    },
+    "/summaries/{summaryId}": {
+      "schema": { "$ref": "#/entities/SummaryEntity" },
+      "description": "Published educational summaries, worksheets, books, and videos"
+    },
+    "/students/{studentId}": {
+      "schema": { "$ref": "#/entities/StudentEntity" },
+      "description": "Registered student accounts"
+    },
+    "/selfQuizzes/{quizId}": {
+      "schema": { "$ref": "#/entities/SelfQuizEntity" },
+      "description": "Interactive self-test quizzes"
+    },
+    "/selfQuizAttempts/{attemptId}": {
+      "schema": { "$ref": "#/entities/SelfQuizAttemptEntity" },
+      "description": "Student submissions and graded attempts for self-test quizzes"
+    },
+    "/examBanks/{bankId}": {
+      "schema": { "$ref": "#/entities/ExamBankEntity" },
+      "description": "Extracted and managed exam builder question banks"
+    },
+    "/uploadedFiles/{fileId}": {
+      "schema": { "$ref": "#/entities/UploadedFileMetaEntity" },
+      "description": "Metadata for uploaded PDF/Image/Word/Video attachments shared across devices"
+    },
+    "/uploadedFiles/{fileId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/UploadedFileChunkEntity" },
+      "description": "Ordered base64 chunks under 550KB for cross-device binary file delivery"
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/TestConnectionEntity" },
+      "description": "Connection test document"
+    }
+  }
+}

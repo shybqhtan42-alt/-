@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { SchoolConfig, Student, SummaryItem, CurrentUser, StudentLiveSession, StudentSuspension, SelfQuiz } from './types';
 import { storageService, DEFAULT_CONFIG } from './services/storageService';
+import { firestoreSync } from './services/firestoreSync';
 import { Header } from './components/Header';
 import { Footer } from './components/Footer';
 import { LoginModal } from './components/LoginModal';
@@ -118,7 +119,7 @@ export default function App() {
     setSummaries(storageService.getSummaries());
     setFavorites(storageService.getFavorites());
 
-    // 2. Fetch latest live state from server (sync across all phones & Chrome browsers)
+    // 2. Fetch latest live state from Firestore + server (sync across all phones & Chrome browsers)
     const doSync = async () => {
       const serverState = await storageService.fetchServerState();
       if (serverState && serverState.config) {
@@ -168,9 +169,43 @@ export default function App() {
       }
     };
 
-    doSync();
+    void storageService.bootstrapCloudSync().then(() => {
+      void doSync();
+    });
 
-    // 3. Real-time Server-Sent Events subscription so changes on one device push instantly to every phone & Chrome tab
+    // 3. Real-time Firestore cloud listeners so manager edits propagate instantaneously to all devices
+    const unsubConfig = firestoreSync.subscribeConfig((cloudCfg) => {
+      const reconciled = storageService.reconcileCloudConfig(cloudCfg);
+      if (reconciled) {
+        setConfig((prev) => (JSON.stringify(prev) === JSON.stringify(reconciled) ? prev : reconciled));
+        if (!reconciled.isGamesTabEnabled) {
+          setActiveTab((currTab) => (currTab === 'games' ? 'home' : currTab));
+        }
+      }
+    });
+
+    const unsubStudents = firestoreSync.subscribeStudents((cloudStudents) => {
+      const merged = storageService.reconcileCloudStudents(cloudStudents);
+      if (merged) {
+        setStudents((prev) => (JSON.stringify(prev) === JSON.stringify(merged) ? prev : merged));
+      }
+    });
+
+    const unsubSummaries = firestoreSync.subscribeSummaries((cloudSummaries) => {
+      const clean = storageService.reconcileCloudSummaries(cloudSummaries);
+      if (clean) {
+        setSummaries((prev) => (JSON.stringify(prev) === JSON.stringify(clean) ? prev : clean));
+      }
+    });
+
+    const unsubSelfQuizzes = firestoreSync.subscribeSelfQuizzes((cloudQuizzes) => {
+      const published = storageService.reconcileCloudSelfQuizzes(cloudQuizzes);
+      if (published) {
+        setSelfQuizzes((prev) => (JSON.stringify(prev) === JSON.stringify(published) ? prev : published));
+      }
+    });
+
+    // 4. Real-time Server-Sent Events subscription for live presence/CCTV & local container fallback
     let eventSource: EventSource | null = null;
     try {
       if (typeof EventSource !== 'undefined') {
@@ -181,10 +216,10 @@ export default function App() {
       }
     } catch (_) {}
 
-    // 4. Periodic background sync fallback (every 1.2s)
-    const intervalId = setInterval(doSync, 1200);
+    // 5. Periodic background sync (CCTV presence & cloud reconcile fallback)
+    const intervalId = setInterval(doSync, 2500);
 
-    // 5. Sync immediately when tab resumes, comes online, opens from Chrome bfcache, or local storage updates
+    // 6. Sync immediately when tab resumes, comes online, opens from Chrome bfcache, or local storage updates
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         doSync();
@@ -205,6 +240,10 @@ export default function App() {
     window.addEventListener('al_basheer_self_quiz_updated', handleSelfQuizUpdated);
 
     return () => {
+      unsubConfig();
+      unsubStudents();
+      unsubSummaries();
+      unsubSelfQuizzes();
       if (eventSource) {
         try {
           eventSource.close();

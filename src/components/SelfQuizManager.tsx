@@ -10,6 +10,7 @@ import {
   SelfQuizQuestion,
 } from '../types';
 import { storageService } from '../services/storageService';
+import { firestoreSync } from '../services/firestoreSync';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -96,64 +97,88 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
   const loadQuizzesAndResults = useCallback(async () => {
     setIsLoading(true);
     try {
-      const res = await fetch(`/api/manager/quizzes?_t=${Date.now()}`, {
-        headers: {
-          'x-manager-code': managerCode,
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-        },
-        cache: 'no-store',
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data.quizzes)) {
-          const deletedLocal = new Set(storageService.getDeletedSelfQuizIds());
-          const serverIds = new Set(data.quizzes.map((q: any) => String(q?.id || '')));
-          const localBackup = storageService.getManagerSelfQuizzesBackup().filter(
-            (lq) => lq && lq.id && !deletedLocal.has(String(lq.id)) && !serverIds.has(String(lq.id)) && Array.isArray(lq.questions) && lq.questions.length > 0
-          );
+      const deletedLocal = new Set(storageService.getDeletedSelfQuizIds());
+      const [cloudQuizzes, res] = await Promise.all([
+        firestoreSync.fetchSelfQuizzes().catch(() => null),
+        fetch(`/api/manager/quizzes?_t=${Date.now()}`, {
+          headers: {
+            'x-manager-code': managerCode,
+            'Cache-Control': 'no-cache, no-store, must-revalidate',
+          },
+          cache: 'no-store',
+        }).catch(() => null),
+      ]);
 
-          // If local manager backup has non-deleted quizzes missing from a freshly restarted server, restore them automatically
-          if (localBackup.length > 0 && data.quizzes.length === 0) {
-            await fetch('/api/rehydrate', {
-              method: 'POST',
-              cache: 'no-store',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                selfQuizzes: localBackup,
-                deletedSelfQuizIds: Array.from(deletedLocal),
-                lastUpdatedTimestamp: Date.now(),
-              }),
-            }).catch(() => {});
-            const refreshed = await fetch(`/api/manager/quizzes?_t=${Date.now()}`, {
-              headers: { 'x-manager-code': managerCode },
-              cache: 'no-store',
-            }).catch(() => null);
-            if (refreshed && refreshed.ok) {
-              const refData = await refreshed.json().catch(() => null);
-              if (refData && Array.isArray(refData.quizzes)) {
-                setQuizzes(refData.quizzes);
-                storageService.saveManagerSelfQuizzesBackup(refData.quizzes);
-                if (Array.isArray(refData.attempts)) setAttempts(refData.attempts);
-                return;
-              }
+      const data = res && res.ok ? await res.json().catch(() => null) : null;
+      const serverQuizzes: SelfQuiz[] = Array.isArray(data?.quizzes) ? data.quizzes : [];
+      const cloudFiltered: SelfQuiz[] = Array.isArray(cloudQuizzes)
+        ? cloudQuizzes.filter((q) => q && q.id && !deletedLocal.has(String(q.id)))
+        : [];
+
+      const mergedMap = new Map<string, SelfQuiz>();
+      for (const q of cloudFiltered) {
+        mergedMap.set(q.id, q);
+      }
+      for (const sq of serverQuizzes) {
+        if (sq && sq.id && !deletedLocal.has(String(sq.id)) && !mergedMap.has(sq.id)) {
+          mergedMap.set(sq.id, sq);
+          void firestoreSync.saveSelfQuiz(sq).catch(() => {});
+        }
+      }
+
+      if (mergedMap.size > 0 || Array.isArray(cloudQuizzes) || Array.isArray(data?.quizzes)) {
+        const mergedList = Array.from(mergedMap.values());
+        setQuizzes(mergedList);
+        storageService.saveManagerSelfQuizzesBackup(mergedList);
+      } else {
+        const localBackup = storageService
+          .getManagerSelfQuizzesBackup()
+          .filter((lq) => lq && lq.id && !deletedLocal.has(String(lq.id)));
+        if (localBackup.length > 0) {
+          setQuizzes(localBackup);
+          for (const lb of localBackup) {
+            void firestoreSync.saveSelfQuiz(lb).catch(() => {});
+          }
+        }
+      }
+
+      if (Array.isArray(data?.attempts) && data.attempts.length > 0) {
+        setAttempts((prev) => {
+          const map = new Map<string, SelfQuizAttempt>();
+          for (const a of prev) if (a?.id) map.set(a.id, a);
+          for (const a of data.attempts) {
+            if (a?.id) {
+              map.set(a.id, a);
+              void firestoreSync.saveSelfQuizAttempt(a).catch(() => {});
             }
           }
-
-          setQuizzes(data.quizzes);
-          storageService.saveManagerSelfQuizzesBackup(data.quizzes);
-        }
-        if (Array.isArray(data.attempts)) setAttempts(data.attempts);
+          return Array.from(map.values()).sort(
+            (x, y) => new Date(y.submittedAt || 0).getTime() - new Date(x.submittedAt || 0).getTime()
+          );
+        });
       }
     } catch {
-      // ignore transient network errors and retain cached state
+      // retain cached state on transient errors
     } finally {
       setIsLoading(false);
     }
   }, [managerCode]);
 
   useEffect(() => {
-    loadQuizzesAndResults();
-    const handleSync = () => loadQuizzesAndResults();
+    void loadQuizzesAndResults();
+
+    const unsubQuizzes = firestoreSync.subscribeSelfQuizzes((cloudList) => {
+      const deletedLocal = new Set(storageService.getDeletedSelfQuizIds());
+      const clean = cloudList.filter((q) => q && q.id && !deletedLocal.has(String(q.id)));
+      setQuizzes(clean);
+      storageService.saveManagerSelfQuizzesBackup(clean);
+    });
+
+    const unsubAttempts = firestoreSync.subscribeSelfQuizAttempts((cloudAttempts) => {
+      setAttempts(cloudAttempts);
+    });
+
+    const handleSync = () => void loadQuizzesAndResults();
     window.addEventListener('al_basheer_data_updated', handleSync);
     let eventSource: EventSource | null = null;
     try {
@@ -163,6 +188,8 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
       }
     } catch {}
     return () => {
+      unsubQuizzes();
+      unsubAttempts();
       window.removeEventListener('al_basheer_data_updated', handleSync);
       if (eventSource) {
         try {
@@ -383,6 +410,20 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setEditorError(null);
     setIsSavingQuiz(true);
     try {
+      const nowIso = new Date().toISOString();
+      const draftQuiz: SelfQuiz = {
+        id: editingQuizId || `quiz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        title: quizTitle.trim(),
+        subject: quizSubject,
+        grade: quizGrade,
+        accessMode: quizAccessMode,
+        isPublished: quizPublished,
+        questions: questionsToSave,
+        createdAt: quizzes.find((q) => q.id === editingQuizId)?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      let savedQuiz: SelfQuiz = draftQuiz;
       const saveReq = () =>
         fetch('/api/manager/quizzes', {
           method: 'POST',
@@ -392,34 +433,20 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
             'x-manager-code': managerCode,
             'Cache-Control': 'no-cache, no-store, must-revalidate',
           },
-          body: JSON.stringify({
-            quiz: {
-              id: editingQuizId || undefined,
-              title: quizTitle.trim(),
-              subject: quizSubject,
-              grade: quizGrade,
-              accessMode: quizAccessMode,
-              isPublished: quizPublished,
-              questions: questionsToSave,
-            },
-          }),
+          body: JSON.stringify({ quiz: draftQuiz }),
         });
 
-      let res: Response;
-      try {
-        res = await saveReq();
-      } catch {
-        await new Promise((r) => setTimeout(r, 350));
-        res = await saveReq();
+      const res = await saveReq().catch(() => null);
+      if (res && res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.quiz) {
+          savedQuiz = data.quiz;
+        }
       }
 
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.quiz) {
-        setEditorError(data?.error || 'تعذر حفظ الاختبار.');
-        return;
-      }
+      // Always persist authoritatively to Firestore for cross-device / cross-container sync
+      await firestoreSync.saveSelfQuiz(savedQuiz);
 
-      const savedQuiz: SelfQuiz = data.quiz;
       setQuizzes((prev) => {
         const exists = prev.some((q) => q.id === savedQuiz.id);
         const next = exists ? prev.map((q) => (q.id === savedQuiz.id ? savedQuiz : q)) : [savedQuiz, ...prev];
@@ -430,9 +457,9 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
       window.dispatchEvent(new CustomEvent('al_basheer_data_updated'));
       setIsEditing(false);
       resetEditor();
-      onShowToast?.('تم حفظ الاختبار والأسئلة وتثبيته لجميع الطلاب بنجاح!');
-    } catch {
-      setEditorError('تعذر الاتصال بالخادم أثناء الحفظ.');
+      onShowToast?.('تم حفظ الاختبار والأسئلة وتعميمه سحابياً لجميع الطلاب بنجاح!');
+    } catch (err: any) {
+      setEditorError(err?.message || 'تعذر حفظ الاختبار سحابياً، يرجى المحاولة مرة أخرى.');
     } finally {
       setIsSavingQuiz(false);
     }
@@ -444,23 +471,21 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
     setIsDeletingQuiz(true);
     try {
       storageService.removeSelfQuizLocally(id);
-      const res = await fetch(`/api/manager/quizzes/${encodeURIComponent(id)}`, {
+      await firestoreSync.deleteSelfQuiz(id).catch(() => {});
+      await fetch(`/api/manager/quizzes/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         cache: 'no-store',
         headers: { 'x-manager-code': managerCode },
+      }).catch(() => null);
+
+      setQuizzes((prev) => {
+        const next = prev.filter((q) => q.id !== id);
+        storageService.saveManagerSelfQuizzesBackup(next);
+        return next;
       });
-      if (res.ok) {
-        setQuizzes((prev) => {
-          const next = prev.filter((q) => q.id !== id);
-          storageService.saveManagerSelfQuizzesBackup(next);
-          return next;
-        });
-        window.dispatchEvent(new CustomEvent('al_basheer_data_updated'));
-        onShowToast?.('تم حذف الاختبار نهائياً');
-        setPendingDeleteQuiz(null);
-      }
-    } catch {
-      // ignore
+      window.dispatchEvent(new CustomEvent('al_basheer_data_updated'));
+      onShowToast?.('تم حذف الاختبار نهائياً وتعميم الحذف على جميع الأجهزة');
+      setPendingDeleteQuiz(null);
     } finally {
       setIsDeletingQuiz(false);
     }
@@ -468,15 +493,14 @@ export const SelfQuizManager: React.FC<SelfQuizManagerProps> = ({ config, onShow
 
   const handleDeleteAttempt = async (id: string) => {
     try {
-      const res = await fetch(`/api/manager/quiz-attempts/${encodeURIComponent(id)}`, {
+      await firestoreSync.deleteSelfQuizAttempt(id).catch(() => {});
+      await fetch(`/api/manager/quiz-attempts/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'x-manager-code': managerCode },
-      });
-      if (res.ok) {
-        setAttempts((prev) => prev.filter((a) => a.id !== id));
-        if (selectedAttemptDetail?.id === id) setSelectedAttemptDetail(null);
-        onShowToast?.('تم حذف نتيجة الطالب');
-      }
+      }).catch(() => null);
+      setAttempts((prev) => prev.filter((a) => a.id !== id));
+      if (selectedAttemptDetail?.id === id) setSelectedAttemptDetail(null);
+      onShowToast?.('تم حذف نتيجة الطالب');
     } catch {}
   };
 

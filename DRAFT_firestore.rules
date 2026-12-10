@@ -1,0 +1,379 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Shared Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || (data[key] is bool);
+    }
+
+    function isOptNum(data, key) {
+      return !(key in data) || (data[key] is number);
+    }
+
+    // 3. Entity Validators (Validation Blueprints)
+    function isValidSchoolConfig(data) {
+      return data.keys().hasAll([
+        'platformTitle', 'schoolName', 'studentSchoolCode', 'managerSchoolCode',
+        'studentLoginMode', 'isManagerConfigured', 'lastUpdatedTimestamp', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'platformTitle', 'schoolName', 'authorName', 'studentSchoolCode', 'managerSchoolCode',
+        'yearGregorian', 'yearHijri', 'studentLoginMode', 'isManagerConfigured', 'lastUpdatedTimestamp',
+        'configRevision', 'customShareUrl', 'customLogoUrl', 'customBannerUrl', 'customBannerTitle',
+        'customBannerSubtitle', 'isGamesTabEnabled', 'gameDefaultWeather', 'gameDefaultTime',
+        'isAppBackgroundEnabled', 'appBackgroundUrl', 'appBackgroundOpacity', 'appBackgroundBlur',
+        'appBackgroundTheme', 'madrasatiUrl', 'isFilePreviewEnabled', 'isLatestSpotlightEnabled',
+        'isHomeNavButtonsEnabled', 'defaultGrade', 'requireStudentInfoOnDownload',
+        'downloadStampPlacement', 'defaultTeacherName', 'isLiveMonitoringEnabled',
+        'isExplanationsEnabled', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.platformTitle is string && data.platformTitle.size() >= 1 && data.platformTitle.size() <= 150 &&
+      data.schoolName is string && data.schoolName.size() >= 1 && data.schoolName.size() <= 200 &&
+      isOptString(data, 'authorName', 150) &&
+      data.studentSchoolCode is string && data.studentSchoolCode.size() >= 1 && data.studentSchoolCode.size() <= 64 &&
+      data.managerSchoolCode is string && data.managerSchoolCode.size() >= 1 && data.managerSchoolCode.size() <= 64 &&
+      isOptString(data, 'yearGregorian', 20) &&
+      isOptString(data, 'yearHijri', 20) &&
+      data.studentLoginMode in ['code_only', 'full_credentials'] &&
+      data.isManagerConfigured is bool &&
+      data.lastUpdatedTimestamp is number && data.lastUpdatedTimestamp >= 0 &&
+      isOptNum(data, 'configRevision') &&
+      isOptString(data, 'customShareUrl', 1000) &&
+      isOptString(data, 'customLogoUrl', 500000) &&
+      isOptString(data, 'customBannerUrl', 500000) &&
+      isOptString(data, 'customBannerTitle', 300) &&
+      isOptString(data, 'customBannerSubtitle', 300) &&
+      isOptBool(data, 'isGamesTabEnabled') &&
+      (!('gameDefaultWeather' in data) || data.gameDefaultWeather in ['clear', 'night', 'rain', 'dust']) &&
+      (!('gameDefaultTime' in data) || data.gameDefaultTime in ['day', 'night']) &&
+      isOptBool(data, 'isAppBackgroundEnabled') &&
+      isOptString(data, 'appBackgroundUrl', 500000) &&
+      isOptNum(data, 'appBackgroundOpacity') &&
+      isOptNum(data, 'appBackgroundBlur') &&
+      isOptString(data, 'appBackgroundTheme', 64) &&
+      isOptString(data, 'madrasatiUrl', 1000) &&
+      isOptBool(data, 'isFilePreviewEnabled') &&
+      isOptBool(data, 'isLatestSpotlightEnabled') &&
+      isOptBool(data, 'isHomeNavButtonsEnabled') &&
+      isOptString(data, 'defaultGrade', 64) &&
+      isOptBool(data, 'requireStudentInfoOnDownload') &&
+      (!('downloadStampPlacement' in data) || data.downloadStampPlacement in ['header', 'footer', 'watermark', 'both']) &&
+      isOptString(data, 'defaultTeacherName', 150) &&
+      isOptBool(data, 'isLiveMonitoringEnabled') &&
+      isOptBool(data, 'isExplanationsEnabled') &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidSeedMeta(data) {
+      return data.keys().hasAll(['summariesSeeded', 'seededAtMs', 'isDeleted']) &&
+        data.keys().hasOnly(['summariesSeeded', 'seededAtMs', 'isDeleted']) &&
+        data.summariesSeeded is bool &&
+        data.seededAtMs is number && data.seededAtMs >= 0 &&
+        data.isDeleted is bool;
+    }
+
+    function isValidSummary(data, summaryId) {
+      return data.keys().hasAll([
+        'id', 'title', 'grade', 'subject', 'category', 'summaryText', 'dateAdded', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'title', 'grade', 'subject', 'category', 'summaryText',
+        'attachmentUrl', 'attachmentData', 'cloudFileId', 'attachmentType', 'attachmentName',
+        'dateAdded', 'isImportant', 'isExclusive', 'requiresStudentInfo', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == summaryId &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 500 &&
+      data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 64 &&
+      data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+      data.category is string && data.category.size() >= 1 && data.category.size() <= 100 &&
+      data.summaryText is string && data.summaryText.size() <= 150000 &&
+      isOptString(data, 'attachmentUrl', 400000) &&
+      isOptString(data, 'attachmentData', 400000) &&
+      isOptString(data, 'cloudFileId', 128) &&
+      isOptString(data, 'attachmentType', 32) &&
+      isOptString(data, 'attachmentName', 300) &&
+      data.dateAdded is string && data.dateAdded.size() <= 100 &&
+      isOptBool(data, 'isImportant') &&
+      isOptBool(data, 'isExclusive') &&
+      isOptBool(data, 'requiresStudentInfo') &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidStudent(data, studentId) {
+      return data.keys().hasAll([
+        'id', 'fullName', 'username', 'password', 'grade', 'registeredAt', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'fullName', 'username', 'password', 'grade', 'registeredAt',
+        'notes', 'lastSeenTimestamp', 'lastSeenFormatted', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == studentId &&
+      data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 200 &&
+      data.username is string && data.username.size() >= 1 && data.username.size() <= 120 &&
+      data.password is string && data.password.size() >= 1 && data.password.size() <= 120 &&
+      data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 64 &&
+      data.registeredAt is string && data.registeredAt.size() <= 100 &&
+      isOptString(data, 'notes', 1000) &&
+      isOptNum(data, 'lastSeenTimestamp') &&
+      isOptString(data, 'lastSeenFormatted', 100) &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidSelfQuiz(data, quizId) {
+      return data.keys().hasAll([
+        'id', 'title', 'subject', 'grade', 'accessMode', 'isPublished',
+        'questions', 'createdAt', 'updatedAt', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'title', 'subject', 'grade', 'accessMode', 'isPublished',
+        'questions', 'createdAt', 'updatedAt', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == quizId &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 400 &&
+      data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+      data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 64 &&
+      data.accessMode in ['public', 'registered_only'] &&
+      data.isPublished is bool &&
+      data.questions is list && data.questions.size() <= 500 &&
+      (data.questions.size() == 0 || data.questions[0] is map) &&
+      data.createdAt is string && data.createdAt.size() <= 100 &&
+      data.updatedAt is string && data.updatedAt.size() <= 100 &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidSelfQuizAttempt(data, attemptId) {
+      return data.keys().hasAll([
+        'id', 'quizId', 'quizTitle', 'subject', 'grade', 'studentFullName',
+        'accessMode', 'score', 'totalPoints', 'correctCount', 'totalQuestions',
+        'percentage', 'answers', 'submittedAt', 'submittedAtFormatted', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'quizId', 'quizTitle', 'subject', 'grade', 'studentFullName',
+        'studentId', 'studentUsername', 'accessMode', 'score', 'totalPoints',
+        'correctCount', 'totalQuestions', 'percentage', 'answers', 'submittedAt',
+        'submittedAtFormatted', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == attemptId &&
+      isValidId(data.quizId) &&
+      data.quizTitle is string && data.quizTitle.size() <= 400 &&
+      data.subject is string && data.subject.size() <= 100 &&
+      data.grade is string && data.grade.size() <= 64 &&
+      data.studentFullName is string && data.studentFullName.size() >= 1 && data.studentFullName.size() <= 200 &&
+      isOptString(data, 'studentId', 128) &&
+      isOptString(data, 'studentUsername', 120) &&
+      data.accessMode in ['public', 'registered_only'] &&
+      data.score is number && data.score >= 0 &&
+      data.totalPoints is number && data.totalPoints >= 0 &&
+      data.correctCount is number && data.correctCount >= 0 &&
+      data.totalQuestions is number && data.totalQuestions >= 0 &&
+      data.percentage is number && data.percentage >= 0 && data.percentage <= 100 &&
+      data.answers is list && data.answers.size() <= 300 &&
+      (data.answers.size() == 0 || data.answers[0] is map) &&
+      data.submittedAt is string && data.submittedAt.size() <= 100 &&
+      data.submittedAtFormatted is string && data.submittedAtFormatted.size() <= 120 &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidExamBank(data, bankId) {
+      return data.keys().hasAll([
+        'id', 'title', 'grade', 'subject', 'sourceFileName',
+        'createdAt', 'updatedAt', 'questions', 'extractionComplete', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'title', 'grade', 'subject', 'sourceFileName',
+        'createdAt', 'updatedAt', 'questions', 'extractionComplete', 'deletedQuestionIds', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == bankId &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 400 &&
+      data.grade is string && data.grade.size() >= 1 && data.grade.size() <= 64 &&
+      data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 100 &&
+      data.sourceFileName is string && data.sourceFileName.size() <= 300 &&
+      data.createdAt is string && data.createdAt.size() <= 100 &&
+      data.updatedAt is string && data.updatedAt.size() <= 100 &&
+      data.questions is list && data.questions.size() <= 500 &&
+      (data.questions.size() == 0 || data.questions[0] is map) &&
+      data.extractionComplete is bool &&
+      (!('deletedQuestionIds' in data) || (data.deletedQuestionIds is list && data.deletedQuestionIds.size() <= 500)) &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidUploadedFileMeta(data, fileId) {
+      return data.keys().hasAll([
+        'id', 'fileName', 'mimeType', 'totalChunks', 'totalBytes', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      data.keys().hasOnly([
+        'id', 'fileName', 'mimeType', 'totalChunks', 'totalBytes', 'isDeleted', 'updatedAtMs'
+      ]) &&
+      isValidId(data.id) && data.id == fileId &&
+      data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 300 &&
+      data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+      data.totalChunks is number && data.totalChunks >= 1 && data.totalChunks <= 40 &&
+      data.totalBytes is number && data.totalBytes >= 1 && data.totalBytes <= 20000000 &&
+      data.isDeleted is bool &&
+      data.updatedAtMs is number && data.updatedAtMs >= 0;
+    }
+
+    function isValidUploadedFileChunk(data, fileId) {
+      return data.keys().hasAll(['fileId', 'index', 'data']) &&
+        data.keys().hasOnly(['fileId', 'index', 'data']) &&
+        isValidId(data.fileId) && data.fileId == fileId &&
+        data.index is number && data.index >= 0 && data.index < 40 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 550000;
+    }
+
+    // 4. Collection Match Blocks
+    match /platformState/{docId} {
+      allow get: if isValidId(docId) && docId in ['config', 'seedMeta'];
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(docId) && (
+        (docId == 'config' && isValidSchoolConfig(incoming())) ||
+        (docId == 'seedMeta' && isValidSeedMeta(incoming()))
+      );
+      allow update: if isValidId(docId) && (
+        (docId == 'config' && isValidSchoolConfig(incoming()) &&
+          incoming().isDeleted == false &&
+          incoming().lastUpdatedTimestamp >= existing().lastUpdatedTimestamp &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'platformTitle', 'schoolName', 'authorName', 'studentSchoolCode', 'managerSchoolCode',
+            'yearGregorian', 'yearHijri', 'studentLoginMode', 'isManagerConfigured', 'lastUpdatedTimestamp',
+            'configRevision', 'customShareUrl', 'customLogoUrl', 'customBannerUrl', 'customBannerTitle',
+            'customBannerSubtitle', 'isGamesTabEnabled', 'gameDefaultWeather', 'gameDefaultTime',
+            'isAppBackgroundEnabled', 'appBackgroundUrl', 'appBackgroundOpacity', 'appBackgroundBlur',
+            'appBackgroundTheme', 'madrasatiUrl', 'isFilePreviewEnabled', 'isLatestSpotlightEnabled',
+            'isHomeNavButtonsEnabled', 'defaultGrade', 'requireStudentInfoOnDownload',
+            'downloadStampPlacement', 'defaultTeacherName', 'isLiveMonitoringEnabled',
+            'isExplanationsEnabled', 'updatedAtMs'
+          ])
+        ) ||
+        (docId == 'seedMeta' && isValidSeedMeta(incoming()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['summariesSeeded', 'seededAtMs'])
+        )
+      );
+      allow delete: if false;
+    }
+
+    match /summaries/{summaryId} {
+      allow get: if isValidId(summaryId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(summaryId) && isValidSummary(incoming(), summaryId);
+      allow update: if isValidId(summaryId) &&
+        isValidSummary(incoming(), summaryId) &&
+        incoming().id == existing().id && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'grade', 'subject', 'category', 'summaryText',
+            'attachmentUrl', 'attachmentData', 'cloudFileId', 'attachmentType', 'attachmentName',
+            'dateAdded', 'isImportant', 'isExclusive', 'requiresStudentInfo', 'isDeleted', 'updatedAtMs'
+          ])
+        );
+      allow delete: if false;
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(studentId) && isValidStudent(incoming(), studentId);
+      allow update: if isValidId(studentId) &&
+        isValidStudent(incoming(), studentId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'fullName', 'username', 'password', 'grade', 'registeredAt',
+          'notes', 'lastSeenTimestamp', 'lastSeenFormatted', 'isDeleted', 'updatedAtMs'
+        ]);
+      allow delete: if false;
+    }
+
+    match /selfQuizzes/{quizId} {
+      allow get: if isValidId(quizId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(quizId) && isValidSelfQuiz(incoming(), quizId);
+      allow update: if isValidId(quizId) &&
+        isValidSelfQuiz(incoming(), quizId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'subject', 'grade', 'accessMode', 'isPublished',
+          'questions', 'updatedAt', 'isDeleted', 'updatedAtMs'
+        ]);
+      allow delete: if false;
+    }
+
+    match /selfQuizAttempts/{attemptId} {
+      allow get: if isValidId(attemptId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(attemptId) && isValidSelfQuizAttempt(incoming(), attemptId);
+      allow update: if isValidId(attemptId) &&
+        isValidSelfQuizAttempt(incoming(), attemptId) &&
+        incoming().id == existing().id &&
+        incoming().quizId == existing().quizId &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'updatedAtMs']);
+      allow delete: if false;
+    }
+
+    match /examBanks/{bankId} {
+      allow get: if isValidId(bankId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(bankId) && isValidExamBank(incoming(), bankId);
+      allow update: if isValidId(bankId) &&
+        isValidExamBank(incoming(), bankId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'grade', 'subject', 'sourceFileName', 'updatedAt',
+          'questions', 'extractionComplete', 'deletedQuestionIds', 'isDeleted', 'updatedAtMs'
+        ]);
+      allow delete: if false;
+    }
+
+    match /uploadedFiles/{fileId} {
+      allow get: if isValidId(fileId);
+      allow list: if resource.data.isDeleted == false;
+      allow create: if isValidId(fileId) && isValidUploadedFileMeta(incoming(), fileId);
+      allow update: if isValidId(fileId) &&
+        isValidUploadedFileMeta(incoming(), fileId) &&
+        incoming().id == existing().id &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'updatedAtMs']);
+      allow delete: if false;
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(fileId) && isValidId(chunkId);
+        allow list: if isValidId(fileId) && resource.data.fileId == fileId;
+        allow create: if isValidId(fileId) && isValidId(chunkId) &&
+          isValidUploadedFileChunk(incoming(), fileId) &&
+          exists(/databases/$(database)/documents/uploadedFiles/$(fileId));
+        allow update: if false;
+        allow delete: if false;
+      }
+    }
+
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+      allow list, write: if false;
+    }
+  }
+}

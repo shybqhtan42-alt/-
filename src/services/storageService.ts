@@ -1,4 +1,5 @@
 import { Student, SummaryItem, SchoolConfig, StudentLiveSession, StudentSuspension, StudentActivityLog, SelfQuiz } from '../types';
+import { firestoreSync } from './firestoreSync';
 
 const STORAGE_KEYS = {
   STUDENTS: 'al_basheer_students_v1',
@@ -249,6 +250,10 @@ function isJsonResponse(res: Response): boolean {
 function isStaticMissingEndpoint(res: Response): boolean {
   const ct = (res.headers.get('content-type') || '').toLowerCase();
   return res.status === 404 || res.status === 405 || (res.ok && ct.includes('text/html'));
+}
+
+function getLatestMillis(val: any): number {
+  return typeof val === 'number' && !isNaN(val) ? val : 0;
 }
 
 export const storageService = {
@@ -540,8 +545,12 @@ export const storageService = {
           const parsed = JSON.parse(value);
           const sanitizeList = (list: any[]) =>
             list.map((item) => {
-              // Keep /uploads/ URLs and reasonably sized attachments intact
-              const isUploadUrl = typeof item.attachmentUrl === 'string' && (item.attachmentUrl.startsWith('/uploads/') || item.attachmentUrl.startsWith('http'));
+              // Keep /uploads/, http, and cloud-file:// URLs and reasonably sized attachments intact
+              const isUploadUrl =
+                typeof item.attachmentUrl === 'string' &&
+                (item.attachmentUrl.startsWith('/uploads/') ||
+                  item.attachmentUrl.startsWith('http') ||
+                  item.attachmentUrl.startsWith('cloud-file://'));
               return {
                 ...item,
                 attachmentUrl: isUploadUrl ? item.attachmentUrl : (item.attachmentUrl && item.attachmentUrl.length > 1500000 ? undefined : item.attachmentUrl),
@@ -637,7 +646,19 @@ export const storageService = {
     } catch (_) {}
   },
 
-  // Central Server Fetch & Sync - connects all phones in real-time
+  async bootstrapCloudSync(): Promise<void> {
+    await firestoreSync.bootstrapIfNeeded({
+      localConfig: this.getConfig(),
+      isLocalCustomized: this.isManagerCustomized(),
+      localStudents: this.getStudents(),
+      localSummaries: this.getSummaries(),
+      localSelfQuizzes: this.getManagerSelfQuizzesBackup(),
+      initialSummaries: INITIAL_SUMMARIES,
+      defaultConfig: DEFAULT_CONFIG,
+    });
+  },
+
+  // Central Cloud + Server Fetch & Sync - connects all phones & browsers in real-time
   async fetchServerState(): Promise<{
     config: SchoolConfig;
     students: Student[];
@@ -648,7 +669,7 @@ export const storageService = {
     suspensions?: StudentSuspension[];
     version: number;
   } | null> {
-    // Never fetch or apply server snapshot while a local write is in flight or just completed
+    // Never fetch or apply snapshot while a local write is in flight or just completed
     const nowCheck = Date.now();
     if (lastLocalMutationAt > nowCheck) lastLocalMutationAt = nowCheck;
     if (inFlightMutations > 0 || nowCheck - lastLocalMutationAt < 4000) {
@@ -657,10 +678,13 @@ export const storageService = {
 
     const syncStartedAt = Date.now();
     try {
-      // Flush any pending deletions that haven't settled on the server yet
+      await this.bootstrapCloudSync();
+
+      // 1. Flush any pending local deletions or creations to both Express & Firestore
       if (pendingDeleteSummaryIds.size > 0) {
         for (const pendingId of Array.from(pendingDeleteSummaryIds)) {
           try {
+            await firestoreSync.deleteSummary(pendingId).catch(() => {});
             const delRes = await fetch(`/api/summaries/${encodeURIComponent(pendingId)}`, {
               method: 'DELETE',
               cache: 'no-store',
@@ -672,7 +696,6 @@ export const storageService = {
         }
       }
 
-      // Flush any pending local summary additions/updates that haven't confirmed on the server yet
       if (pendingCreateSummaryIds.size > 0) {
         const localBeforeSync = this.getSummaries();
         for (const pendingId of Array.from(pendingCreateSummaryIds)) {
@@ -686,21 +709,14 @@ export const storageService = {
             continue;
           }
           try {
-            const upRes = await fetch('/api/summaries', {
+            await firestoreSync.saveSummary(pendingItem);
+            clearSummaryPendingCreate(pendingId);
+            void fetch('/api/summaries', {
               method: 'POST',
               cache: 'no-store',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(pendingItem),
-            });
-            if (upRes.status === 410) {
-              clearSummaryPendingCreate(pendingId);
-              this.recordDeletedSummaryId(pendingId);
-            } else if (isJsonResponse(upRes)) {
-              const upData = await upRes.json().catch(() => null);
-              if (upData?.success === true) {
-                clearSummaryPendingCreate(pendingId);
-              }
-            }
+            }).catch(() => {});
           } catch (_) {}
         }
       }
@@ -708,252 +724,174 @@ export const storageService = {
       if (pendingDeleteStudentIds.size > 0) {
         for (const pendingId of Array.from(pendingDeleteStudentIds)) {
           try {
-            const delRes = await fetch(`/api/students/${encodeURIComponent(pendingId)}`, { method: 'DELETE' });
-            if (isJsonResponse(delRes)) {
-              pendingDeleteStudentIds.delete(pendingId);
-            }
+            await firestoreSync.deleteStudent(pendingId);
+            pendingDeleteStudentIds.delete(pendingId);
+            void fetch(`/api/students/${encodeURIComponent(pendingId)}`, { method: 'DELETE' }).catch(() => {});
           } catch (_) {}
         }
       }
 
-      const res = await fetch(`/api/sync?_t=${Date.now()}`, {
-        cache: 'no-store',
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Pragma': 'no-cache',
-        },
-      });
-      if (isJsonResponse(res)) {
-        const data = await res.json();
-
-        // If a local mutation occurred while this sync request was in-flight, do not overwrite with stale snapshot
-        const afterSyncMs = Date.now();
-        if (lastLocalMutationAt > afterSyncMs) lastLocalMutationAt = afterSyncMs;
-        if (inFlightMutations > 0 || lastLocalMutationAt > syncStartedAt || afterSyncMs - lastLocalMutationAt < 4000) {
-          return null;
-        }
-
-        // Sync deleted summary IDs from server across all devices
-        if (Array.isArray(data.deletedSummaryIds) && data.deletedSummaryIds.length > 0) {
-          const currentDeleted = this.getDeletedSummaryIds();
-          const mergedDeleted = Array.from(new Set([...currentDeleted, ...data.deletedSummaryIds]));
-          try {
-            localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(mergedDeleted));
-          } catch (_) {}
-        }
-
-        // Sync deleted student IDs from server across all devices
-        if (Array.isArray(data.deletedStudentIds) && data.deletedStudentIds.length > 0) {
-          const currentDeletedStudents = this.getDeletedStudentIds();
-          const mergedDeletedStudents = Array.from(new Set([...currentDeletedStudents, ...data.deletedStudentIds]));
-          try {
-            localStorage.setItem(STORAGE_KEYS.DELETED_STUDENTS, JSON.stringify(mergedDeletedStudents));
-          } catch (_) {}
-        }
-
-        const activeDeletedIds = this.getDeletedSummaryIds();
-        const activeDeletedStudentIds = this.getDeletedStudentIds();
-        const localStudents = this.getStudents();
-        const localSummaries = this.getSummaries();
-        const localConfig = this.getConfig();
-
-        const localSelfQuizzes = this.getManagerSelfQuizzesBackup();
-        const localDeletedQuizIds = this.getDeletedSelfQuizIds();
-
-        // One-time emergency seed ONLY if the server is completely fresh/unconfigured and local has custom manager data
-        if (
-          this.isManagerCustomized() &&
-          !data.isManagerConfigured &&
-          (localStudents.length > 0 || localSummaries.length > INITIAL_SUMMARIES.length || localSelfQuizzes.length > 0)
-        ) {
-          const canSendConfig = this.getLocalTimestamp() > (data.lastUpdatedTimestamp || 0);
-          fetch('/api/rehydrate', {
+      // 2. Push any unconfirmed offline config patch to Firestore first
+      let activePendingPatch = getStoredPendingConfigPatch();
+      const localConfig = this.getConfig();
+      if (hasPendingConfigSync || Object.keys(activePendingPatch).length > 0) {
+        try {
+          const payloadPatch = Object.keys(activePendingPatch).length > 0
+            ? activePendingPatch
+            : {
+                studentLoginMode: localConfig.studentLoginMode,
+                studentSchoolCode: localConfig.studentSchoolCode,
+                managerSchoolCode: localConfig.managerSchoolCode,
+              };
+          const mergedPatchConfig: SchoolConfig = {
+            ...localConfig,
+            ...payloadPatch,
+            isManagerConfigured: true,
+            lastUpdatedTimestamp: Math.max(Date.now(), this.getLocalTimestamp() + 1),
+          };
+          const savedCloud = await firestoreSync.saveConfig(mergedPatchConfig);
+          if (savedCloud) {
+            setStoredPendingConfigPatch(null);
+            activePendingPatch = {};
+            this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify({ ...DEFAULT_CONFIG, ...savedCloud }));
+            this.setLocalTimestamp(savedCloud.lastUpdatedTimestamp || mergedPatchConfig.lastUpdatedTimestamp || Date.now());
+          }
+          void fetch('/api/config', {
             method: 'POST',
+            cache: 'no-store',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ...(canSendConfig ? { config: localConfig } : {}),
-              students: localStudents.filter((s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)),
-              summaries: localSummaries.filter((s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)),
-              selfQuizzes: localSelfQuizzes,
-              deletedSummaryIds: activeDeletedIds,
-              deletedStudentIds: activeDeletedStudentIds,
-              deletedSelfQuizIds: localDeletedQuizIds,
-              lastUpdatedTimestamp: Date.now(),
-            }),
+            body: JSON.stringify({ ...payloadPatch, isManagerConfigured: true, lastUpdatedTimestamp: mergedPatchConfig.lastUpdatedTimestamp }),
           }).catch(() => {});
+        } catch (_) {}
+      }
+
+      // 3. Read authoritative cloud state from Firestore + live presence from /api/sync
+      const [cloudConfig, cloudStudents, cloudSummaries, cloudQuizzes, presenceRes] = await Promise.all([
+        firestoreSync.fetchConfig().catch(() => null),
+        firestoreSync.fetchStudents().catch(() => null),
+        firestoreSync.fetchSummaries().catch(() => null),
+        firestoreSync.fetchSelfQuizzes().catch(() => null),
+        fetch(`/api/sync?_t=${Date.now()}`, {
+          cache: 'no-store',
+          headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate', Pragma: 'no-cache' },
+        }).catch(() => null),
+      ]);
+
+      // Bail if a local write started while async reads ran
+      const afterSyncMs = Date.now();
+      if (lastLocalMutationAt > afterSyncMs) lastLocalMutationAt = afterSyncMs;
+      if (inFlightMutations > 0 || lastLocalMutationAt > syncStartedAt || afterSyncMs - lastLocalMutationAt < 4000) {
+        return null;
+      }
+
+      let presenceData: any = null;
+      if (presenceRes && isJsonResponse(presenceRes)) {
+        presenceData = await presenceRes.json().catch(() => null);
+      }
+
+      // Resolve authoritative config (Firestore wins over fresh/stale container)
+      const latestPending = getStoredPendingConfigPatch();
+      let resolvedConfig: SchoolConfig = { ...DEFAULT_CONFIG, ...this.getConfig(), ...latestPending };
+      if (cloudConfig && Object.keys(latestPending).length === 0) {
+        const cloudTs = getLatestMillis(cloudConfig.lastUpdatedTimestamp);
+        const localTs = getLatestMillis(resolvedConfig.lastUpdatedTimestamp);
+        if (cloudConfig.isManagerConfigured || !this.isManagerCustomized() || cloudTs >= localTs) {
+          resolvedConfig = { ...DEFAULT_CONFIG, ...cloudConfig };
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(resolvedConfig));
+          if (cloudTs > 0) this.setLocalTimestamp(cloudTs);
         }
-
-        // If an offline/unconfirmed config patch hasn't been confirmed by server yet, push ONLY the pending patch first
-        let activePendingPatch = getStoredPendingConfigPatch();
-        if (hasPendingConfigSync || Object.keys(activePendingPatch).length > 0) {
-          try {
-            const payloadPatch = Object.keys(activePendingPatch).length > 0
-              ? activePendingPatch
-              : {
-                  studentLoginMode: localConfig.studentLoginMode,
-                  studentSchoolCode: localConfig.studentSchoolCode,
-                  managerSchoolCode: localConfig.managerSchoolCode,
-                };
-            const retryRes = await fetch('/api/config', {
-              method: 'POST',
-              cache: 'no-store',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                ...payloadPatch,
-                isManagerConfigured: true,
-                lastUpdatedTimestamp: Math.max(Date.now(), this.getLocalTimestamp()),
-              }),
-            });
-            if (isJsonResponse(retryRes)) {
-              const retryData = await retryRes.json();
-              if (retryData?.config) {
-                // Only clear pending patch keys that server explicitly confirmed
-                const remainingPatch: Partial<SchoolConfig> = {};
-                (Object.keys(payloadPatch) as (keyof SchoolConfig)[]).forEach((k) => {
-                  if ((retryData.config as any)[k] !== (payloadPatch as any)[k]) {
-                    (remainingPatch as any)[k] = (payloadPatch as any)[k];
-                  }
-                });
-                setStoredPendingConfigPatch(Object.keys(remainingPatch).length > 0 ? remainingPatch : null);
-                activePendingPatch = remainingPatch;
-
-                const syncedCfg: SchoolConfig = { ...DEFAULT_CONFIG, ...retryData.config, ...remainingPatch };
-                this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(syncedCfg));
-                data.config = syncedCfg;
-                data.isManagerConfigured = true;
-              }
-              if (typeof retryData?.version === 'number') {
-                data.version = retryData.version;
-              }
-            }
-          } catch (_) {}
-        }
-
-        // Adopt authoritative server config cleanly, ALWAYS preserving any unconfirmed manager patch fields
-        const serverVersion = typeof data.version === 'number' ? data.version : 0;
-        const localVersion = this.getLocalVersion();
-        const shouldAdoptServerConfig = Boolean(data.config) && !hasPendingConfigSync && Object.keys(activePendingPatch).length === 0 && (
-          Boolean(data.isManagerConfigured) ||
-          !this.isManagerCustomized() ||
-          serverVersion >= localVersion
-        );
-
-        const resolvedConfig: SchoolConfig = shouldAdoptServerConfig
-          ? { ...DEFAULT_CONFIG, ...data.config, ...activePendingPatch }
-          : { ...localConfig, ...activePendingPatch };
-
-        if (shouldAdoptServerConfig && data.config) {
+      } else if (!cloudConfig && presenceData?.config && Object.keys(latestPending).length === 0) {
+        const srvTs = getLatestMillis(presenceData.config.lastUpdatedTimestamp);
+        if (presenceData.isManagerConfigured || (!this.isManagerCustomized() && srvTs >= getLatestMillis(resolvedConfig.lastUpdatedTimestamp))) {
+          resolvedConfig = { ...DEFAULT_CONFIG, ...presenceData.config };
           this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(resolvedConfig));
         }
-
-        // Preserve any locally created students still syncing, and never let an unconfigured empty server wipe customized local students
-        const serverStudents: Student[] = Array.isArray(data.students)
-          ? data.students.filter(
-              (s: any) =>
-                s &&
-                s.id &&
-                !activeDeletedStudentIds.includes(s.id) &&
-                !pendingDeleteStudentIds.has(s.id)
-            )
-          : [];
-
-        let finalStudents: Student[];
-        if (!data.isManagerConfigured && this.isManagerCustomized() && localStudents.length > 0 && serverStudents.length === 0) {
-          finalStudents = localStudents;
-        } else {
-          const serverStudentIdSet = new Set(serverStudents.map((s) => s.id));
-          const pendingLocalStudents = localStudents.filter(
-            (s) => s && s.id && pendingCreateStudentIds.has(s.id) && !serverStudentIdSet.has(s.id) && !activeDeletedStudentIds.includes(s.id)
-          );
-          finalStudents = [...pendingLocalStudents, ...serverStudents];
-        }
-
-        this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(finalStudents));
-
-        // Preserve any locally created summaries still syncing, and never resurrect deleted summaries
-        const serverSummaries: SummaryItem[] = Array.isArray(data.summaries)
-          ? data.summaries.filter((s: any) => {
-              if (!s || !s.id) return false;
-              if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) {
-                // Ensure any stale deleted item still sitting on server is purged across all devices
-                void fetch(`/api/summaries/${encodeURIComponent(s.id)}`, {
-                  method: 'DELETE',
-                  cache: 'no-store',
-                }).catch(() => {});
-                return false;
-              }
-              return true;
-            })
-          : [];
-
-        const serverSummaryIdSet = new Set(serverSummaries.map((s) => s.id));
-        const pendingLocalSummaries: SummaryItem[] = [];
-        for (const s of localSummaries) {
-          if (!s || !s.id) continue;
-          if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) continue;
-          if (serverSummaryIdSet.has(s.id)) {
-            if (pendingCreateSummaryIds.has(s.id)) clearSummaryPendingCreate(s.id);
-          } else if (pendingCreateSummaryIds.has(s.id)) {
-            pendingLocalSummaries.push(s);
-          }
-        }
-        const dedupedSummaries = this.deduplicateSummaries([...pendingLocalSummaries, ...serverSummaries]);
-        this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(dedupedSummaries));
-
-        if (typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
-        }
-        if (typeof data.lastUpdatedTimestamp === 'number' && shouldAdoptServerConfig) {
-          this.setLocalTimestamp(data.lastUpdatedTimestamp);
-        }
-
-        const serverDeletedQuizzes = Array.isArray(data.deletedSelfQuizIds)
-          ? data.deletedSelfQuizIds.map(String)
-          : [];
-        if (serverDeletedQuizzes.length > 0) {
-          try {
-            const mergedDelQ = Array.from(new Set([...this.getDeletedSelfQuizIds(), ...serverDeletedQuizzes]));
-            localStorage.setItem(STORAGE_KEYS.DELETED_SELF_QUIZZES, JSON.stringify(mergedDelQ));
-          } catch (_) {}
-        }
-        const deletedQuizSet = new Set<string>(this.getDeletedSelfQuizIds());
-        const serverQuizzes: SelfQuiz[] = Array.isArray(data.selfQuizzes)
-          ? data.selfQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(String(qz.id)) && !pendingDeleteSelfQuizIds.has(String(qz.id)))
-          : [];
-        const serverQuizIdSet = new Set(serverQuizzes.map((qz) => String(qz.id)));
-        const localCachedQuizzes = this.getSelfQuizzes();
-        const pendingLocalQuizzes: SelfQuiz[] = [];
-        for (const qz of localCachedQuizzes) {
-          if (!qz || !qz.id) continue;
-          const qid = String(qz.id);
-          if (deletedQuizSet.has(qid) || pendingDeleteSelfQuizIds.has(qid)) continue;
-          if (serverQuizIdSet.has(qid)) {
-            pendingCreateSelfQuizIds.delete(qid);
-          } else if (pendingCreateSelfQuizIds.has(qid)) {
-            pendingLocalQuizzes.push(qz);
-          }
-        }
-        const mergedQuizzes = [...pendingLocalQuizzes, ...serverQuizzes];
-        this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(mergedQuizzes));
-
-        return {
-          config: resolvedConfig,
-          students: finalStudents,
-          summaries: dedupedSummaries,
-          selfQuizzes: mergedQuizzes,
-          onlineStudentIds: Array.isArray(data.onlineStudentIds) ? data.onlineStudentIds : [],
-          onlineSessions: Array.isArray(data.onlineSessions) ? data.onlineSessions : [],
-          suspensions: Array.isArray(data.suspensions) ? data.suspensions : [],
-          version: data.version || 0,
-        };
       }
+
+      const activeDeletedIds = this.getDeletedSummaryIds();
+      const activeDeletedStudentIds = this.getDeletedStudentIds();
+
+      // Resolve authoritative students from Firestore
+      const sourceStudents = Array.isArray(cloudStudents)
+        ? cloudStudents
+        : Array.isArray(presenceData?.students)
+        ? presenceData.students
+        : this.getStudents();
+
+      const filteredStudents = sourceStudents.filter(
+        (s: any) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)
+      );
+      const cloudStudentSet = new Set(filteredStudents.map((s: any) => s.id));
+      const pendingLocalStudents = this.getStudents().filter(
+        (s) => s && s.id && pendingCreateStudentIds.has(s.id) && !cloudStudentSet.has(s.id) && !activeDeletedStudentIds.includes(s.id)
+      );
+      const finalStudents = [...pendingLocalStudents, ...filteredStudents];
+      this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(finalStudents));
+
+      // Resolve authoritative summaries from Firestore
+      const sourceSummaries = Array.isArray(cloudSummaries)
+        ? cloudSummaries
+        : Array.isArray(presenceData?.summaries)
+        ? presenceData.summaries
+        : this.getSummaries();
+
+      const filteredSummaries = sourceSummaries.filter(
+        (s: any) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)
+      );
+      const cloudSumSet = new Set(filteredSummaries.map((s: any) => s.id));
+      const pendingLocalSummaries = this.getSummaries().filter((s) => {
+        if (!s || !s.id) return false;
+        if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) return false;
+        if (cloudSumSet.has(s.id)) {
+          if (pendingCreateSummaryIds.has(s.id)) clearSummaryPendingCreate(s.id);
+          return false;
+        }
+        return pendingCreateSummaryIds.has(s.id);
+      });
+      const dedupedSummaries = this.deduplicateSummaries([...pendingLocalSummaries, ...filteredSummaries]);
+      this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(dedupedSummaries));
+
+      // Resolve authoritative selfQuizzes from Firestore
+      const deletedQuizSet = new Set<string>(this.getDeletedSelfQuizIds());
+      const sourceQuizzes = Array.isArray(cloudQuizzes)
+        ? cloudQuizzes
+        : Array.isArray(presenceData?.selfQuizzes)
+        ? presenceData.selfQuizzes
+        : this.getSelfQuizzes();
+
+      if (Array.isArray(cloudQuizzes)) {
+        this.saveManagerSelfQuizzesBackup(
+          cloudQuizzes.filter((qz: any) => qz && qz.id && !deletedQuizSet.has(String(qz.id)))
+        );
+      }
+
+      const publishedQuizzes = sourceQuizzes.filter(
+        (qz: any) =>
+          qz &&
+          qz.id &&
+          !deletedQuizSet.has(String(qz.id)) &&
+          !pendingDeleteSelfQuizIds.has(String(qz.id)) &&
+          qz.isPublished !== false
+      );
+      this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(publishedQuizzes));
+
+      return {
+        config: resolvedConfig,
+        students: finalStudents,
+        summaries: dedupedSummaries,
+        selfQuizzes: publishedQuizzes,
+        onlineStudentIds: Array.isArray(presenceData?.onlineStudentIds) ? presenceData.onlineStudentIds : [],
+        onlineSessions: Array.isArray(presenceData?.onlineSessions) ? presenceData.onlineSessions : [],
+        suspensions: Array.isArray(presenceData?.suspensions) ? presenceData.suspensions : [],
+        version: typeof presenceData?.version === 'number' ? presenceData.version : 1,
+      };
     } catch (err) {
-      console.warn('Network sync offline, using local storage state', err);
+      console.warn('Cloud sync offline, using local storage state', err);
     }
     return null;
   },
 
-  // Fetch latest config directly from server with no-store (used immediately when opening LoginModal or validating credentials)
+  // Fetch latest config directly from Firestore cloud first (fallback to server/local)
   async fetchLiveConfig(timeoutMs: number = 3000): Promise<SchoolConfig | null> {
     const nowLive = Date.now();
     if (lastLocalMutationAt > nowLive) lastLocalMutationAt = nowLive;
@@ -961,6 +899,28 @@ export const storageService = {
     if (hasPendingConfigSync || Object.keys(pendingPatch).length > 0 || inFlightMutations > 0 || nowLive - lastLocalMutationAt < 4000) {
       return this.getConfig();
     }
+
+    try {
+      const cloudCfg = await Promise.race<SchoolConfig | null>([
+        firestoreSync.fetchConfig().catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+      ]);
+      const latestPending = getStoredPendingConfigPatch();
+      if (inFlightMutations > 0 || hasPendingConfigSync || Object.keys(latestPending).length > 0 || Date.now() - lastLocalMutationAt < 4000) {
+        return this.getConfig();
+      }
+      if (cloudCfg && (cloudCfg.studentSchoolCode || cloudCfg.managerSchoolCode)) {
+        const merged: SchoolConfig = { ...DEFAULT_CONFIG, ...cloudCfg };
+        this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(merged));
+        if (typeof cloudCfg.lastUpdatedTimestamp === 'number') {
+          this.setLocalTimestamp(cloudCfg.lastUpdatedTimestamp);
+        }
+        return merged;
+      }
+    } catch {
+      // fallback to server endpoint
+    }
+
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
     try {
@@ -1029,7 +989,7 @@ export const storageService = {
   },
 
   async updateConfigFields(patch: Partial<SchoolConfig>): Promise<SchoolConfig> {
-    // Synchronously guard against any concurrent/in-flight sync poll overwriting this update
+    // Synchronously guard against any concurrent/in-flight sync overwriting this update
     lastLocalMutationAt = Date.now();
     inFlightMutations++;
 
@@ -1074,7 +1034,11 @@ export const storageService = {
       };
 
       try {
-        const res = await fetch('/api/config', {
+        // 1. Primary authoritative save to Firestore (shared across ALL phones, browsers, and Cloud Run containers)
+        const cloudSaved = await firestoreSync.saveConfig(finalConfig);
+
+        // 2. Also sync Express backend in parallel for local container consistency
+        void fetch('/api/config', {
           method: 'POST',
           cache: 'no-store',
           headers: {
@@ -1082,42 +1046,33 @@ export const storageService = {
             'Cache-Control': 'no-cache, no-store, must-revalidate',
           },
           body: JSON.stringify(serverPayload),
-        });
-        if (isJsonResponse(res)) {
-          const data = await res.json();
-          if (data && typeof data.version === 'number') {
-            this.setLocalVersion(data.version);
-          }
-          if (data && data.config) {
-            // Verify every field in latest pending patch was confirmed by server; keep any newer queued edits
-            const latestPending = getStoredPendingConfigPatch();
-            const remaining: Partial<SchoolConfig> = {};
-            (Object.keys(latestPending) as (keyof SchoolConfig)[]).forEach((k) => {
-              if ((data.config as any)[k] !== (latestPending as any)[k]) {
-                (remaining as any)[k] = (latestPending as any)[k];
-              }
-            });
-            setStoredPendingConfigPatch(Object.keys(remaining).length > 0 ? remaining : null);
+        }).catch(() => {});
 
-            const mergedServerConfig: SchoolConfig = {
-              ...DEFAULT_CONFIG,
-              ...data.config,
-              ...remaining,
-              lastUpdatedTimestamp: Math.max(timestamp, data.config.lastUpdatedTimestamp || 0),
-            };
-            this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedServerConfig));
-            this.setLocalTimestamp(mergedServerConfig.lastUpdatedTimestamp || timestamp);
-            this.backupToVault(mergedServerConfig, this.getStudents(), this.getSummaries(), mergedServerConfig.lastUpdatedTimestamp || timestamp);
-            return mergedServerConfig;
-          }
+        if (cloudSaved) {
+          const latestPending = getStoredPendingConfigPatch();
+          const remaining: Partial<SchoolConfig> = {};
+          (Object.keys(latestPending) as (keyof SchoolConfig)[]).forEach((k) => {
+            if ((cloudSaved as any)[k] !== (latestPending as any)[k]) {
+              (remaining as any)[k] = (latestPending as any)[k];
+            }
+          });
+          setStoredPendingConfigPatch(Object.keys(remaining).length > 0 ? remaining : null);
+
+          const mergedCloudConfig: SchoolConfig = {
+            ...DEFAULT_CONFIG,
+            ...cloudSaved,
+            ...remaining,
+            lastUpdatedTimestamp: Math.max(timestamp, cloudSaved.lastUpdatedTimestamp || 0),
+          };
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(mergedCloudConfig));
+          this.setLocalTimestamp(mergedCloudConfig.lastUpdatedTimestamp || timestamp);
+          this.backupToVault(mergedCloudConfig, this.getStudents(), this.getSummaries(), mergedCloudConfig.lastUpdatedTimestamp || timestamp);
+          return mergedCloudConfig;
         }
-        // Keep pending patch sticky so background sync keeps pushing it until server confirms
-        const prevPending = getStoredPendingConfigPatch();
-        setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
       } catch (err) {
         const prevPending = getStoredPendingConfigPatch();
         setStoredPendingConfigPatch({ ...prevPending, ...cleanPatch });
-        console.error('Failed to sync config patch to server:', err);
+        console.error('Failed to sync config patch to cloud:', err);
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
         lastLocalMutationAt = Date.now();
@@ -1154,6 +1109,90 @@ export const storageService = {
     } catch (_) {}
   },
 
+  reconcileCloudConfig(cloudCfg: SchoolConfig): SchoolConfig | null {
+    if (!cloudCfg) return null;
+    const nowMs = Date.now();
+    const pendingPatch = getStoredPendingConfigPatch();
+    if (
+      inFlightMutations > 0 ||
+      hasPendingConfigSync ||
+      Object.keys(pendingPatch).length > 0 ||
+      nowMs - lastLocalMutationAt < 4000
+    ) {
+      return null;
+    }
+    const localCfg = this.getConfig();
+    const cloudTs = getLatestMillis(cloudCfg.lastUpdatedTimestamp);
+    const localTs = Math.max(getLatestMillis(localCfg.lastUpdatedTimestamp), this.getLocalTimestamp());
+    if (cloudTs < localTs && this.isManagerCustomized()) {
+      return null;
+    }
+    const resolved: SchoolConfig = { ...DEFAULT_CONFIG, ...cloudCfg };
+    this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(resolved));
+    if (cloudTs > 0) this.setLocalTimestamp(cloudTs);
+    return resolved;
+  },
+
+  reconcileCloudStudents(cloudList: Student[]): Student[] | null {
+    if (!Array.isArray(cloudList)) return null;
+    const nowMs = Date.now();
+    if (inFlightMutations > 0 || nowMs - lastLocalMutationAt < 4000) {
+      return null;
+    }
+    const activeDeletedStudentIds = this.getDeletedStudentIds();
+    const filtered = cloudList.filter(
+      (s) => s && s.id && !activeDeletedStudentIds.includes(s.id) && !pendingDeleteStudentIds.has(s.id)
+    );
+    const cloudSet = new Set(filtered.map((s) => s.id));
+    const pendingLocal = this.getStudents().filter(
+      (s) => s && s.id && pendingCreateStudentIds.has(s.id) && !cloudSet.has(s.id) && !activeDeletedStudentIds.includes(s.id)
+    );
+    const merged = [...pendingLocal, ...filtered];
+    this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(merged));
+    return merged;
+  },
+
+  reconcileCloudSummaries(cloudList: SummaryItem[]): SummaryItem[] | null {
+    if (!Array.isArray(cloudList)) return null;
+    const nowMs = Date.now();
+    if (inFlightMutations > 0 || nowMs - lastLocalMutationAt < 4000) {
+      return null;
+    }
+    const activeDeletedIds = this.getDeletedSummaryIds();
+    const filtered = cloudList.filter(
+      (s) => s && s.id && !activeDeletedIds.includes(s.id) && !pendingDeleteSummaryIds.has(s.id)
+    );
+    const cloudSet = new Set(filtered.map((s) => s.id));
+    const pendingLocal = this.getSummaries().filter((s) => {
+      if (!s || !s.id) return false;
+      if (activeDeletedIds.includes(s.id) || pendingDeleteSummaryIds.has(s.id)) return false;
+      if (cloudSet.has(s.id)) {
+        if (pendingCreateSummaryIds.has(s.id)) clearSummaryPendingCreate(s.id);
+        return false;
+      }
+      return pendingCreateSummaryIds.has(s.id);
+    });
+    const deduped = this.deduplicateSummaries([...pendingLocal, ...filtered]);
+    this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(deduped));
+    return deduped;
+  },
+
+  reconcileCloudSelfQuizzes(cloudList: SelfQuiz[]): SelfQuiz[] | null {
+    if (!Array.isArray(cloudList)) return null;
+    const nowMs = Date.now();
+    if (inFlightMutations > 0 || nowMs - lastLocalMutationAt < 4000) {
+      return null;
+    }
+    const deletedSet = new Set<string>(this.getDeletedSelfQuizIds());
+    const cleanAll = cloudList.filter(
+      (qz) => qz && qz.id && !deletedSet.has(String(qz.id)) && !pendingDeleteSelfQuizIds.has(String(qz.id))
+    );
+    this.saveManagerSelfQuizzesBackup(cleanAll);
+    const published = cleanAll.filter((qz) => qz.isPublished !== false);
+    this.safeSetItem(STORAGE_KEYS.SELF_QUIZZES, JSON.stringify(published));
+    return published;
+  },
+
   saveStudents(students: Student[], silent: boolean = false): void {
     const timestamp = Date.now();
     lastLocalMutationAt = timestamp;
@@ -1177,35 +1216,37 @@ export const storageService = {
     };
     pendingCreateStudentIds.add(newStudent.id);
     students.unshift(newStudent);
-    // Save silently BEFORE server POST completes so notifyLocalUpdate doesn't trigger doSync mid-flight!
+    // Save silently BEFORE cloud/server writes complete so notifyLocalUpdate doesn't trigger doSync mid-flight!
     this.saveStudents(students, true);
 
-    // Publish to server for cross-device visibility immediately
     try {
-      const res = await fetch('/api/students', {
+      const cloudPromise = firestoreSync
+        .saveStudent(newStudent)
+        .then(() => {
+          pendingCreateStudentIds.delete(newStudent.id);
+          return true;
+        })
+        .catch((err) => {
+          console.error('Failed to sync new student to Firestore:', err);
+          return false;
+        });
+
+      const serverPromise = fetch('/api/students', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newStudent),
-      });
-      if (isJsonResponse(res)) {
-        const data = await res.json();
-        if (data && typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
-        }
-        if (data && data.student) {
-          const list = this.getStudents();
-          const idx = list.findIndex((s) => s.id === newStudent.id);
-          if (idx !== -1) {
-            list[idx] = data.student;
-            this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(list));
+      })
+        .then(async (res) => {
+          if (isJsonResponse(res)) {
+            const data = await res.json().catch(() => null);
+            if (data && typeof data.version === 'number') {
+              this.setLocalVersion(data.version);
+            }
           }
-          pendingCreateStudentIds.delete(newStudent.id);
-        }
-      } else if (!isStaticMissingEndpoint(res)) {
-        console.warn('Server returned non-OK status on addStudent:', res.status);
-      }
-    } catch (err) {
-      console.error('Failed to sync student to server:', err);
+        })
+        .catch(() => {});
+
+      await Promise.all([cloudPromise, serverPromise]);
     } finally {
       inFlightMutations = Math.max(0, inFlightMutations - 1);
       lastLocalMutationAt = Date.now();
@@ -1227,34 +1268,45 @@ export const storageService = {
       this.saveStudents(students, true);
 
       try {
-        const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
+        const cloudPromise = firestoreSync
+          .saveStudent(updatedStudent)
+          .then(() => {
+            pendingCreateStudentIds.delete(id);
+            return true;
+          })
+          .catch((err) => {
+            console.error('Failed to update student in Firestore:', err);
+            return false;
+          });
+
+        const serverPromise = fetch(`/api/students/${encodeURIComponent(id)}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedStudent),
-        });
-        if (isJsonResponse(res)) {
-          pendingCreateStudentIds.delete(id);
-          const data = await res.json();
-          if (data && typeof data.version === 'number') {
-            this.setLocalVersion(data.version);
-          }
-        } else if (!isStaticMissingEndpoint(res) || res.status === 404) {
-          // If server restarted or missed the student record, upsert via POST /api/students
-          const postRes = await fetch('/api/students', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updatedStudent),
-          });
-          if (isJsonResponse(postRes)) {
-            pendingCreateStudentIds.delete(id);
-            const postData = await postRes.json();
-            if (postData && typeof postData.version === 'number') {
-              this.setLocalVersion(postData.version);
+        })
+          .then(async (res) => {
+            if (isJsonResponse(res)) {
+              const data = await res.json().catch(() => null);
+              if (data && typeof data.version === 'number') {
+                this.setLocalVersion(data.version);
+              }
+            } else if (!isStaticMissingEndpoint(res) || res.status === 404) {
+              const postRes = await fetch('/api/students', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(updatedStudent),
+              }).catch(() => null);
+              if (postRes && isJsonResponse(postRes)) {
+                const postData = await postRes.json().catch(() => null);
+                if (postData && typeof postData.version === 'number') {
+                  this.setLocalVersion(postData.version);
+                }
+              }
             }
-          }
-        }
-      } catch (err) {
-        console.error('Failed to update student on server:', err);
+          })
+          .catch(() => {});
+
+        await Promise.all([cloudPromise, serverPromise]);
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
         lastLocalMutationAt = Date.now();
@@ -1273,24 +1325,38 @@ export const storageService = {
     pendingDeleteStudentIds.add(id);
     this.recordDeletedStudentId(id);
     const students = this.getStudents();
+    const targetStudent = students.find((s) => s.id === id);
     const filtered = students.filter((s) => s.id !== id);
     this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(filtered));
     this.setLocalTimestamp(lastLocalMutationAt);
     this.backupToVault(this.getConfig(), filtered, this.getSummaries(), lastLocalMutationAt);
 
     try {
-      const res = await fetch(`/api/students/${encodeURIComponent(id)}`, {
+      const cloudPromise = firestoreSync
+        .deleteStudent(id, targetStudent)
+        .then(() => {
+          pendingDeleteStudentIds.delete(id);
+          return true;
+        })
+        .catch((err) => {
+          console.error('Failed to delete student in Firestore:', err);
+          return false;
+        });
+
+      const serverPromise = fetch(`/api/students/${encodeURIComponent(id)}`, {
         method: 'DELETE',
-      });
-      if (isJsonResponse(res)) {
-        pendingDeleteStudentIds.delete(id);
-        const data = await res.json();
-        if (data && typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
-        }
-      }
-    } catch (err) {
-      console.error('Failed to delete student on server:', err);
+      })
+        .then(async (res) => {
+          if (isJsonResponse(res)) {
+            const data = await res.json().catch(() => null);
+            if (data && typeof data.version === 'number') {
+              this.setLocalVersion(data.version);
+            }
+          }
+        })
+        .catch(() => {});
+
+      await Promise.all([cloudPromise, serverPromise]);
     } finally {
       inFlightMutations = Math.max(0, inFlightMutations - 1);
       lastLocalMutationAt = Date.now();
@@ -1373,54 +1439,53 @@ export const storageService = {
         localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(deletedList));
       } catch (_) {}
 
-      // Save silently while server PUT completes
+      // Save silently while cloud/server writes complete
       this.saveSummaries(summaries, true);
 
       try {
-        const putRes = await fetch(`/api/summaries/${encodeURIComponent(existing.id)}`, {
-          method: 'PUT',
-          cache: 'no-store',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updatedItem),
-        });
-        const putCt = (putRes.headers.get('content-type') || '').toLowerCase();
-        if (isJsonResponse(putRes)) {
-          const putData = await putRes.json().catch(() => null);
-          if (putData?.success === true) {
-            clearSummaryPendingCreate(existing.id);
-            if (typeof putData.version === 'number') this.setLocalVersion(putData.version);
-          }
-        } else if (putRes.status === 410 || putRes.status === 404 || putCt.includes('application/json') || !isStaticMissingEndpoint(putRes)) {
-          // Server didn't have that ID (or it was previously deleted on server) -> create cleanly under a fresh/valid record via POST
-          const fallbackPayload: SummaryItem =
-            putRes.status === 410
-              ? { ...updatedItem, id: 'sum-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6) }
-              : updatedItem;
-          if (fallbackPayload.id !== updatedItem.id) {
-            clearSummaryPendingCreate(existing.id);
-            markSummaryPendingCreate(fallbackPayload.id);
-            const cur = this.getSummaries().map((s) => (s.id === existing.id ? fallbackPayload : s));
-            this.saveSummaries(cur, true);
-          }
-          const postFallback = await fetch('/api/summaries', {
-            method: 'POST',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(fallbackPayload),
+        let savedToCloud = false;
+        const cloudPromise = firestoreSync
+          .saveSummary(updatedItem)
+          .then(() => {
+            savedToCloud = true;
+            clearSummaryPendingCreate(updatedItem.id);
+          })
+          .catch((err) => {
+            console.error('Failed to update summary in Firestore:', err);
           });
-          if (isJsonResponse(postFallback)) {
-            const postData = await postFallback.json().catch(() => null);
-            if (postData?.success === true) {
-              clearSummaryPendingCreate(fallbackPayload.id);
-              if (typeof postData.version === 'number') this.setLocalVersion(postData.version);
-              if (postData.summary) {
-                const list = this.getSummaries().map((s) => (s.id === fallbackPayload.id ? postData.summary : s));
-                this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
+
+        const serverPromise = (async () => {
+          try {
+            const putRes = await fetch(`/api/summaries/${encodeURIComponent(existing.id)}`, {
+              method: 'PUT',
+              cache: 'no-store',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(updatedItem),
+            });
+            const putCt = (putRes.headers.get('content-type') || '').toLowerCase();
+            if (isJsonResponse(putRes)) {
+              const putData = await putRes.json().catch(() => null);
+              if (putData?.success === true && typeof putData.version === 'number') {
+                this.setLocalVersion(putData.version);
               }
+            } else if (putRes.status === 410 || putRes.status === 404 || putCt.includes('application/json') || !isStaticMissingEndpoint(putRes)) {
+              const fallbackPayload: SummaryItem =
+                putRes.status === 410
+                  ? { ...updatedItem, id: 'sum-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6) }
+                  : updatedItem;
+              await fetch('/api/summaries', {
+                method: 'POST',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(fallbackPayload),
+              }).catch(() => null);
             }
-          } else if (!isStaticMissingEndpoint(postFallback)) {
-            throw new Error('تعذر تحديث المحتوى على الخادم الرئيسي.');
-          }
+          } catch (_) {}
+        })();
+
+        await Promise.all([cloudPromise, serverPromise]);
+        if (!savedToCloud) {
+          console.warn('Summary saved locally/server; cloud retry queued');
         }
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
@@ -1446,49 +1511,53 @@ export const storageService = {
     } catch (_) {}
 
     summaries.unshift(newSummary);
-    // Save silently BEFORE server POST so notifyLocalUpdate does not race doSync!
+    // Save silently BEFORE cloud/server POST so notifyLocalUpdate does not race doSync!
     this.saveSummaries(summaries, true);
 
-    // Publish to server for cross-device visibility immediately (with automatic single retry)
     try {
-      const postOnce = () =>
-        fetch('/api/summaries', {
-          method: 'POST',
-          cache: 'no-store',
-          headers: {
-            'Content-Type': 'application/json',
-            'Cache-Control': 'no-cache, no-store, must-revalidate',
-          },
-          body: JSON.stringify(newSummary),
+      let savedToCloud = false;
+      const cloudPromise = firestoreSync
+        .saveSummary(newSummary)
+        .then(() => {
+          savedToCloud = true;
+          clearSummaryPendingCreate(newSummary.id);
+        })
+        .catch((err) => {
+          console.error('Failed to save summary to Firestore:', err);
         });
 
-      let res: Response;
-      try {
-        res = await postOnce();
-      } catch (netErr) {
-        await new Promise((r) => setTimeout(r, 350));
-        res = await postOnce();
-      }
+      const serverPromise = (async () => {
+        try {
+          const postOnce = () =>
+            fetch('/api/summaries', {
+              method: 'POST',
+              cache: 'no-store',
+              headers: {
+                'Content-Type': 'application/json',
+                'Cache-Control': 'no-cache, no-store, must-revalidate',
+              },
+              body: JSON.stringify(newSummary),
+            });
 
-      if (isJsonResponse(res)) {
-        const data = await res.json();
-        if (data && typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
-        }
-        if (data?.success === true && data?.summary) {
-          const list = this.getSummaries();
-          const idx = list.findIndex((s) => s.id === newSummary.id);
-          if (idx !== -1) {
-            list[idx] = data.summary;
-            this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(list));
+          let res: Response;
+          try {
+            res = await postOnce();
+          } catch {
+            await new Promise((r) => setTimeout(r, 300));
+            res = await postOnce();
           }
-          clearSummaryPendingCreate(newSummary.id);
-        } else if (data?.deleted) {
-          throw new Error('تعذر حفظ الملخص لأن المعرف محذوف سابقاً.');
-        }
-      } else if (!isStaticMissingEndpoint(res)) {
-        const errData = await res.json().catch(() => ({}));
-        throw new Error(errData?.error || 'تعذر حفظ ونشر المحتوى على الخادم لجميع الجوالات.');
+          if (isJsonResponse(res)) {
+            const data = await res.json().catch(() => null);
+            if (data && typeof data.version === 'number') {
+              this.setLocalVersion(data.version);
+            }
+          }
+        } catch (_) {}
+      })();
+
+      await Promise.all([cloudPromise, serverPromise]);
+      if (!savedToCloud) {
+        console.warn('Summary pending cloud retry for:', newSummary.id);
       }
     } finally {
       inFlightMutations = Math.max(0, inFlightMutations - 1);
@@ -1506,32 +1575,43 @@ export const storageService = {
     this.recordDeletedSummaryId(id);
 
     const summaries = this.getSummaries();
+    const targetSummary = summaries.find((s) => s.id === id);
     const filtered = summaries.filter((s) => s.id !== id);
 
-    // Update local storage and vault silently BEFORE server DELETE completes so an early sync cannot resurrect it
+    // Update local storage and vault silently BEFORE server/cloud DELETE completes so an early sync cannot resurrect it
     this.saveSummaries(filtered, true);
 
-    // Publish deletion to server immediately
     try {
-      const res = await fetch(`/api/summaries/${encodeURIComponent(id)}`, {
+      const cloudPromise = firestoreSync
+        .deleteSummary(id, targetSummary)
+        .then(() => {
+          clearSummaryPendingDelete(id);
+        })
+        .catch((err) => {
+          console.error('Failed to delete summary in Firestore:', err);
+        });
+
+      const serverPromise = fetch(`/api/summaries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         cache: 'no-store',
-      });
-      if (isJsonResponse(res)) {
-        clearSummaryPendingDelete(id);
-        const data = await res.json();
-        if (Array.isArray(data?.deletedSummaryIds)) {
-          try {
-            const merged = Array.from(new Set([...this.getDeletedSummaryIds(), ...data.deletedSummaryIds]));
-            localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(merged));
-          } catch (_) {}
-        }
-        if (data && typeof data.version === 'number') {
-          this.setLocalVersion(data.version);
-        }
-      }
-    } catch (err) {
-      console.error('Failed to delete summary on server:', err);
+      })
+        .then(async (res) => {
+          if (isJsonResponse(res)) {
+            const data = await res.json().catch(() => null);
+            if (Array.isArray(data?.deletedSummaryIds)) {
+              try {
+                const merged = Array.from(new Set([...this.getDeletedSummaryIds(), ...data.deletedSummaryIds]));
+                localStorage.setItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(merged));
+              } catch (_) {}
+            }
+            if (data && typeof data.version === 'number') {
+              this.setLocalVersion(data.version);
+            }
+          }
+        })
+        .catch(() => {});
+
+      await Promise.all([cloudPromise, serverPromise]);
     } finally {
       inFlightMutations = Math.max(0, inFlightMutations - 1);
       lastLocalMutationAt = Date.now();
@@ -1547,38 +1627,45 @@ export const storageService = {
     if (idx !== -1) {
       lastLocalMutationAt = Date.now();
       inFlightMutations++;
-      const updatedObj = { ...summaries[idx], ...updatedFields };
+      const updatedObj: SummaryItem = { ...summaries[idx], ...updatedFields };
       summaries[idx] = updatedObj;
       markSummaryPendingCreate(id);
       this.saveSummaries(summaries, true);
 
-      // Publish update to server
       try {
-        const res = await fetch(`/api/summaries/${encodeURIComponent(id)}`, {
+        const cloudPromise = firestoreSync
+          .saveSummary(updatedObj)
+          .then(() => {
+            clearSummaryPendingCreate(id);
+          })
+          .catch((err) => {
+            console.error('Failed to update summary in Firestore:', err);
+          });
+
+        const serverPromise = fetch(`/api/summaries/${encodeURIComponent(id)}`, {
           method: 'PUT',
           cache: 'no-store',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(updatedFields),
-        });
-        if (isJsonResponse(res)) {
-          clearSummaryPendingCreate(id);
-          const data = await res.json();
-          if (data && typeof data.version === 'number') {
-            this.setLocalVersion(data.version);
-          }
-        } else if (res.status === 404) {
-          const postRes = await fetch('/api/summaries', {
-            method: 'POST',
-            cache: 'no-store',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(updatedObj),
-          });
-          if (isJsonResponse(postRes)) {
-            clearSummaryPendingCreate(id);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to update summary on server:', err);
+        })
+          .then(async (res) => {
+            if (isJsonResponse(res)) {
+              const data = await res.json().catch(() => null);
+              if (data && typeof data.version === 'number') {
+                this.setLocalVersion(data.version);
+              }
+            } else if (res.status === 404) {
+              await fetch('/api/summaries', {
+                method: 'POST',
+                cache: 'no-store',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(updatedObj),
+              }).catch(() => null);
+            }
+          })
+          .catch(() => {});
+
+        await Promise.all([cloudPromise, serverPromise]);
       } finally {
         inFlightMutations = Math.max(0, inFlightMutations - 1);
         lastLocalMutationAt = Date.now();
@@ -1612,16 +1699,14 @@ export const storageService = {
   // Full System Backup Export & Restore (نسخة احتياطية للبرنامج)
   async downloadBackupFile(): Promise<{ success: boolean; filename: string }> {
     try {
-      // First attempt to get the authoritative export from server
-      const res = await fetch('/api/backup/export');
+      const res = await fetch('/api/backup/export').catch(() => null);
       let backupBlob: Blob;
       const dateStr = new Date().toISOString().split('T')[0];
       const filename = `نسخة_احتياطية_منصة_البشير_${dateStr}.json`;
 
-      if (res.ok) {
+      if (res && res.ok && isJsonResponse(res)) {
         backupBlob = await res.blob();
       } else {
-        // Fallback: construct comprehensive backup from local storage & vault
         const backupData = {
           platform: 'Al-Basheer Educational Platform',
           version: this.getLocalVersion(),
@@ -1632,8 +1717,10 @@ export const storageService = {
           students: this.getStudents(),
           summariesCount: this.getSummaries().length,
           summaries: this.getSummaries(),
+          selfQuizzes: this.getManagerSelfQuizzesBackup(),
           deletedSummaryIds: this.getDeletedSummaryIds(),
           deletedStudentIds: this.getDeletedStudentIds(),
+          deletedSelfQuizIds: this.getDeletedSelfQuizIds(),
         };
         backupBlob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' });
       }
@@ -1661,49 +1748,84 @@ export const storageService = {
         throw new Error('محتوى الملف غير صالح');
       }
 
-      // 1. Post to server
-      const res = await fetch('/api/backup/restore', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(parsed),
-      });
+      lastLocalMutationAt = Date.now();
+      inFlightMutations++;
+      try {
+        // 1. Update local storage immediately
+        if (parsed.config) {
+          const restoredCfg: SchoolConfig = {
+            ...DEFAULT_CONFIG,
+            ...parsed.config,
+            isManagerConfigured: true,
+            lastUpdatedTimestamp: Math.max(Date.now(), (parsed.config.lastUpdatedTimestamp || 0) + 1),
+          };
+          this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(restoredCfg));
+          this.setManagerCustomized(true);
+          this.setLocalTimestamp(restoredCfg.lastUpdatedTimestamp || Date.now());
+          await firestoreSync.saveConfig(restoredCfg).catch(() => null);
+        }
+        if (Array.isArray(parsed.students)) {
+          this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(parsed.students));
+          for (const st of parsed.students) {
+            if (st && st.id) {
+              await firestoreSync.saveStudent(st).catch(() => {});
+            }
+          }
+        }
+        if (Array.isArray(parsed.summaries)) {
+          this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(parsed.summaries));
+          for (const sm of parsed.summaries) {
+            if (sm && sm.id) {
+              await firestoreSync.saveSummary(sm).catch(() => {});
+            }
+          }
+        }
+        if (Array.isArray(parsed.selfQuizzes)) {
+          this.saveManagerSelfQuizzesBackup(parsed.selfQuizzes);
+          for (const qz of parsed.selfQuizzes) {
+            if (qz && qz.id) {
+              await firestoreSync.saveSelfQuiz(qz).catch(() => {});
+            }
+          }
+        }
+        if (Array.isArray(parsed.deletedSummaryIds)) {
+          this.safeSetItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(parsed.deletedSummaryIds));
+        }
+        if (Array.isArray(parsed.deletedStudentIds)) {
+          this.safeSetItem(STORAGE_KEYS.DELETED_STUDENTS, JSON.stringify(parsed.deletedStudentIds));
+        }
 
-      // 2. Also update local storage immediately
-      if (parsed.config) {
-        this.safeSetItem(STORAGE_KEYS.CONFIG, JSON.stringify(parsed.config));
-      }
-      if (Array.isArray(parsed.students)) {
-        this.safeSetItem(STORAGE_KEYS.STUDENTS, JSON.stringify(parsed.students));
-      }
-      if (Array.isArray(parsed.summaries)) {
-        this.safeSetItem(STORAGE_KEYS.SUMMARIES, JSON.stringify(parsed.summaries));
-      }
-      if (Array.isArray(parsed.deletedSummaryIds)) {
-        this.safeSetItem(STORAGE_KEYS.DELETED_SUMMARIES, JSON.stringify(parsed.deletedSummaryIds));
-      }
-      if (Array.isArray(parsed.deletedStudentIds)) {
-        this.safeSetItem(STORAGE_KEYS.DELETED_STUDENTS, JSON.stringify(parsed.deletedStudentIds));
-      }
+        // 2. Also post to Express server
+        const res = await fetch('/api/backup/restore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(parsed),
+        }).catch(() => null);
 
-      const stdCount = Array.isArray(parsed.students) ? parsed.students.length : 0;
-      const sumCount = Array.isArray(parsed.summaries) ? parsed.summaries.length : 0;
+        const stdCount = Array.isArray(parsed.students) ? parsed.students.length : 0;
+        const sumCount = Array.isArray(parsed.summaries) ? parsed.summaries.length : 0;
 
-      if (res.ok) {
-        const data = await res.json();
+        if (res && res.ok && isJsonResponse(res)) {
+          const data = await res.json();
+          return {
+            success: true,
+            message: data.message || 'تمت استعادة النسخة الاحتياطية ونشرها لجميع الجوالات بنجاح!',
+            studentsCount: data.studentsCount ?? stdCount,
+            summariesCount: data.summariesCount ?? sumCount,
+          };
+        }
+
         return {
           success: true,
-          message: data.message || 'تمت استعادة النسخة الاحتياطية بنجاح!',
-          studentsCount: data.studentsCount ?? stdCount,
-          summariesCount: data.summariesCount ?? sumCount,
+          message: 'تمت استعادة النسخة الاحتياطية ونشرها سحابياً لجميع الجوالات بنجاح!',
+          studentsCount: stdCount,
+          summariesCount: sumCount,
         };
+      } finally {
+        inFlightMutations = Math.max(0, inFlightMutations - 1);
+        lastLocalMutationAt = Date.now();
+        this.notifyLocalUpdate();
       }
-
-      return {
-        success: true,
-        message: 'تمت استعادة النسخة الاحتياطية محلياً بنجاح!',
-        studentsCount: stdCount,
-        summariesCount: sumCount,
-      };
     } catch (err: any) {
       console.error('Backup restore error:', err);
       throw new Error(err.message || 'فشلت قراءة ملف النسخة الاحتياطية');

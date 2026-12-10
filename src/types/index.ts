@@ -19,6 +19,7 @@ export interface SummaryItem {
   summaryText: string;
   attachmentUrl?: string;
   attachmentData?: string; // Persistent base64 data to guarantee image/file never disappears across container restarts
+  cloudFileId?: string; // Cross-device Firestore chunked file identifier
   attachmentType?: 'image' | 'pdf' | 'document' | 'text' | 'video' | 'none';
   attachmentName?: string;
   dateAdded: string;

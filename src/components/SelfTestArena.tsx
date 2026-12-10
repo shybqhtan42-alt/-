@@ -6,7 +6,10 @@ import {
   SelfQuiz,
   SelfQuizAttempt,
   SelfQuizQuestion,
+  Student,
 } from '../types';
+import { firestoreSync } from '../services/firestoreSync';
+import { storageService } from '../services/storageService';
 import {
   ArrowLeft,
   ArrowRight,
@@ -32,6 +35,110 @@ interface SelfTestArenaProps {
 }
 
 type ArenaStage = 'subjects' | 'quiz_list' | 'entry' | 'running' | 'result';
+
+const ARENA_DIGITS_MAP: Record<string, string> = {
+  '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
+  '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
+  '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
+  '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
+};
+
+function normDigitsArena(str: string): string {
+  return (str || '').replace(/[٠-٩۰-۹]/g, (d) => ARENA_DIGITS_MAP[d] || d);
+}
+
+function normArabicArena(str: string): string {
+  return normDigitsArena((str || '').normalize('NFKC'))
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]/g, '')
+    .replace(/٪/g, '%')
+    .replace(/٫/g, '.')
+    .replace(/[٬،]/g, ',')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function resolveArenaAnswerText(q: SelfQuizQuestion, rawAns: string): string {
+  const ans = normDigitsArena(String(rawAns || '').normalize('NFKC')).trim();
+  if (!ans) return '';
+  if (q.questionType === 'true_false') {
+    const stripped = normArabicArena(ans).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+    if (/^(صح|صواب|صحيح|صحيحه|true|t|✓|✔|√|نعم|ص|أ|ا|1)$/i.test(stripped)) return 'صح';
+    if (/^(خطأ|خطا|خاطئ|خاطئه|غيرصحيح|false|f|✗|✘|×|لا|خ|ب|2)$/i.test(stripped)) return 'خطأ';
+  }
+  if (q.questionType === 'mcq' && Array.isArray(q.options) && q.options.length >= 2) {
+    const stripPref = (s: string) =>
+      (s || '').normalize('NFKC').replace(/^[\(\[]?\s*(?:[أابجدهوa-fA-F]|هـ|[1-6١-٦])\s*[\)\.\-\:\/\]]\s*/, '').trim();
+    const normStripped = normArabicArena(stripPref(ans));
+    const match = q.options.find(
+      (opt) => normArabicArena(stripPref(opt)) === normStripped || normArabicArena(opt) === normArabicArena(ans)
+    );
+    if (match) return match;
+    const cleanLetter = normArabicArena(ans).replace(/[\(\)\[\]\.\-\:\s]/g, '');
+    const letterMap: Record<string, number> = { أ: 0, ا: 0, a: 0, ب: 1, b: 1, ج: 2, c: 2, د: 3, d: 3, 'هـ': 4, ه: 4, e: 4, و: 5, f: 5 };
+    if (letterMap[cleanLetter] !== undefined && q.options[letterMap[cleanLetter]]) {
+      return q.options[letterMap[cleanLetter]];
+    }
+  }
+  return ans;
+}
+
+function gradeArenaQuestionLocally(q: SelfQuizQuestion, rawUserAns: string): { isCorrect: boolean; normalizedUser: string; displayCorrect: string } {
+  const userRaw = String(rawUserAns || '').trim();
+  const corrRaw = String(q?.correctAnswer || '').trim();
+  if (!corrRaw) return { isCorrect: false, normalizedUser: userRaw, displayCorrect: 'لم تُضبط إجابة نموذجية' };
+  if (q.questionType === 'true_false') {
+    const uNorm = resolveArenaAnswerText(q, userRaw) || userRaw;
+    const cNorm = resolveArenaAnswerText(q, corrRaw) || corrRaw;
+    return { isCorrect: Boolean(uNorm) && uNorm === cNorm, normalizedUser: uNorm || userRaw, displayCorrect: cNorm || corrRaw };
+  }
+  if (q.questionType === 'mcq') {
+    const uRes = resolveArenaAnswerText(q, userRaw) || userRaw;
+    const cRes = resolveArenaAnswerText(q, corrRaw) || corrRaw;
+    const isMatch = Boolean(uRes) && (normArabicArena(uRes) === normArabicArena(cRes) || normArabicArena(userRaw) === normArabicArena(corrRaw));
+    return { isCorrect: isMatch, normalizedUser: uRes || userRaw, displayCorrect: cRes || corrRaw };
+  }
+  if (q.questionType === 'matching' && Array.isArray(q.options) && Array.isArray(q.matchingRight)) {
+    const normPairs = (v: string) => normArabicArena(v).replace(/[\(\)\[\]\s،,;]+/g, ' ').trim();
+    let isMatch = Boolean(userRaw && corrRaw && normPairs(userRaw) === normPairs(corrRaw));
+    if (!isMatch && q.options.length > 0 && q.matchingRight.length > 0) {
+      try {
+        const parsedUser = JSON.parse(userRaw);
+        if (parsedUser && typeof parsedUser === 'object') {
+          const letterToIdx: Record<string, number> = { أ: 1, ا: 1, ب: 2, ج: 3, د: 4, 'هـ': 5, ه: 5, و: 6, a: 1, b: 2, c: 3, d: 4 };
+          const expectedMap = new Map<number, string>();
+          for (const m of normDigitsArena(corrRaw).matchAll(/[\(\[]?\s*(\d+|[أابجدهوa-fA-F])\s*[\)\]]?\s*[\-\:\=\→>]+\s*[\(\[]?([^\n،,;]+?)[\)\]]?(?=\s*(?:[،,;]|$|\n))/g)) {
+            const lhs = m[1].trim().toLowerCase();
+            const rowIdx = /^\d+$/.test(lhs) ? parseInt(lhs, 10) - 1 : (letterToIdx[lhs] ? letterToIdx[lhs] - 1 : -1);
+            if (rowIdx >= 0 && rowIdx < q.options.length) {
+              const rhs = m[2].trim();
+              const rhsNum = parseInt(rhs.replace(/[^\d]/g, ''), 10);
+              expectedMap.set(rowIdx, !Number.isNaN(rhsNum) && rhsNum >= 1 && rhsNum <= q.matchingRight.length ? q.matchingRight[rhsNum - 1] : rhs);
+            }
+          }
+          if (expectedMap.size > 0) {
+            isMatch = true;
+            for (const [rIdx, expText] of expectedMap.entries()) {
+              if (normArabicArena(String(parsedUser[String(rIdx)] || '')) !== normArabicArena(expText)) {
+                isMatch = false;
+                break;
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+    return { isCorrect: isMatch, normalizedUser: userRaw, displayCorrect: corrRaw };
+  }
+  const uClean = normArabicArena(userRaw).replace(/[\.\،,;:\-_!\؟\?\s]+/g, ' ').trim();
+  const cVariants = corrRaw.split(/\s*(?:\/|\||أو)\s*/i).map((v) => normArabicArena(v).replace(/[\.\،,;:\-_!\؟\?\s]+/g, ' ').trim()).filter(Boolean);
+  const isMatch = Boolean(uClean) && cVariants.some((cv) => uClean === cv || (cv.length >= 4 && uClean.length >= 4 && (uClean.includes(cv) || cv.includes(uClean))));
+  return { isCorrect: isMatch, normalizedUser: userRaw, displayCorrect: corrRaw };
+}
 
 export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
   quizzes,
@@ -75,19 +182,23 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
 
   React.useEffect(() => {
     let cancelled = false;
-    fetch(`/api/quizzes?_t=${Date.now()}`, {
-      cache: 'no-store',
-      headers: { 'Cache-Control': 'no-cache, no-store, must-revalidate' },
-    })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (!cancelled && data && Array.isArray(data.quizzes)) {
-          setLiveServerQuizzes(data.quizzes);
-        }
-      })
-      .catch(() => {});
+    const unsub = firestoreSync.subscribeSelfQuizzes((cloudList) => {
+      if (!cancelled) {
+        const published = cloudList.filter((qz) => qz && qz.isPublished !== false && Array.isArray(qz.questions) && qz.questions.length > 0);
+        setLiveServerQuizzes(published);
+      }
+    });
+
+    firestoreSync.fetchSelfQuizzes().then((cloudList) => {
+      if (!cancelled && Array.isArray(cloudList)) {
+        const published = cloudList.filter((qz) => qz && qz.isPublished !== false && Array.isArray(qz.questions) && qz.questions.length > 0);
+        setLiveServerQuizzes(published);
+      }
+    }).catch(() => {});
+
     return () => {
       cancelled = true;
+      unsub();
     };
   }, []);
 
@@ -140,33 +251,33 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
 
     setIsVerifying(true);
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (currentUser.role === 'manager' && config.managerSchoolCode) {
-        headers['x-manager-code'] = encodeURIComponent(
-          String(config.managerSchoolCode).trim().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
-        );
+      if (selectedQuiz.accessMode === 'registered_only' && currentUser.role !== 'manager') {
+        const cloudStudents: Student[] = await firestoreSync.fetchStudents().catch(() => storageService.getStudents());
+        if (!cloudStudents || cloudStudents.length === 0) {
+          setEntryError('هذا الاختبار مخصص للطلاب المسجلين لدى الإدارة، ولا يوجد طلاب مسجلون حالياً.');
+          return;
+        }
+        let matched: Student | undefined;
+        if (isAlreadyRegisteredStudent && currentUser.student?.id) {
+          matched = cloudStudents.find((s) => s.id === currentUser.student!.id);
+        }
+        if (!matched) {
+          const provUser = normArabicArena(authUsername);
+          const provPass = normDigitsArena(authPassword.trim());
+          matched = cloudStudents.find((s) => {
+            const uMatch = String(s.username || '').trim().toLowerCase() === authUsername.trim().toLowerCase();
+            const nMatch = normArabicArena(s.fullName || '') === provUser;
+            const pMatch = normDigitsArena(String(s.password || '').trim()) === provPass;
+            return (uMatch || nMatch) && pMatch;
+          });
+        }
+        if (!matched) {
+          setEntryError('هذا الاختبار خاص بالطلاب المسجلين لدى المدير فقط. يرجى إدخال اسم المستخدم وكلمة المرور المسجلة لك.');
+          return;
+        }
       }
 
-      const res = await fetch(`/api/quizzes/${encodeURIComponent(selectedQuiz.id)}/verify-access`, {
-        method: 'POST',
-        headers,
-        cache: 'no-store',
-        body: JSON.stringify({
-          studentFullName: cleanName,
-          studentId: isAlreadyRegisteredStudent ? currentUser.student?.id : undefined,
-          username: authUsername.trim(),
-          password: authPassword.trim(),
-        }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.allowed) {
-        setEntryError(data?.error || 'تعذر التحقق من صلاحية دخول الاختبار.');
-        return;
-      }
-
-      const qs: SelfQuizQuestion[] = Array.isArray(data.quiz?.questions)
-        ? data.quiz.questions
-        : selectedQuiz.questions;
+      const qs: SelfQuizQuestion[] = Array.isArray(selectedQuiz.questions) ? selectedQuiz.questions : [];
       setActiveQuestions(qs);
       setCurrentIdx(0);
       setAnswersMap({});
@@ -174,7 +285,7 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
       setSubmitError(null);
       setStage('running');
     } catch {
-      setEntryError('تعذر الاتصال بالخادم، يرجى المحاولة مرة أخرى.');
+      setEntryError('تعذر بدء الاختبار، يرجى المحاولة مرة أخرى.');
     } finally {
       setIsVerifying(false);
     }
@@ -204,6 +315,7 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
         );
       }
 
+      let resolvedAttempt: SelfQuizAttempt | null = null;
       const res = await fetch(`/api/quizzes/${encodeURIComponent(selectedQuiz.id)}/submit`, {
         method: 'POST',
         headers,
@@ -215,16 +327,76 @@ export const SelfTestArena: React.FC<SelfTestArenaProps> = ({
           password: authPassword.trim(),
           answers: answersMap,
         }),
-      });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data?.attempt) {
-        setSubmitError(data?.error || 'حدث خطأ أثناء تسليم الإجابات.');
-        return;
+      }).catch(() => null);
+
+      if (res && res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data?.attempt) resolvedAttempt = data.attempt;
       }
-      setAttemptResult(data.attempt);
+
+      if (!resolvedAttempt) {
+        // Grade cleanly using authoritative Firestore quiz questions and persist attempt to Firestore
+        let gradingQuiz = selectedQuiz;
+        if (!gradingQuiz.questions.some((q) => Boolean(q.correctAnswer))) {
+          const allCloud = await firestoreSync.fetchSelfQuizzes().catch(() => []);
+          const found = allCloud.find((qz) => qz.id === selectedQuiz.id);
+          if (found) gradingQuiz = found;
+        }
+
+        const qs = gradingQuiz.questions || activeQuestions;
+        let score = 0;
+        let totalPoints = 0;
+        let correctCount = 0;
+        const details: SelfQuizAttempt['answers'] = [];
+
+        for (const q of qs) {
+          const pts = typeof q.points === 'number' && q.points > 0 ? q.points : 1;
+          totalPoints += pts;
+          const userAns = String(answersMap[q.id] || '').trim();
+          const graded = gradeArenaQuestionLocally(q, userAns);
+          if (graded.isCorrect) {
+            score += pts;
+            correctCount += 1;
+          }
+          details.push({
+            questionId: q.id,
+            prompt: q.prompt,
+            questionType: q.questionType,
+            userAnswer: graded.normalizedUser || 'لم يتم الإجابة',
+            correctAnswer: graded.displayCorrect,
+            isCorrect: graded.isCorrect,
+            pointsEarned: graded.isCorrect ? pts : 0,
+            pointsPossible: pts,
+          });
+        }
+
+        const now = new Date();
+        resolvedAttempt = {
+          id: `qat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          quizId: gradingQuiz.id,
+          quizTitle: gradingQuiz.title,
+          subject: gradingQuiz.subject,
+          grade: gradingQuiz.grade,
+          studentFullName: studentFullName.trim(),
+          studentId: isAlreadyRegisteredStudent ? currentUser.student?.id : undefined,
+          studentUsername: isAlreadyRegisteredStudent ? currentUser.student?.username : authUsername.trim() || undefined,
+          accessMode: gradingQuiz.accessMode === 'registered_only' ? 'registered_only' : 'public',
+          score,
+          totalPoints,
+          correctCount,
+          totalQuestions: qs.length,
+          percentage: totalPoints > 0 ? Math.round((score / totalPoints) * 100) : 0,
+          answers: details,
+          submittedAt: now.toISOString(),
+          submittedAtFormatted: now.toLocaleString('ar-SA', { dateStyle: 'short', timeStyle: 'short' }),
+        };
+      }
+
+      await firestoreSync.saveSelfQuizAttempt(resolvedAttempt).catch(() => {});
+      setAttemptResult(resolvedAttempt);
       setStage('result');
     } catch {
-      setSubmitError('تعذر إرسال الإجابات للخادم، يرجى إعادة المحاولة.');
+      setSubmitError('تعذر حفظ نتيجة الاختبار، يرجى إعادة المحاولة.');
     } finally {
       setIsSubmitting(false);
     }

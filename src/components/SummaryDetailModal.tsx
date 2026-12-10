@@ -71,7 +71,7 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
     let cancelled = false;
     let createdObjectUrl: string | null = null;
     const rawSrc = summary?.attachmentData || summary?.attachmentUrl;
-    if (!rawSrc && !summary?.attachmentName) {
+    if (!rawSrc && !summary?.attachmentName && !summary?.cloudFileId) {
       setBlobPreviewUrl(null);
       return;
     }
@@ -135,13 +135,13 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
         }
       };
     }
-  }, [summary?.id, summary?.attachmentData, summary?.attachmentUrl, summary?.attachmentType, summary?.attachmentName]);
+  }, [summary?.id, summary?.attachmentData, summary?.attachmentUrl, summary?.attachmentType, summary?.attachmentName, summary?.cloudFileId]);
 
   if (!summary) return null;
 
   const isExclusive = Boolean(summary.isImportant || summary.isExclusive);
   const isLocked = isExclusive && currentUser.role === 'guest';
-  const hasAttachment = Boolean(summary.attachmentUrl || summary.attachmentData || summary.attachmentName);
+  const hasAttachment = Boolean(summary.attachmentUrl || summary.attachmentData || summary.attachmentName || summary.cloudFileId);
   const isVideoAttachment = summary.attachmentType === 'video' || Boolean(
     summary.attachmentName?.match(/\.(webm|mp4|mov|mkv)$/i) ||
     summary.attachmentUrl?.split('?')[0]?.match(/\.(webm|mp4|mov|mkv)$/i) ||
@@ -173,7 +173,12 @@ export const SummaryDetailModal: React.FC<SummaryDetailModalProps> = ({
 
   const fallbackUploadUrl = summary.attachmentName ? `/uploads/${encodeURIComponent(summary.attachmentName)}` : '';
   const serverFileUrl = summary.id ? `/api/summaries/${encodeURIComponent(summary.id)}/file` : '';
-  const nonIdbAttachmentUrl = summary.attachmentUrl && !isIdbFileUrl(summary.attachmentUrl) ? summary.attachmentUrl : '';
+  const nonIdbAttachmentUrl =
+    summary.attachmentUrl &&
+    !isIdbFileUrl(summary.attachmentUrl) &&
+    !summary.attachmentUrl.startsWith('cloud-file://')
+      ? summary.attachmentUrl
+      : '';
   const effectiveImageSrc = useFallbackData && summary.attachmentData
     ? summary.attachmentData
     : (blobPreviewUrl || nonIdbAttachmentUrl || summary.attachmentData || serverFileUrl || fallbackUploadUrl || '');

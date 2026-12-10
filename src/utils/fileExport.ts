@@ -1,5 +1,6 @@
 import { SummaryItem, SchoolConfig, StudentDownloadInfo } from '../types';
 import { getBlobFromLocalStore, isIdbFileUrl } from './localFileStore';
+import { firestoreSync } from '../services/firestoreSync';
 
 function sanitizeFilenamePart(str: string, fallback: string = 'ملف'): string {
   const cleaned = (str || fallback).replace(/[/\\?%*:|"<>]/g, '_').replace(/\s+/g, '_').trim();
@@ -171,14 +172,36 @@ export async function resolveUploadedFileBlob(summary: SummaryItem): Promise<{ b
     }
   }
 
+  // 3. Cross-device Firestore chunked cloud file resolution
+  const resolvedCloudFileId =
+    (typeof summary.cloudFileId === 'string' && summary.cloudFileId.trim()) ||
+    (summary.attachmentUrl && summary.attachmentUrl.startsWith('cloud-file://')
+      ? summary.attachmentUrl.slice('cloud-file://'.length).trim()
+      : '');
+  if (resolvedCloudFileId) {
+    const cloudEntry = await firestoreSync.downloadFileFromCloud(resolvedCloudFileId).catch(() => null);
+    if (cloudEntry && cloudEntry.blob.size > 0) {
+      const finalBlob =
+        isPdf && cloudEntry.blob.type !== 'application/pdf'
+          ? new Blob([cloudEntry.blob], { type: 'application/pdf' })
+          : cloudEntry.blob;
+      return { blob: finalBlob, filename: defaultFilename };
+    }
+  }
+
   return null;
 }
 
 /**
- * Converts any image URL (including relative /uploads/, /api/summaries/:id/file, or remote URLs) to base64
+ * Converts any image URL (including relative /uploads/, /api/summaries/:id/file, cloud-file://, or remote URLs) to base64
  * so it is guaranteed to embed cleanly into canvas or PDF without network dependencies.
  */
-async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?: string): Promise<string | null> {
+async function resolveImageAsBase64(
+  src?: string,
+  titleHint?: string,
+  summaryId?: string,
+  cloudFileId?: string
+): Promise<string | null> {
   if (isIdbFileUrl(src)) {
     const idbEntry = await getBlobFromLocalStore(src!);
     if (idbEntry) {
@@ -197,7 +220,7 @@ async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?
   }
 
   const urlsToTry: string[] = [];
-  if (src && !src.startsWith('data:')) {
+  if (src && !src.startsWith('data:') && !src.startsWith('cloud-file://')) {
     urlsToTry.push(src);
     if (typeof window !== 'undefined' && src.startsWith('/')) {
       urlsToTry.push(window.location.origin + src);
@@ -223,6 +246,22 @@ async function resolveImageAsBase64(src?: string, titleHint?: string, summaryId?
         reader.readAsDataURL(result.blob);
       });
       if (base64) return base64;
+    }
+  }
+
+  const effectiveCloudId =
+    (typeof cloudFileId === 'string' && cloudFileId.trim()) ||
+    (src && src.startsWith('cloud-file://') ? src.slice('cloud-file://'.length).trim() : '');
+  if (effectiveCloudId) {
+    const cloudEntry = await firestoreSync.downloadFileFromCloud(effectiveCloudId).catch(() => null);
+    if (cloudEntry && cloudEntry.blob.size > 0) {
+      const b64 = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(cloudEntry.blob);
+      });
+      if (b64) return b64;
     }
   }
 
@@ -567,7 +606,7 @@ export async function downloadStampedImage(
   const platformTitle = config?.platformTitle || 'منصة البشير التعليمية';
   const rawImage = summary.attachmentData || summary.attachmentUrl;
 
-  const base64Src = await resolveImageAsBase64(rawImage, summary.title, summary.id);
+  const base64Src = await resolveImageAsBase64(rawImage, summary.title, summary.id, summary.cloudFileId);
   if (!base64Src) {
     return downloadSummaryDocument(summary, config, studentInfo);
   }
@@ -866,7 +905,7 @@ export async function downloadSummaryDocument(
 
   // 2. If it's a standalone image with short caption text, stamp and download crisp PNG
   const rawImageSrc = summary.attachmentData || summary.attachmentUrl;
-  const resolvedBase64Image = isImage ? await resolveImageAsBase64(rawImageSrc, summary.title, summary.id) : null;
+  const resolvedBase64Image = isImage ? await resolveImageAsBase64(rawImageSrc, summary.title, summary.id, summary.cloudFileId) : null;
   if (isImage && resolvedBase64Image && (!summary.summaryText || summary.summaryText.length < 50)) {
     return downloadStampedImage(summary, config, studentInfo);
   }

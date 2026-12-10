@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { SchoolConfig, Student } from '../types';
 import { storageService } from '../services/storageService';
+import { firestoreSync } from '../services/firestoreSync';
 import { X, Lock, KeyRound, User, AlertCircle, CheckCircle2, ShieldCheck } from 'lucide-react';
 
 interface LoginModalProps {
@@ -81,7 +82,14 @@ export const LoginModal: React.FC<LoginModalProps> = ({
     };
 
     refreshLive();
-    const interval = setInterval(refreshLive, 1500);
+    const unsubConfig = firestoreSync.subscribeConfig((cloudCfg) => {
+      const reconciled = storageService.reconcileCloudConfig(cloudCfg);
+      if (active && reconciled) {
+        setLiveConfig(reconciled);
+        onConfigSync?.(reconciled);
+      }
+    });
+    const interval = setInterval(refreshLive, 2500);
     let eventSource: EventSource | null = null;
     try {
       if (typeof EventSource !== 'undefined') {
@@ -95,6 +103,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({
 
     return () => {
       active = false;
+      unsubConfig();
       clearInterval(interval);
       if (eventSource) {
         try {
@@ -172,12 +181,18 @@ export const LoginModal: React.FC<LoginModalProps> = ({
         return;
       }
 
-      // 2. Check registered students list from live server first (fallback to local)
+      // 2. Check registered students list from Firestore cloud & live server first (fallback to local)
       let registeredStudents = storageService.getStudents();
       try {
-        const liveState = await storageService.fetchServerState();
-        if (liveState && Array.isArray(liveState.students)) {
-          registeredStudents = liveState.students;
+        const cloudStudents = await firestoreSync.fetchStudents().catch(() => null);
+        if (Array.isArray(cloudStudents)) {
+          const reconciled = storageService.reconcileCloudStudents(cloudStudents);
+          registeredStudents = reconciled || cloudStudents;
+        } else {
+          const liveState = await storageService.fetchServerState();
+          if (liveState && Array.isArray(liveState.students)) {
+            registeredStudents = liveState.students;
+          }
         }
       } catch (err) {
         console.warn('Live student fetch check error:', err);

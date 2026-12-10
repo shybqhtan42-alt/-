@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Student, SummaryItem, SchoolConfig, AVAILABLE_GRADES, StudentLiveSession, StudentSuspension } from '../types';
 import { storageService } from '../services/storageService';
+import { firestoreSync } from '../services/firestoreSync';
 import { CCTVMonitorRoom } from './CCTVMonitorRoom';
 import { AIVideoStudio } from './AIVideoStudio';
 import { ExamBuilderStudio } from './ExamBuilderStudio';
@@ -103,6 +104,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const [summaryGradeFilter, setSummaryGradeFilter] = useState<string>('الكل');
   const [attachmentUrl, setAttachmentUrl] = useState<string>('');
   const [attachmentBase64, setAttachmentBase64] = useState<string>('');
+  const [attachmentCloudFileId, setAttachmentCloudFileId] = useState<string>('');
   const [attachmentName, setAttachmentName] = useState<string>('');
   const [attachmentType, setAttachmentType] = useState<'image' | 'pdf' | 'document' | 'video' | 'none'>('none');
 
@@ -248,36 +250,80 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  // Media Handlers
+  // Media Handlers (with automatic downscaling so branding images sync reliably across all devices)
+  const compressBrandingImage = (file: File, maxDim: number, maxLength: number = 220000): Promise<string> => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      const objUrl = URL.createObjectURL(file);
+      img.onload = () => {
+        URL.revokeObjectURL(objUrl);
+        let w = img.naturalWidth || img.width || 800;
+        let h = img.naturalHeight || img.height || 600;
+        if (w > maxDim || h > maxDim) {
+          if (w > h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, w, h);
+          const prefersPng = file.type === 'image/png';
+          let dataUrl = canvas.toDataURL(prefersPng ? 'image/png' : 'image/jpeg', 0.85);
+          if (dataUrl.length > maxLength) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+          }
+          if (dataUrl.length > maxLength) {
+            dataUrl = canvas.toDataURL('image/jpeg', 0.5);
+          }
+          resolve(dataUrl);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(objUrl);
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.readAsDataURL(file);
+      };
+      img.src = objUrl;
+    });
+  };
+
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (loadEvt) => {
-      setLogoPreview(loadEvt.target?.result as string);
-    };
-    reader.readAsDataURL(file);
+    void compressBrandingImage(file, 512).then((res) => {
+      if (res) setLogoPreview(res);
+    });
   };
 
   const handleBannerUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (loadEvt) => {
-      setBannerPreview(loadEvt.target?.result as string);
-    };
-    reader.readAsDataURL(file);
+    void compressBrandingImage(file, 1200).then((res) => {
+      if (res) setBannerPreview(res);
+    });
   };
 
   const handleBackgroundUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (loadEvt) => {
-      setAppBackgroundUrl(loadEvt.target?.result as string);
-      setAppBackgroundTheme('custom');
-    };
-    reader.readAsDataURL(file);
+    void compressBrandingImage(file, 1400).then((res) => {
+      if (res) {
+        setAppBackgroundUrl(res);
+        setAppBackgroundTheme('custom');
+      }
+    });
   };
 
   const handleSaveMedia = async (e: React.FormEvent) => {
@@ -479,7 +525,17 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         setSummaryIsImportant(false);
       }
 
-      // 1. Try streaming raw binary directly to server (/api/upload-raw) with automatic retry — ensures every file reaches all phones
+      // 1. Upload file chunks to Firestore cloud (cross-device authoritative store across ALL phones/browsers)
+      let cloudFileId = '';
+      try {
+        cloudFileId = await firestoreSync.uploadFileToCloud(uploadBlob, file.name, mimeType);
+        setAttachmentCloudFileId(cloudFileId);
+      } catch (cloudErr: any) {
+        console.warn('Firestore cloud file upload skipped or oversized:', cloudErr);
+        setAttachmentCloudFileId('');
+      }
+
+      // 2. Also stream raw binary to Express backend (/api/upload-raw) for fast streaming where available
       const tryRawUpload = () =>
         fetch(`/api/upload-raw?fileName=${encodeURIComponent(file.name)}`, {
           method: 'POST',
@@ -501,9 +557,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
           uploadRes.status === 405 ||
           (uploadRes.ok && ct.includes('text/html'));
       } catch {
-        // Retry once on transient cellular/Wi-Fi drop before assuming offline
         try {
-          await new Promise((r) => setTimeout(r, 400));
+          await new Promise((r) => setTimeout(r, 350));
           uploadRes = await tryRawUpload();
           const ct = (uploadRes.headers.get('content-type') || '').toLowerCase();
           isStaticHostWithoutApi =
@@ -519,12 +574,18 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         const uploadData = await uploadRes.json().catch(() => null);
         if (uploadData?.url) {
           setAttachmentUrl(uploadData.url);
-          showToast(`تم رفع وحفظ ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} بنجاح: ${file.name}`);
-        } else {
-          throw new Error('لم يرجع الخادم رابط الملف.');
+          showToast(`تم رفع وحفظ ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} وتعميمه بنجاح: ${file.name}`);
+          return;
         }
-      } else if (!isStaticHostWithoutApi && optionalBase64) {
-        // Fallback: try JSON base64 upload endpoint on server so the file is shared on all phones
+      }
+
+      if (cloudFileId) {
+        setAttachmentUrl(`cloud-file://${cloudFileId}`);
+        showToast(`تم رفع وحفظ ${isVid ? 'الفيديو' : isImg ? 'الصورة' : 'الملف'} سحابياً بنجاح: ${file.name}`);
+        return;
+      }
+
+      if (!isStaticHostWithoutApi && optionalBase64) {
         const jsonRes = await fetch('/api/upload', {
           method: 'POST',
           cache: 'no-store',
@@ -544,9 +605,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
             return;
           }
         }
-        throw new Error('تعذر رفع الملف على الخادم، يرجى التأكد من الاتصال والمحاولة مرة أخرى.');
+        throw new Error('تعذر رفع الملف، يرجى التأكد من الاتصال والمحاولة مرة أخرى.');
       } else if (isStaticHostWithoutApi) {
-        // Static/offline host (without Express backend): store directly in browser IndexedDB
         const idbUrl = await saveBlobToLocalStore(uploadBlob, file.name, mimeType);
         setAttachmentBase64('');
         setAttachmentUrl(idbUrl);
@@ -561,6 +621,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       setAttachmentName('');
       setAttachmentUrl('');
       setAttachmentBase64('');
+      setAttachmentCloudFileId('');
       setAttachmentType('none');
     } finally {
       setIsUploadingFile(false);
@@ -569,11 +630,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const handleSaveSummary = async (e: React.FormEvent) => {
     e.preventDefault();
-    // Guard against duplicate / rapid submissions
     if (isSubmittingSummaryRef.current) return;
 
     if (isUploadingFile) {
-      alert('جارِ استكمال رفع وحفظ الملف على الخادم، يرجى الانتظار ثوانٍ قليلة ثم النقر على نشر.');
+      alert('جارِ استكمال رفع وحفظ الملف على السحابة، يرجى الانتظار ثوانٍ قليلة ثم النقر على نشر.');
       return;
     }
 
@@ -594,8 +654,9 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
         subject: summarySubject,
         category: summaryCategory,
         summaryText: finalText,
-        attachmentUrl: attachmentUrl || attachmentBase64 || undefined,
+        attachmentUrl: attachmentUrl || (attachmentCloudFileId ? `cloud-file://${attachmentCloudFileId}` : undefined) || attachmentBase64 || undefined,
         attachmentData: attachmentBase64 || undefined,
+        cloudFileId: attachmentCloudFileId || undefined,
         attachmentType: attachmentType !== 'none' ? attachmentType : 'none',
         attachmentName: attachmentName || undefined,
         isImportant: summaryIsImportant,
@@ -611,6 +672,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       setSummaryText('');
       setAttachmentUrl('');
       setAttachmentBase64('');
+      setAttachmentCloudFileId('');
       setAttachmentName('');
       setAttachmentType('none');
       setSummaryIsImportant(true);
@@ -625,8 +687,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     }
   };
 
-  const handleToggleImportant = (id: string, current: boolean) => {
-    storageService.updateSummary(id, {
+  const handleToggleImportant = async (id: string, current: boolean) => {
+    await storageService.updateSummary(id, {
       isImportant: !current,
       isExclusive: !current,
     });
@@ -675,6 +737,7 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
   const handleSaveSettings = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const formSnap = settingsFormRef.current;
+    const baseCfg = storageService.getConfig();
     const studentCodeVal = (formSnap.studentSchoolCode || '').trim();
     const managerCodeVal = (formSnap.managerSchoolCode || '').trim();
     if (!studentCodeVal || !managerCodeVal) {
@@ -684,31 +747,41 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     const patch: Partial<SchoolConfig> = {
       studentSchoolCode: studentCodeVal,
       managerSchoolCode: managerCodeVal,
-      authorName: (formSnap.authorName || config.authorName || '').trim() || 'صهيب القحطاني',
-      schoolName: (formSnap.schoolName || config.schoolName || '').trim() || 'مدرسة عبد الملك بن مروان',
-      yearGregorian: (formSnap.yearGregorian || config.yearGregorian || '2026').trim(),
-      yearHijri: (formSnap.yearHijri || config.yearHijri || '1448').trim(),
-      defaultTeacherName: (formSnap.defaultTeacherName ?? config.defaultTeacherName ?? 'صهيب القحطاني').trim(),
-      madrasatiUrl: (formSnap.madrasatiUrl ?? config.madrasatiUrl ?? '').trim(),
-      customShareUrl: (formSnap.customShareUrl ?? config.customShareUrl ?? '').trim(),
+      authorName: (formSnap.authorName || baseCfg.authorName || '').trim() || 'صهيب القحطاني',
+      schoolName: (formSnap.schoolName || baseCfg.schoolName || '').trim() || 'مدرسة عبد الملك بن مروان',
+      yearGregorian: (formSnap.yearGregorian || baseCfg.yearGregorian || '2026').trim(),
+      yearHijri: (formSnap.yearHijri || baseCfg.yearHijri || '1448').trim(),
+      defaultTeacherName: (formSnap.defaultTeacherName ?? baseCfg.defaultTeacherName ?? 'صهيب القحطاني').trim(),
+      madrasatiUrl: (formSnap.madrasatiUrl ?? baseCfg.madrasatiUrl ?? '').trim(),
+      customShareUrl: (formSnap.customShareUrl ?? baseCfg.customShareUrl ?? '').trim(),
     };
     if (dirtyFieldsRef.current.has('studentLoginMode')) {
-      patch.studentLoginMode = formSnap.studentLoginMode || config.studentLoginMode || 'full_credentials';
+      patch.studentLoginMode = formSnap.studentLoginMode || baseCfg.studentLoginMode || 'full_credentials';
     }
-    dirtyFieldsRef.current.clear();
-    setIsSettingsDirty(false);
+    const savedKeys = Object.keys(patch) as (keyof SchoolConfig)[];
+    savedKeys.forEach((k) => dirtyFieldsRef.current.add(k));
+
     const optimistic: SchoolConfig = {
-      ...config,
+      ...baseCfg,
       ...patch,
       isManagerConfigured: true,
-      lastUpdatedTimestamp: Date.now(),
+      lastUpdatedTimestamp: Math.max(Date.now(), (baseCfg.lastUpdatedTimestamp || 0) + 1),
     };
     settingsFormRef.current = optimistic;
     setSettingsForm(optimistic);
     onUpdateConfig(optimistic);
+
     const saved = await storageService.updateConfigFields(patch);
-    settingsFormRef.current = saved;
-    setSettingsForm(saved);
+    savedKeys.forEach((k) => dirtyFieldsRef.current.delete(k));
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
+    setSettingsForm((prev) => {
+      const next: SchoolConfig = { ...saved };
+      dirtyFieldsRef.current.forEach((f) => {
+        (next as any)[f] = (prev as any)[f];
+      });
+      settingsFormRef.current = next;
+      return next;
+    });
     onUpdateConfig(saved);
     showToast('تم حفظ وتثبيت كافة بيانات المدرسة ورمز المدير بشكل دائم وتعميمها على جميع الأجهزة!');
   };
@@ -718,22 +791,24 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     if ((field === 'studentSchoolCode' || field === 'managerSchoolCode') && !trimmed) {
       return;
     }
-    dirtyFieldsRef.current.delete(field);
-    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
 
-    const existingVal = String((config as any)[field] ?? '').trim();
+    const baseCfg = storageService.getConfig();
+    const existingVal = String((baseCfg as any)[field] ?? '').trim();
     if (trimmed === existingVal) {
+      dirtyFieldsRef.current.delete(field);
+      setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
       return;
     }
 
+    dirtyFieldsRef.current.add(field);
     const patch: Partial<SchoolConfig> = {
       [field]: trimmed,
     };
     const optimistic: SchoolConfig = {
-      ...config,
+      ...baseCfg,
       ...patch,
       isManagerConfigured: true,
-      lastUpdatedTimestamp: Date.now(),
+      lastUpdatedTimestamp: Math.max(Date.now(), (baseCfg.lastUpdatedTimestamp || 0) + 1),
     };
     setSettingsForm((prev) => {
       const next = { ...prev, [field]: trimmed };
@@ -741,7 +816,10 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       return next;
     });
     onUpdateConfig(optimistic);
+
     const saved = await storageService.updateConfigFields(patch);
+    dirtyFieldsRef.current.delete(field);
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
     setSettingsForm((prev) => {
       const next: SchoolConfig = { ...saved };
       dirtyFieldsRef.current.forEach((f) => {
@@ -756,24 +834,26 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
 
   const handleUpdateLoginMode = async (mode: 'code_only' | 'full_credentials') => {
     const formSnap = settingsFormRef.current;
+    const baseCfg = storageService.getConfig();
     const patch: Partial<SchoolConfig> = {
       studentLoginMode: mode,
     };
+    const includedFields: (keyof SchoolConfig)[] = ['studentLoginMode'];
     if (dirtyFieldsRef.current.has('studentSchoolCode') && formSnap.studentSchoolCode?.trim()) {
       patch.studentSchoolCode = formSnap.studentSchoolCode.trim();
-      dirtyFieldsRef.current.delete('studentSchoolCode');
+      includedFields.push('studentSchoolCode');
     }
     if (dirtyFieldsRef.current.has('managerSchoolCode') && formSnap.managerSchoolCode?.trim()) {
       patch.managerSchoolCode = formSnap.managerSchoolCode.trim();
-      dirtyFieldsRef.current.delete('managerSchoolCode');
+      includedFields.push('managerSchoolCode');
     }
-    dirtyFieldsRef.current.add('studentLoginMode');
+    includedFields.forEach((f) => dirtyFieldsRef.current.add(f));
 
     const optimistic: SchoolConfig = {
-      ...config,
+      ...baseCfg,
       ...patch,
       isManagerConfigured: true,
-      lastUpdatedTimestamp: Date.now(),
+      lastUpdatedTimestamp: Math.max(Date.now(), (baseCfg.lastUpdatedTimestamp || 0) + 1),
     };
     setSettingsForm((prev) => {
       const next: SchoolConfig = { ...prev, ...patch };
@@ -781,11 +861,15 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
       return next;
     });
     onUpdateConfig(optimistic);
+
     const saved = await storageService.updateConfigFields(patch);
-    dirtyFieldsRef.current.delete('studentLoginMode');
+    includedFields.forEach((f) => dirtyFieldsRef.current.delete(f));
     setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
     setSettingsForm((prev) => {
       const next: SchoolConfig = { ...saved, studentLoginMode: mode };
+      dirtyFieldsRef.current.forEach((f) => {
+        (next as any)[f] = (prev as any)[f];
+      });
       settingsFormRef.current = next;
       return next;
     });
@@ -802,16 +886,16 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     value: any,
     toastMsg: string
   ) => {
-    dirtyFieldsRef.current.delete(field);
-    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
+    const baseCfg = storageService.getConfig();
+    dirtyFieldsRef.current.add(field);
     const patch: Partial<SchoolConfig> = {
       [field]: value,
     };
     const optimistic: SchoolConfig = {
-      ...config,
+      ...baseCfg,
       ...patch,
       isManagerConfigured: true,
-      lastUpdatedTimestamp: Date.now(),
+      lastUpdatedTimestamp: Math.max(Date.now(), (baseCfg.lastUpdatedTimestamp || 0) + 1),
     };
     if (field === 'isAppBackgroundEnabled') {
       setIsAppBackgroundEnabled(value !== false);
@@ -823,6 +907,8 @@ export const ManagerDashboard: React.FC<ManagerDashboardProps> = ({
     });
     onUpdateConfig(optimistic);
     const saved = await storageService.updateConfigFields(patch);
+    dirtyFieldsRef.current.delete(field);
+    setIsSettingsDirty(dirtyFieldsRef.current.size > 0);
     setSettingsForm((prev) => {
       const next: SchoolConfig = { ...saved };
       dirtyFieldsRef.current.forEach((f) => {
